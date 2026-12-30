@@ -111,6 +111,28 @@ mod imp {
         pub fn take(&self) -> Option<bool> {
             self.frame_paste.take()
         }
+
+        /// Stands in for the root window so a frame can hand the grid to the hook.
+        #[cfg(test)]
+        pub(crate) fn test_attach(&self) {
+            self.hwnd.set(1);
+        }
+
+        /// Sends one key-down message to that window and reports whether it was taken.
+        #[cfg(test)]
+        pub(crate) fn test_key(&self, vk: u16, ctrl: bool, shift: bool) -> bool {
+            let msg = MSG {
+                hwnd: 1usize as _,
+                message: WM_KEYDOWN,
+                wParam: vk as _,
+                ..Default::default()
+            };
+            self.handle_message(&msg, |key| match key {
+                VK_CONTROL => ctrl,
+                VK_SHIFT => shift,
+                _ => false,
+            })
+        }
     }
 
     fn shortcut(key: u16, ctrl: bool, shift: bool, alternate: bool) -> Option<bool> {

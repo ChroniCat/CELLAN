@@ -322,6 +322,8 @@ pub(crate) trait DocIoHost {
     fn has_shape_text_draft(&self) -> bool;
     fn tab_has_queued_edits(&self, idx: usize) -> bool;
     fn grid_cell_at_pos(&self, pos: egui::Pos2) -> Option<(u32, u32)>;
+    /// Whether `pos` is over the read-only workbook shown for comparison.
+    fn over_comparison_pane(&self, pos: egui::Pos2) -> bool;
     fn insert_cell_image_files_at(&mut self, paths: &[PathBuf], anchor: (u32, u32));
     fn insert_picture_files_at(&mut self, paths: &[PathBuf], anchor: (u32, u32));
 
@@ -692,6 +694,7 @@ mod tests {
         fn has_shape_text_draft(&self) -> bool { false }
         fn tab_has_queued_edits(&self, _: usize) -> bool { false }
         fn grid_cell_at_pos(&self, _: egui::Pos2) -> Option<(u32, u32)> { None }
+        fn over_comparison_pane(&self, _: egui::Pos2) -> bool { false }
         fn insert_cell_image_files_at(&mut self, _: &[PathBuf], _: (u32, u32)) {}
         fn insert_picture_files_at(&mut self, _: &[PathBuf], _: (u32, u32)) {}
         fn draw_print_preview_wps(&mut self, _: &egui::Context) {}

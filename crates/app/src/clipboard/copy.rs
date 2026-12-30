@@ -624,6 +624,9 @@ impl SheetApp {
             );
             let r_max = row_bands.last().map_or(r_min, |b| b.1);
             let c_max = col_bands.last().map_or(c_min, |b| b.1);
+            self.clipboard.clip_outline.picture = Some(super::PictureLayout::capture(
+                &self.wb, si, (r_min, c_min, r_max, c_max), Some(&source_rows), source_cols.as_deref(),
+            ));
             let multi_deferred = (!self.wb.cell_images.is_empty()).then(|| {
                 let (link_tab_uids, link_resolved) = super::cross_book::capture_source_link_bindings(
                     self.doc_uid,
@@ -884,6 +887,9 @@ impl SheetApp {
                 &self.wb, si, rect, visible_rows.clone(),
             )));
             self.capture_clip_metadata(si, (r1, c1, r2, c2), Some(&visible_rows), None);
+            self.clipboard.clip_outline.picture = Some(super::PictureLayout::capture(
+                &self.wb, si, rect, Some(&visible_rows), None,
+            ));
             let small_filtered_deferred = (!self.wb.cell_images.is_empty())
                 .then(|| {
                     let (link_tab_uids, link_resolved) =
@@ -956,7 +962,7 @@ impl SheetApp {
         self.clipboard.clip_pic = None;
         self.clipboard.eager_cut_source = cut.then(|| Box::new(office_clipboard::delayed::Range::new(&self.wb, si, rect)));
         self.capture_clip_metadata(si, (r1, c1, r2, c2), None, None);
-        self.clipboard.clip_outline.picture = Some(super::PictureLayout::capture(&self.wb, si, rect));
+        self.clipboard.clip_outline.picture = Some(super::PictureLayout::capture(&self.wb, si, rect, None, None));
         let small_deferred = (!self.wb.cell_images.is_empty())
             .then(|| {
                 let (link_tab_uids, link_resolved) =

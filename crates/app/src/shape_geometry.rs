@@ -2069,7 +2069,8 @@ pub(crate) fn hit_test_shape_body(rect: Rect, tb: &TextBox, pos: Pos2) -> bool {
                 // 文本框即便无填充也允许点中内部区域拖动/编辑（WPS 体验一致）
                 let allow_interior = tb.fill.is_some()
                     || tb.kind == ShapeKind::TextBox
-                    || !tb.text.is_empty();
+                    || !tb.text.is_empty()
+                    || !tb.textlink.is_empty();
                 if allow_interior && point_in_polygon(local_pos, pts) {
                     return true;
                 }

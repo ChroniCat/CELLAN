@@ -12,6 +12,9 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
 
+mod row_pictures;
+pub use row_pictures::RowPictures;
+
 /// 文本排序方式（Excel 的“排序依据”）
 #[derive(Clone, Debug, PartialEq, Default)]
 pub enum SortMode {
@@ -3444,6 +3447,7 @@ fn distinct_rows_plan(
     region: (u32, u32, u32, u32),
     cols: &[u32],
     header: bool,
+    pictures: &RowPictures,
 ) -> Option<DedupPlan> {
     let (mut r1, c1, r2, c2) = record_move_bounds(sheet, region)?;
     if header && r2 > r1 {
@@ -3526,30 +3530,28 @@ fn distinct_rows_plan(
                 first_blank = Some(expected_r);
             }
         }
+        let same_row = |a: u32, b: u32| {
+            rows_match_on_cols(sheet, a, b, &sorted_cols) && pictures.same_row(a, b, &sorted_cols)
+        };
         let mut blank_emitted = false;
         for (row, h) in occupied_rows {
+            let h = pictures.hash_row(h, row, &sorted_cols);
             if let Some(br) = first_blank
                 && !blank_emitted
                 && br < row
             {
                 blank_emitted = true;
-                if buckets.insert_if_distinct(FNV_OFFSET, br, |prev, cur| {
-                    rows_match_on_cols(sheet, prev, cur, &sorted_cols)
-                }) {
+                if buckets.insert_if_distinct(FNV_OFFSET, br, same_row) {
                     keep.push(br);
                 }
             }
-            if buckets.insert_if_distinct(h, row, |prev, cur| {
-                rows_match_on_cols(sheet, prev, cur, &sorted_cols)
-            }) {
+            if buckets.insert_if_distinct(h, row, same_row) {
                 keep.push(row);
             }
         }
         if let Some(br) = first_blank
             && !blank_emitted
-            && buckets.insert_if_distinct(FNV_OFFSET, br, |prev, cur| {
-                rows_match_on_cols(sheet, prev, cur, &sorted_cols)
-            })
+            && buckets.insert_if_distinct(FNV_OFFSET, br, same_row)
         {
             keep.push(br);
         }
@@ -3571,8 +3573,10 @@ fn distinct_rows_plan(
                     h = hash_display_field(h, c, val.as_ref());
                 }
             }
+            h = pictures.hash_row(h, row, &use_cols);
             if buckets.insert_if_distinct(h, row, |prev, cur| {
                 rows_match_on_slabs(&col_slabs, p_lo, prev, cur)
+                    && pictures.same_row(prev, cur, &use_cols)
             }) {
                 keep.push(row);
             }
@@ -3605,7 +3609,8 @@ fn distinct_rows_with_stats(
     cols: &[u32],
     header: bool,
 ) -> Option<((u32,u32,u32,u32),Vec<u32>, usize)> {
-    distinct_rows_plan(sheet, region, cols, header).map(|p| (p.rect, p.keep, p.overflow_buckets))
+    distinct_rows_plan(sheet, region, cols, header, &RowPictures::default())
+        .map(|p| (p.rect, p.keep, p.overflow_buckets))
 }
 
 /// Compute exact `hidden_rows_user` row transitions `(row, before, after)` when deduplication
@@ -3844,10 +3849,23 @@ fn reorder_visible_dedup_lines(
     changes
 }
 
+/// Compares cell values only. A sheet of a workbook that may hold in-cell pictures needs
+/// [`count_duplicates_with_pictures`].
 pub fn count_duplicates(sheet: &Sheet, region: (u32, u32, u32, u32), cols: &[u32], header: bool) -> usize {
-    distinct_rows_plan(sheet, region, cols, header).map_or(0, |plan| plan.removed_count())
+    count_duplicates_with_pictures(sheet, region, cols, header, &RowPictures::default())
 }
 
+pub fn count_duplicates_with_pictures(
+    sheet: &Sheet,
+    region: (u32, u32, u32, u32),
+    cols: &[u32],
+    header: bool,
+    pictures: &RowPictures,
+) -> usize {
+    distinct_rows_plan(sheet, region, cols, header, pictures).map_or(0, |plan| plan.removed_count())
+}
+
+/// Compares cell values only, like [`count_duplicates`].
 pub fn plan_remove_duplicates(
     sheet: &Sheet,
     sheet_idx: usize,
@@ -3855,7 +3873,18 @@ pub fn plan_remove_duplicates(
     cols: &[u32],
     header: bool,
 ) -> RowChanges {
-    let Some(plan) = distinct_rows_plan(sheet, region, cols, header) else {
+    plan_remove_duplicates_with_pictures(sheet, sheet_idx, region, cols, header, &RowPictures::default())
+}
+
+pub fn plan_remove_duplicates_with_pictures(
+    sheet: &Sheet,
+    sheet_idx: usize,
+    region: (u32, u32, u32, u32),
+    cols: &[u32],
+    header: bool,
+    pictures: &RowPictures,
+) -> RowChanges {
+    let Some(plan) = distinct_rows_plan(sheet, region, cols, header, pictures) else {
         return RowChanges::default();
     };
     if let Some(vis_rows) = &plan.visible_rows {
@@ -4026,7 +4055,7 @@ fn collect_dedup_sample(
 
 /// Apply duplicate removal directly to `sheet` using parallel columnar gather (zero full
 /// `CellDelta` materialization) and optionally collect up to `max_sample` leading `CellDelta`s
-/// for revision audit logging.
+/// for revision audit logging. Compares cell values only, like [`count_duplicates`].
 pub fn remove_duplicates_with_sample(
     sheet: &mut Sheet,
     sheet_idx: usize,
@@ -4035,7 +4064,20 @@ pub fn remove_duplicates_with_sample(
     header: bool,
     max_sample: usize,
 ) -> DedupApplyReport {
-    let Some(plan) = distinct_rows_plan(sheet, region, cols, header) else {
+    let pictures = RowPictures::default();
+    remove_duplicates_with_pictures(sheet, sheet_idx, region, cols, header, &pictures, max_sample)
+}
+
+pub fn remove_duplicates_with_pictures(
+    sheet: &mut Sheet,
+    sheet_idx: usize,
+    region: (u32, u32, u32, u32),
+    cols: &[u32],
+    header: bool,
+    pictures: &RowPictures,
+    max_sample: usize,
+) -> DedupApplyReport {
+    let Some(plan) = distinct_rows_plan(sheet, region, cols, header, pictures) else {
         return DedupApplyReport::default();
     };
     let rect = plan.rect;

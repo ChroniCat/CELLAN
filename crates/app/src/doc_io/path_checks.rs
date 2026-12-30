@@ -48,6 +48,8 @@ pub(super) struct DropPlace {
     pub(super) ai: AiDropTarget,
     pub(super) image_target: Option<ImageDropTarget>,
     pub(super) embed_in_cell: bool,
+    /// Over the workbook shown for comparison, which takes no pictures.
+    pub(super) read_only: bool,
     pub(super) doc_uid: u64,
     pub(super) sheet_idx: usize,
 }
@@ -75,6 +77,11 @@ impl DropPlace {
         // A floating picture may wait for a draft already in progress to be corrected and saved.
         let ai = host.ai_drop_target(pos);
         let check_cells = embed_in_cell || !host.is_editing();
+        let grid_shown = {
+            let (c, a) = host.io_mut();
+            c.workspace.has_open_workbook && !c.workspace.show_start && !*a.backstage
+        };
+        let read_only = grid_shown && pos.is_some_and(|pos| host.over_comparison_pane(pos));
         let (c, _) = host.io_mut();
         let (doc_uid, sheet_idx) = (*c.doc_uid, *c.sheet_idx);
         let image_target = if c.workspace.has_open_workbook {
@@ -90,7 +97,7 @@ impl DropPlace {
         } else {
             Some(ImageDropTarget::NewWorkbook { doc_uid })
         };
-        Self { pos, ai, image_target, embed_in_cell, doc_uid, sheet_idx }
+        Self { pos, ai, image_target, embed_in_cell, read_only, doc_uid, sheet_idx }
     }
 }
 

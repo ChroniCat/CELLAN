@@ -6556,8 +6556,8 @@ impl SheetApp {
                                     } else if !self.finish_pending_edit() {
                                         continue;
                                     } else if ctrl {
-                                        if self.interaction.selected_sheets.is_empty() {
-                                            self.interaction.selected_sheets.insert(self.sheet_idx);
+                                        if !self.interaction.selected_sheets.contains(&self.sheet_idx) {
+                                            self.interaction.selected_sheets = [self.sheet_idx].into();
                                         }
                                         if self.interaction.selected_sheets.contains(&i) {
                                             if self.interaction.selected_sheets.len() > 1 {

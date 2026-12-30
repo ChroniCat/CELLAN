@@ -1053,6 +1053,8 @@ pub(crate) struct GridInteractionState {
     pub(crate) last_view: Vec2,
     pub(crate) last_pane: Pos2,
     pub(crate) last_grid_hit: Option<grid::GridHitSnapshot>,
+    /// The other panes of a split window. `last_grid_hit` is the active one.
+    pub(crate) split_grid_hits: Vec<grid::GridHitSnapshot>,
     pub(crate) last_sel_cell_rect: Option<Rect>,
     pub(crate) scroll_target: Option<Vec2>,
     pub(crate) wheel_soft_stop: grid::scroll_bounds::WheelSoftStopState,
@@ -1105,6 +1107,7 @@ impl Default for GridInteractionState {
             last_view: Vec2::new(800.0, 600.0),
             last_pane: egui::Pos2::ZERO,
             last_grid_hit: None,
+            split_grid_hits: Vec::new(),
             last_sel_cell_rect: None,
             scroll_target: None,
             wheel_soft_stop: grid::scroll_bounds::WheelSoftStopState::default(),
@@ -1259,6 +1262,7 @@ impl GridInteractionState {
         self.last_comment_callout_rects.clear();
         self.callout_scroll_cmds.clear();
         self.last_grid_hit = None;
+        self.split_grid_hits.clear();
         self.last_sel_cell_rect = None;
     }
 }

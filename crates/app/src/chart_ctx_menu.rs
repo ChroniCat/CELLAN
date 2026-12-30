@@ -172,7 +172,12 @@ impl ChartTemplate {
             legend: ch.legend,
             legend_pos: ch.legend_pos.clone(),
             show_labels: ch.show_labels,
-            label_opts: ch.label_opts.clone(),
+            // Kept label parts name single points of this chart and may hold their text.
+            label_opts: LabelOpts {
+                raw_dlbls: Vec::new(),
+                raw_dlbls_ext: String::new(),
+                ..ch.label_opts.clone()
+            },
             highlight_extrema: ch.analytics.highlight_extrema,
             show_growth_badge: ch.analytics.show_growth_badge,
             show_summary_bar: ch.analytics.show_summary_bar,
@@ -194,7 +199,13 @@ impl ChartTemplate {
         ch.legend = self.legend;
         ch.legend_pos = self.legend_pos.clone();
         ch.show_labels = self.show_labels;
-        ch.label_opts = self.label_opts.clone();
+        let points = std::mem::take(&mut ch.label_opts.raw_dlbls);
+        let points_ext = std::mem::take(&mut ch.label_opts.raw_dlbls_ext);
+        ch.label_opts = LabelOpts {
+            raw_dlbls: points,
+            raw_dlbls_ext: points_ext,
+            ..self.label_opts.clone()
+        };
         ch.analytics.highlight_extrema = self.highlight_extrema;
         ch.analytics.show_growth_badge = self.show_growth_badge;
         ch.analytics.show_summary_bar = self.show_summary_bar;

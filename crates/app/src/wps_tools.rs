@@ -1045,13 +1045,15 @@ impl SheetApp {
         }
     }
 
-    /// Same displayed-value grouping for the edit and its preview. Invoke once per run.
+    /// Groups cells that show and hold the same, for the edit and its preview. Invoke once per
+    /// run. Returns how many neighbours only look alike: merging those would drop an amount, a
+    /// formula or character formats.
     pub(crate) fn visit_same_cell_runs(
         &self,
         si: usize,
         (r1, c1, r2, c2): (u32, u32, u32, u32),
         mut visit: impl FnMut((u32, u32, u32, u32)),
-    ) -> Result<(), &'static str> {
+    ) -> Result<usize, &'static str> {
         if r2 <= r1 || c2 < c1 || r2 - r1 > 10_000 || c2 - c1 > 200 {
             return Err("请先选定包含两行以上的连续数据区域");
         }
@@ -1060,6 +1062,31 @@ impl SheetApp {
         if vis_intervals.is_empty() {
             return Err("选区内没有可见单元格（筛选隐藏行已保留）");
         }
+        // One format over the whole text is like a cell style. Only differing parts are content.
+        let parts = |r: u32, c: u32| {
+            sh.rich.get(&(r, c)).filter(|runs| {
+                runs.windows(2).any(|pair| {
+                    let mut other = pair[0].clone();
+                    other.text = pair[1].text.clone();
+                    other != pair[1]
+                })
+            })
+        };
+        let same_content = |c: u32, a: u32, b: u32| {
+            // The stored error value says nothing about the native picture attached to it.
+            // Merging would discard the second binding even if both pictures look identical.
+            if !sh.rich_vm.is_empty()
+                && [a, b].iter().any(|&r| sh.rich_vm.contains_key(&sheetcore::model::CellRef::new(r, c)))
+            {
+                return false;
+            }
+            let input = match (sh.authored_input(a, c), sh.authored_input(b, c)) {
+                (Some(a), Some(b)) => a.same_input(&b),
+                (a, b) => a.is_none() && b.is_none(),
+            };
+            input && parts(a, c) == parts(b, c)
+        };
+        let mut look_alikes = 0;
         for c in c1..=c2 {
             for &(vr1, vr2) in &vis_intervals {
                 let mut r = vr1;
@@ -1092,11 +1119,14 @@ impl SheetApp {
                                 )
                             })
                             .unwrap_or_default();
-                        if next_disp == disp {
-                            end += 1;
-                        } else {
+                        if next_disp != disp {
                             break;
                         }
+                        if !same_content(c, r, end + 1) {
+                            look_alikes += 1;
+                            break;
+                        }
+                        end += 1;
                     }
                     if end > r {
                         let crosses_hidden_merge = sh
@@ -1112,10 +1142,10 @@ impl SheetApp {
                 }
             }
         }
-        Ok(())
+        Ok(look_alikes)
     }
 
-    /// WPS：合并相同单元格（按列纵向下扫连续相同非空值并合并）
+    /// WPS：合并相同单元格（按列纵向下扫，显示与内容都相同的连续非空格才合并）
     pub(crate) fn merge_same_cells(&mut self) {
         if self.edit_blocked_non_lock() {
             return;
@@ -1123,15 +1153,22 @@ impl SheetApp {
         let (r1, c1, r2, c2) = self.sel_rect();
         let mut to_merge: Vec<(u32, u32, u32, u32)> = Vec::new();
         let mut keys: Vec<(u32, u32)> = Vec::new();
-        if let Err(msg) = self.visit_same_cell_runs(self.sheet_idx, (r1, c1, r2, c2), |rect| {
+        let look_alikes = match self.visit_same_cell_runs(self.sheet_idx, (r1, c1, r2, c2), |rect| {
             to_merge.push(rect);
             keys.extend((rect.0 + 1..=rect.2).map(|r| (r, rect.1)));
         }) {
-            self.status = msg.into();
-            return;
-        }
+            Ok(n) => n,
+            Err(msg) => {
+                self.status = msg.into();
+                return;
+            }
+        };
         if to_merge.is_empty() {
-            self.status = "选区中没有可合并的连续相同单元格".into();
+            self.status = if look_alikes > 0 {
+                format!("有 {look_alikes} 处单元格显示相同但内容不同，未合并")
+            } else {
+                "选区中没有可合并的连续相同单元格".into()
+            };
             return;
         }
         let si = self.sheet_idx;
@@ -1222,6 +1259,9 @@ impl SheetApp {
         let touched: Vec<_> = keys.into_iter().map(|(r, c)| (self.sheet_idx, r, c)).collect();
         self.recalc_and_broadcast(&touched);
         self.status = format!("已合并 {} 组相同单元格", to_merge.len());
+        if look_alikes > 0 {
+            self.status += &format!("，另有 {look_alikes} 处显示相同但内容不同，未合并");
+        }
     }
 
     fn check_summary_destinations(
@@ -2574,6 +2614,7 @@ impl SheetApp {
         }
         let mut touched_cells = Vec::with_capacity(keys.len());
 
+        let manual = self.doc.calc.manual_calc || self.wb.calc_manual;
         let mut apply_cell = |app: &mut SheetApp,
                               sr: u32,
                               sc: u32,
@@ -2590,6 +2631,7 @@ impl SheetApp {
                         let nf = formulas.translate(f, dr, dc);
                         nc.formula = Some(nf.into());
                         nc.value = Value::Empty;
+                        crate::fill_ops::settle_fill(sh.authored_input(tr, tc).as_deref(), &mut nc, manual);
                     }
                     if !sh.is_redundant_spill_clear(tr, tc, &nc) {
                         sh.set(tr, tc, nc);

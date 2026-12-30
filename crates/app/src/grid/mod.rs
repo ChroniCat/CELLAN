@@ -404,6 +404,46 @@ pub(super) fn selection_quads(
     out
 }
 
+/// The notice over a grid while picture files are dragged above it.
+fn paint_drop_banner(painter: &egui::Painter, area: Rect, title: &str, subtitle: &str, accent: Color32) {
+    if area.width() <= 140.0 || area.height() <= 72.0 {
+        return;
+    }
+    let pal = theme::palette();
+    let painter = painter.with_clip_rect(area);
+    let banner_rect = Rect::from_center_size(
+        egui::pos2(area.center().x, (area.top() + 38.0).min(area.center().y)),
+        Vec2::new((area.width() - 32.0).clamp(210.0, 320.0), 52.0),
+    );
+    painter.rect(
+        banner_rect,
+        10.0_f32,
+        pal.dialog_bg,
+        Stroke::new(1.5_f32, accent),
+        egui::StrokeKind::Inside,
+    );
+    let icon_rect = Rect::from_center_size(
+        egui::pos2(banner_rect.left() + 22.0, banner_rect.center().y),
+        Vec2::splat(18.0),
+    );
+    ui_icons::draw(&painter, icon_rect, Icon::Image, accent);
+    ui_kit::paint_medium(
+        &painter,
+        egui::pos2(banner_rect.left() + 40.0, banner_rect.center().y - 8.0),
+        Align2::LEFT_CENTER,
+        title,
+        12.5,
+        pal.text,
+    );
+    painter.text(
+        egui::pos2(banner_rect.left() + 40.0, banner_rect.center().y + 10.0),
+        Align2::LEFT_CENTER,
+        subtitle,
+        FontId::proportional(11.0),
+        pal.text_weak,
+    );
+}
+
 /// 仅当主选区四条真实外边完整落在当前可视象限内且非拆分窗格时，
 /// 施加 1.5px 细微圆角；跨冻结窗格、拆分窗格或视口裁切边一律保持 0px 锐角齐平。
 #[inline]
@@ -677,6 +717,7 @@ impl SheetApp {
             ui.separator();
             ui.allocate_ui(Vec2::new(half, avail.y), |ui| {
                 self.draw_compare_pane(ui, ctx);
+                self.draw_read_only_drop_hint(ui, ctx);
             });
         });
         self.flush_dump();
@@ -1051,6 +1092,9 @@ impl SheetApp {
         {
             self.draw_split_grid(ui,ctx,split);
         } else {
+            if !readonly {
+                self.interaction.split_grid_hits.clear();
+            }
             self.draw_grid_contents(ui,ctx,readonly);
         }
     }
@@ -4174,7 +4218,7 @@ impl SheetApp {
             );
         }
 
-        self.draw_image_drop_hover_overlay(ctx, &view, grid_content_rect, &painter);
+        self.draw_image_drop_hover_overlay(ctx, &view, grid_content_rect, &painter, role);
 
         if dumping && !dump.is_empty() {
             self.probes.dump_accum.push_str(&dump.join("\n"));
@@ -4184,13 +4228,11 @@ impl SheetApp {
 
     /// 用上一帧网格视口快照把窗口逻辑坐标映射到命中单元格（合并单元格归位到左上锚点）。
     pub(crate) fn grid_cell_at_pos(&self, pos: egui::Pos2) -> Option<(u32, u32)> {
-        let snap = self.interaction.last_grid_hit.as_ref()?;
-        if snap.doc_uid != self.doc_uid
-            || snap.sheet_idx != self.sheet_idx
-            || !snap.content_rect.contains(pos)
-        {
-            return None;
-        }
+        let snap = self.interaction.last_grid_hit.iter().chain(&self.interaction.split_grid_hits).find(|snap| {
+            snap.doc_uid == self.doc_uid
+                && snap.sheet_idx == self.sheet_idx
+                && snap.content_rect.contains(pos)
+        })?;
         let (cols, rows) = self.view_axes();
         let view = GridViewport::new(
             snap.rect,
@@ -4213,18 +4255,18 @@ impl SheetApp {
         Some(self.merge_anchor_at(r, c))
     }
 
-    /// 拖入图片悬停在表格上方时的实时落点高亮与操作提示条（纯扩展名判定，零磁盘/网络盘 I/O）。
-    fn draw_image_drop_hover_overlay(
-        &self,
-        ctx: &egui::Context,
-        view: &GridViewport<'_>,
-        grid_content_rect: Rect,
-        painter: &egui::Painter,
-    ) {
-        if self.chrome.dialog_modal || self.workspace.show_start || self.app.backstage {
-            return;
-        }
-        let hovered_img_count = ctx.input(|i| {
+    /// Whether `pos` is over the workbook shown beside this one for comparison.
+    pub(crate) fn over_comparison_pane(&self, pos: egui::Pos2) -> bool {
+        let compare = &self.doc.compare;
+        compare.compare.is_some()
+            && !compare.compare_window
+            && compare.interaction.as_deref().is_some_and(|pane| {
+                Rect::from_min_size(pane.last_pane, pane.last_view).contains(pos)
+            })
+    }
+
+    fn hovered_image_count(ctx: &egui::Context) -> usize {
+        ctx.input(|i| {
             i.raw
                 .hovered_files
                 .iter()
@@ -4235,7 +4277,39 @@ impl SheetApp {
                         || f.mime.starts_with("image/")
                 })
                 .count()
-        });
+        })
+    }
+
+    /// Dragged pictures over the comparison pane: say that it takes none.
+    fn draw_read_only_drop_hint(&self, ui: &egui::Ui, ctx: &egui::Context) {
+        if self.chrome.dialog_modal || self.workspace.show_start || self.app.backstage
+            || Self::hovered_image_count(ctx) == 0
+            || !self.drop_pointer_pos(ctx).is_some_and(|pos| self.over_comparison_pane(pos))
+        {
+            return;
+        }
+        paint_drop_banner(
+            ui.painter(),
+            ui.max_rect(),
+            crate::i18n::pick("比较窗格只读，不能放入图片", "The comparison pane is read-only"),
+            crate::i18n::pick("请拖到左侧表格", "Drop on the left sheet instead"),
+            theme::palette().warn_fg,
+        );
+    }
+
+    /// 拖入图片悬停在表格上方时的实时落点高亮与操作提示条（纯扩展名判定，零磁盘/网络盘 I/O）。
+    fn draw_image_drop_hover_overlay(
+        &self,
+        ctx: &egui::Context,
+        view: &GridViewport<'_>,
+        grid_content_rect: Rect,
+        painter: &egui::Painter,
+        role: GridLayer,
+    ) {
+        if self.chrome.dialog_modal || self.workspace.show_start || self.app.backstage {
+            return;
+        }
+        let hovered_img_count = Self::hovered_image_count(ctx);
         if hovered_img_count == 0 {
             return;
         }
@@ -4251,6 +4325,15 @@ impl SheetApp {
         }
 
         if drop_pos.is_some_and(|p| grid_content_rect.contains(p) && !view.on_page_content(p)) {
+            return;
+        }
+        // Another pane shows where the pictures go, or that it takes none.
+        if !drop_pos.is_some_and(|p| grid_content_rect.contains(p))
+            && (role != GridLayer::Active
+                || drop_pos.is_some_and(|p| {
+                    self.over_comparison_pane(p) || self.grid_cell_at_pos(p).is_some()
+                }))
+        {
             return;
         }
         let target = drop_pos
@@ -4281,9 +4364,6 @@ impl SheetApp {
             );
         }
 
-        if grid_content_rect.width() <= 140.0 || grid_content_rect.height() <= 72.0 {
-            return;
-        }
         let shift_embed = self.drop_shift_held(ctx);
         let cell_label = cell_name(mr1, mc1);
         let title = match (shift_embed, hovered_img_count) {
@@ -4298,42 +4378,7 @@ impl SheetApp {
             "按住 Shift 嵌入单元格（随行排序筛选）"
         };
 
-        let banner_w = (grid_content_rect.width() - 32.0).clamp(210.0, 320.0);
-        let banner_h = 52.0;
-        let banner_rect = Rect::from_center_size(
-            egui::pos2(
-                grid_content_rect.center().x,
-                (grid_content_rect.top() + 38.0).min(grid_content_rect.center().y),
-            ),
-            Vec2::new(banner_w, banner_h),
-        );
-        clip_painter.rect(
-            banner_rect,
-            10.0_f32,
-            pal.dialog_bg,
-            Stroke::new(1.5_f32, pal.accent),
-            egui::StrokeKind::Inside,
-        );
-        let icon_rect = Rect::from_center_size(
-            egui::pos2(banner_rect.left() + 22.0, banner_rect.center().y),
-            Vec2::splat(18.0),
-        );
-        ui_icons::draw(&clip_painter, icon_rect, Icon::Image, pal.accent);
-        ui_kit::paint_medium(
-            &clip_painter,
-            egui::pos2(banner_rect.left() + 40.0, banner_rect.center().y - 8.0),
-            Align2::LEFT_CENTER,
-            &title,
-            12.5,
-            pal.text,
-        );
-        clip_painter.text(
-            egui::pos2(banner_rect.left() + 40.0, banner_rect.center().y + 10.0),
-            Align2::LEFT_CENTER,
-            subtitle,
-            FontId::proportional(11.0),
-            pal.text_weak,
-        );
+        paint_drop_banner(painter, grid_content_rect, &title, subtitle, pal.accent);
     }
 
     fn pointer_over_canvas_object(

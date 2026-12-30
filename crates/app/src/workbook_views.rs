@@ -735,6 +735,7 @@ impl SheetApp {
         tiles.sort_by_key(|(i, _)| *i == panes.active);
         let tile_count = tiles.len();
         self.caches.cf_inputs.prepare_split_frame(&mut self.caches.cf_cache);
+        let mut other_hits = Vec::with_capacity(tile_count - 1);
         for (order_idx, (i, tile)) in tiles.into_iter().enumerate() {
             let is_last = order_idx + 1 == tile_count;
             self.caches.cf_inputs.enter_split_slot(i, &mut self.caches.cf_cache);
@@ -750,8 +751,12 @@ impl SheetApp {
             // Keep wheel scrolling responsive when another quadrant has keyboard focus.
             panes.offsets[i] = self.interaction.scroll_target.take().unwrap_or(self.doc.view.scroll);
             self.caches.cf_inputs.leave_split_slot(i, is_last, &mut self.caches.cf_cache);
+            if !is_last {
+                other_hits.extend(self.interaction.last_grid_hit.take());
+            }
         }
         self.caches.cf_inputs.finish_split_frame();
+        self.interaction.split_grid_hits = other_hits;
         let split_bar_col = crate::theme::palette().card_border;
         for bar in bars {
             ui.painter().rect_filled(bar, 0., split_bar_col);

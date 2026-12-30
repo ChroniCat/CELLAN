@@ -121,9 +121,10 @@ impl SheetApp {
             | "PasteFormulasItem" | "PasteTransposeItem"
             | "PasteFormatsItem" | "PasteNoBordersItem" | "PasteColWidthsItem"
             | "PasteLinkItem" | "PasteAsPicItem" => {
-                st.enabled = self.clipboard.clip.is_some()
-                    || self.clipboard.clip_pic.is_some()
-                    || crate::office_clipboard::has_pasteable();
+                st.enabled = match id {
+                    "Paste" | "PasteMenu" | "PasteSplit" | "PasteDirectItem" => self.has_pasteable_clip(),
+                    _ => self.has_pasteable_cells(),
+                };
                 if !st.enabled {
                     st.tip = Some("剪贴板里没有可粘贴的内容".into());
                 }
@@ -1035,7 +1036,7 @@ impl SheetApp {
             "SetDefaultApp" => self.register_file_association(true),
 
             // ---------------------------------------------------- 开始
-            "Paste" => self.clip_paste(false, None),
+            "Paste" => self.paste_clipboard(false, None),
             "PasteValues" => self.paste_mode_exec(crate::wps_menus::PasteMode::Values, ctx),
             "PasteValuesVisible" => {
                 self.paste_mode_exec(crate::wps_menus::PasteMode::ValuesVisible, ctx)

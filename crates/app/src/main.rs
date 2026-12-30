@@ -1969,6 +1969,10 @@ impl structural_ops::StructuralOpsHost for SheetApp {
         SheetApp::replay_local_image_in_room(self)
     }
 
+    fn replay_runs_in_room(&mut self, redo: bool) -> bool {
+        SheetApp::replay_runs_in_room(self, redo)
+    }
+
     fn request_room_shift_replay(
         &mut self,
         id: u64,
@@ -5231,7 +5235,15 @@ impl SheetApp {
         blocked
     }
 
+    /// The sheet on screen is not yet the one being joined or opened, so nothing may be written to it.
     fn waiting_for_shared_snapshot(&mut self) -> bool {
+        // A member who reloads to join keeps working in the open book until the new one arrives.
+        if self.tasks.awaiting_open_workbook() && !self.tasks.joining_at(document_tasks::JoinStep::Loading) {
+            self.status = crate::i18n::pick(
+                "正在打开工作簿，完成后即可编辑", "Opening the workbook. Edit it when it is open.",
+            ).into();
+            return true;
+        }
         if self.is_collab_guest() && !self.doc.collab.joined_doc && !self.doc.collab.room_lost {
             self.status = "正在接收共享工作簿，完成同步后即可编辑".into();
             return true;
@@ -10547,7 +10559,7 @@ impl SheetApp {
             };
         }
         if let Some(values_only) = self.clipboard.grid_paste.as_ref().and_then(|hook| hook.take()) {
-            self.clip_paste(values_only, None);
+            self.paste_clipboard(values_only, None);
             return;
         }
         match post.intent {
@@ -10556,52 +10568,13 @@ impl SheetApp {
                 return;
             }
             PostKeyTipsIntent::Paste { values_only } => {
-                if !self.finish_edit_for_selection_command() {
-                    return;
-                }
-                if !values_only && self.clipboard.clip.is_none() {
-                    if self.clipboard.chart_clip_obj.is_some() && self.paste_chart_clipboard() {
-                        return;
-                    }
-                    if !self.clipboard.tb_clip_objs.is_empty() && self.tb_paste_clipboard() {
-                        return;
-                    }
-                    if let Some(mut pic) = self.clipboard.pic_clip_obj.clone() {
-                        if self.object_edit_allowed("粘贴图片") {
-                            let dr = pic.rect.2.saturating_sub(pic.rect.0).max(2);
-                            let dc = pic.rect.3.saturating_sub(pic.rect.1).max(2);
-                            let (r, c) = self.sel;
-                            pic.rect = (r, c, r.saturating_add(dr), c.saturating_add(dc));
-                            let before = self.wb.sheet(self.sheet_idx).pictures.clone();
-                            pic.name = format!("图片 {}", before.len() + 1);
-                            if self.net.is_some() {
-                                let mut after = before;
-                                after.push(pic);
-                                self.submit_pictures_patch_in_room(
-                                    "粘贴图片",
-                                    after,
-                                    Vec::new(),
-                                );
-                                return;
-                            }
-                            let mut after = before.clone();
-                            after.push(pic);
-                            let new_idx = after.len() - 1;
-                            self.wb.preview_sheet_pictures(self.sheet_idx, after);
-                            self.set_canvas_focus(app_state::CanvasFocus::Picture(new_idx));
-                            self.pic_commit("粘贴图片", before);
-                            self.status = "已粘贴图片（可撤销）".into();
-                        }
-                        return;
-                    }
-                }
                 let text = ctx.input(|i| {
                     i.events.iter().find_map(|e| match e {
                         egui::Event::Paste(t) => Some(t.clone()),
                         _ => None,
                     })
                 });
-                self.clip_paste(values_only, text);
+                self.paste_clipboard(values_only, text);
                 return;
             }
             PostKeyTipsIntent::OpenFind { replace } => {
@@ -21949,6 +21922,7 @@ impl doc_io::DocIoHost for SheetApp {
     fn has_shape_text_draft(&self) -> bool { SheetApp::has_shape_text_draft(self) }
     fn tab_has_queued_edits(&self, idx: usize) -> bool { SheetApp::tab_has_queued_edits(self, idx) }
     fn grid_cell_at_pos(&self, pos: egui::Pos2) -> Option<(u32, u32)> { SheetApp::grid_cell_at_pos(self, pos) }
+    fn over_comparison_pane(&self, pos: egui::Pos2) -> bool { SheetApp::over_comparison_pane(self, pos) }
     fn insert_cell_image_files_at(&mut self, paths: &[PathBuf], anchor: (u32, u32)) {
         SheetApp::insert_cell_image_files_at(self, paths, anchor);
     }
@@ -22639,7 +22613,7 @@ impl ctx_menu_ops::CtxMenuHost for SheetApp {
         use ctx_menu_ops::CtxHostOp as Op;
         match op {
             Op::ClipCopy { cut } => self.clip_copy(cut, ctx),
-            Op::ClipPaste => self.clip_paste(false, None),
+            Op::ClipPaste => self.paste_clipboard(false, None),
             Op::PasteSpecialApply => self.paste_special_apply(ctx),
             Op::PasteValuesVisible => self.paste_values_visible(ctx),
             Op::PasteAsPicture => self.paste_as_picture(ctx),
@@ -22846,6 +22820,9 @@ mod m5_equivalence_tests;
 
 #[cfg(test)]
 mod edit_contract_tests;
+
+#[cfg(test)]
+mod m5p1_canvas;
 
 #[cfg(test)]
 mod aesthetics_settings_tests;

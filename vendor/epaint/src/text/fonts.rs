@@ -1046,7 +1046,10 @@ impl FontImplCache {
 /// normal body text) and keeping layout metrics & glyph bitmaps strictly aligned.
 #[inline]
 fn quantize_font_size_for_atlas(size_points: f32, pixels_per_point: f32) -> f32 {
-    let clamped = size_points.at_least(0.1).at_most(2048.0);
+    // A 409 pt cell at 400% uses 2181 logical pixels. Glyph masks are bounded separately,
+    // so layout can retain the full size even on a high-density screen.
+    const MAX_LOGICAL_SIZE: f32 = 4096.0;
+    let clamped = size_points.at_least(0.1).at_most(MAX_LOGICAL_SIZE);
     let ppp = pixels_per_point.max(0.1);
     let px = clamped * ppp;
     let step = if px <= 20.0 {
@@ -1061,7 +1064,7 @@ fn quantize_font_size_for_atlas(size_points: f32, pixels_per_point: f32) -> f32 
         8.0
     };
     let quantized_px = ((px / step).round() * step).max(0.5);
-    (quantized_px / ppp).at_least(0.1).at_most(2048.0)
+    (quantized_px / ppp).at_least(0.1).at_most(MAX_LOGICAL_SIZE)
 }
 
 #[cfg(test)]

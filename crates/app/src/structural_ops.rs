@@ -520,6 +520,10 @@ pub(crate) trait StructuralOpsHost {
 
     // 房间回放、审计、广播与跨工作簿辅助
     fn replay_local_image_in_room(&mut self) -> Option<bool>;
+    /// Hand the next step to the room when it gives character formats back to cells.
+    fn replay_runs_in_room(&mut self, _redo: bool) -> bool {
+        false
+    }
     fn request_room_shift_replay(
         &mut self,
         id: u64,
@@ -3934,11 +3938,17 @@ pub(crate) fn activate_sheet_tab(host: &mut impl StructuralOpsHost, idx: usize) 
     if !host.finish_pending_edit() || !switch_sheet_view(host, idx) {
         return false;
     }
+    leave_other_sheet_group(host);
+    true
+}
+
+/// A sheet group only lasts while its own sheets are shown. However the user gets to another
+/// sheet, the next input belongs to that sheet alone.
+fn leave_other_sheet_group(host: &mut impl StructuralOpsHost) {
     let ctx = host.ctx_mut();
-    if !ctx.selected_sheets.contains(&idx) {
+    if !ctx.selected_sheets.contains(&*ctx.sheet_idx) {
         ctx.selected_sheets.clear();
     }
-    true
 }
 
 /// UI-16：工作表列表的搜索过滤（隐藏表不参与）。
@@ -6435,6 +6445,12 @@ pub(crate) fn apply_undo(host: &mut impl StructuralOpsHost, redo: bool) -> bool 
                 return false;
             }
         }
+        // Keep the normal protection and lease checks above. A plain cell broadcast would
+        // restore the text on all peers but its character formatting on just one of them.
+        if (ctx.net.is_some() || ctx.collab.room_lost) && ctx.undo.next_gives_runs(redo) {
+            drop(ctx);
+            return host.replay_runs_in_room(redo);
+        }
         // 协作时：只回退仍然是我改成的样子的格子（永久 LWW 归属冲突；临时编辑锁已在上方原子拦截）
         let owner = ctx.collab.peer.as_ref();
         let permutation = site.and_then(|_| ctx.undo.next_sort_permutation(redo));
@@ -7678,6 +7694,7 @@ pub(crate) fn switch_sheet_view(host: &mut impl StructuralOpsHost, idx: usize) -
     host.drop_merge_confirmation();
     // 保留跨表格式刷（同工作簿内切换页签不应取消格式刷；切换文档时由 wb_epoch 自动失效）
     load_sheet_view(host, idx);
+    leave_other_sheet_group(host);
     true
 }
 

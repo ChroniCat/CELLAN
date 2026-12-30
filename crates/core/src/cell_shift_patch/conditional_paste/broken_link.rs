@@ -28,6 +28,14 @@ fn same_book((part, target): (&str, &str), link: &ExternalBook) -> bool {
     (!part.is_empty() && part == link.part) || target.eq_ignore_ascii_case(&link.target)
 }
 
+/// Changing the source keeps the part, so only the stored path tells the two apart.
+fn same_source(a: &ExternalBook, b: &ExternalBook) -> bool {
+    match (&a.abs, &b.abs) {
+        (Some(a), Some(b)) => a.eq_ignore_ascii_case(b),
+        _ => a.target.eq_ignore_ascii_case(&b.target),
+    }
+}
+
 impl BrokenLink {
     pub(super) fn between(before: &Workbook, after: &Workbook, position: usize) -> Option<Self> {
         let book = before.links.get(position)?.clone();
@@ -56,8 +64,20 @@ impl BrokenLink {
             && external_links_cache_budget_ok(std::iter::once(&self.book))
     }
 
-    /// The workbook still lists the same links in the same order.
+    /// The formulas become the numbers that the link had when the edit was made, so the link
+    /// still has to lead to the same workbook and hold the same values.
     pub(super) fn matches(&self, wb: &Workbook, forward: bool) -> bool {
+        self.lists_same_links(wb, forward)
+            && (!forward || wb.links.get(self.position).is_some_and(|link| {
+                same_source(&self.book, link)
+                    && self.book.sheets == link.sheets
+                    && self.book.defined_names == link.defined_names
+                    && self.book.cache == link.cache
+            }))
+    }
+
+    /// The workbook still lists the same links in the same order.
+    fn lists_same_links(&self, wb: &Workbook, forward: bool) -> bool {
         let mut expected: Vec<(&str, &str)> =
             self.kept.iter().map(|(p, t)| (p.as_str(), t.as_str())).collect();
         if forward {
@@ -73,7 +93,7 @@ impl BrokenLink {
     }
 
     pub(super) fn apply(&self, wb: &mut Workbook, forward: bool) {
-        if !self.matches(wb, forward) {
+        if !self.lists_same_links(wb, forward) {
             return;
         }
         if forward {

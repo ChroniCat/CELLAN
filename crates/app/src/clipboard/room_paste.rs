@@ -33,9 +33,17 @@ pub(crate) struct QueuedPaste {
     race_retries: u8,
     badge: Option<LastPasteState>,
     pub(crate) local_image_redo: Option<u64>,
+    local_step: Option<LocalStep>,
     ai_undo: Option<(usize, u64)>,
     /// The AI was already told this edit could not be confirmed: never resubmit it later.
     abandoned: bool,
+}
+
+/// A step of the local history that the room is asked to replay.
+struct LocalStep {
+    entry: u64,
+    redo: bool,
+    status: String,
 }
 
 impl QueuedPaste {
@@ -333,6 +341,7 @@ impl SheetApp {
             race_retries: 0,
             badge,
             local_image_redo: None,
+            local_step: None,
             ai_undo: None,
             abandoned: false,
         });
@@ -392,10 +401,81 @@ impl SheetApp {
         });
     }
 
+    /// Cell messages carry no character formats, so a local step that gives them back to cells
+    /// goes to the room as one edit. Only the host's acceptance moves it to the other stack.
+    pub(crate) fn replay_runs_in_room(&mut self, redo: bool) -> bool {
+        let Some(net) = self.net.as_ref() else {
+            self.status = "协作连接中断，请重连后再恢复分段格式".into();
+            return false;
+        };
+        let Some(entry) = (if redo { self.undo.top_redo_id() } else { self.undo.top_undo_id() }) else {
+            return false;
+        };
+        if self.doc.collab.shift_intro.conditional_queue.iter()
+            .any(|q| q.local_step.as_ref().is_some_and(|step| step.entry == entry))
+        {
+            self.status = "此笔协作编辑已排队，等待主持人确认".into();
+            return true;
+        }
+        let site = net.site;
+        let peer = self.doc.collab.peer.as_ref();
+        let style_only = self.undo.next_style_only_cells(redo);
+        let Some((patch, skipped)) = self.undo.next_step_for_room(
+            &self.wb,
+            redo,
+            |sheet, range| self.range_edit_allowed(sheet, range),
+            |sheet, row, col, _| {
+                peer.is_some_and(|p| {
+                    style_only.contains(&(sheet, row, col))
+                        || p.cells.get(&(sheet, row, col)).is_none_or(|op| op.site == site)
+                })
+            },
+        ) else {
+            self.status = "无法在共享工作簿中同步恢复这一步的分段格式，请先核对单元格，历史记录已保留".into();
+            return false;
+        };
+        let patch = Arc::new(RoomTxPatch::ConditionalPaste(patch));
+        let Ok(id) = getrandom::u64() else {
+            self.status = "无法创建协作编辑，请重试".into();
+            return false;
+        };
+        if !self.queue_room_paste(id, CellShiftPhase::Forward, patch, None) {
+            return false;
+        }
+        let label = if redo { self.undo.redo_label() } else { self.undo.undo_label() }.unwrap_or_default();
+        let mut status = format!("{}：{label}", if redo { "重做" } else { "撤销" });
+        if skipped > 0 {
+            status.push_str(&format!("（{skipped} 格已被其他用户修改，已跳过）"));
+        }
+        if let Some(q) = self.doc.collab.shift_intro.conditional_queue.back_mut() {
+            q.local_step = Some(LocalStep { entry, redo, status });
+        }
+        true
+    }
+
+    fn queued_step(&self, id: u64) -> Option<&LocalStep> {
+        self.doc.collab.shift_intro.conditional_queue.iter().find(|q| q.id == id)?.local_step.as_ref()
+    }
+
+    pub(crate) fn queued_local_step(&self, id: u64) -> Option<(u64, bool)> {
+        self.queued_step(id).map(|step| (step.entry, step.redo))
+    }
+
+    pub(crate) fn queued_step_status(&self, id: u64) -> Option<String> {
+        self.queued_step(id).map(|step| step.status.clone())
+    }
+
     /// Mark only the explicitly requested AI undo. Ordinary Ctrl+Z must never
     /// start a chain of additional undo requests when its acknowledgement arrives.
     pub(crate) fn bind_queued_ai_undo(&mut self, message: usize, entry: u64) {
-        let Some((tx, patch)) = self.undo.next_room_tx_patch(false) else { return };
+        let Some((tx, patch)) = self.undo.next_room_tx_patch(false) else {
+            if let Some(q) = self.doc.collab.shift_intro.conditional_queue.iter_mut()
+                .find(|q| q.local_step.as_ref().is_some_and(|step| step.entry == entry && !step.redo))
+            {
+                q.ai_undo = Some((message, entry));
+            }
+            return;
+        };
         if matches!(
             &*patch,
             sheetcore::tx::TxPatch::SheetTab(_)
@@ -468,14 +548,17 @@ impl SheetApp {
             // The retry checks the whole patch again, so an edit to the same cells still stops it.
             let raced = reason == crate::net::ROOM_EDIT_RACED && q.race_retries < MAX_RACE_RETRIES;
             q.race_retries += u8::from(raced);
-            q.state = if raced
+            if raced
                 || reason.contains("重连后宿主未确认")
                 || reason.contains("重连后主持人未确认")
             {
-                State::Waiting
+                q.state = State::Waiting;
+            } else if q.local_step.is_some() {
+                // The step is still in the history and can be undone again from there.
+                self.doc.collab.shift_intro.conditional_queue.pop_front();
             } else {
-                State::Conflict(reason.into())
-            };
+                q.state = State::Conflict(reason.into());
+            }
         }
     }
     pub(crate) fn poll_queued_paste(&mut self) {
@@ -538,6 +621,9 @@ impl SheetApp {
             Err(reason) => {
                 self.status = reason.clone();
                 q.state = State::Conflict(reason);
+                if q.local_step.is_some() {
+                    self.doc.collab.shift_intro.conditional_queue.pop_front();
+                }
             }
         }
     }

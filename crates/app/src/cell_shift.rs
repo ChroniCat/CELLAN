@@ -4269,6 +4269,7 @@ impl SheetApp {
         match &*patch {
             RoomTxPatch::ConditionalPaste(p) => {
                 let trimmed = local.then(|| self.queued_trim_count(id, phase)).flatten();
+                let replayed = local.then(|| self.queued_step_status(id)).flatten();
                 let record_move = patch.needs_record_move_sync();
                 let has_row_layout = p
                     .sheets
@@ -4466,7 +4467,7 @@ impl SheetApp {
                     (Some(_), CellShiftPhase::Forward) => "去除首尾空格已确认，部分单元格已有后续更改".into(),
                     (_, CellShiftPhase::Undo) => format!("已撤销{label}"),
                     (_, CellShiftPhase::Redo) => format!("已重做{label}"),
-                    _ => format!("已{label}"),
+                    _ => replayed.unwrap_or_else(|| format!("已{label}")),
                 };
                 true
             }
@@ -5791,23 +5792,28 @@ impl SheetApp {
             return;
         }
         if let Some(entry) = entry {
-            if redo {
-                self.audit_on_redo(entry);
+            self.settle_replayed_step(entry, redo, ai_undo);
+        }
+    }
+
+    /// The host accepted the undo or redo of one step. Go on with an AI undo it belongs to.
+    fn settle_replayed_step(&mut self, entry: u64, redo: bool, ai_undo: Option<(usize, u64)>) {
+        if redo {
+            self.audit_on_redo(entry);
+            return;
+        }
+        self.audit_on_undo(entry);
+        if let Some((idx, expected)) = ai_undo
+            && expected == entry
+            && self.ai.bound_doc_uid == Some(self.doc_uid)
+            && let Some(message) = self.ai.messages.get_mut(idx)
+            && message.undo_ids.last() == Some(&entry)
+        {
+            message.undo_ids.pop();
+            if let Some(&next) = message.undo_ids.last() {
+                self.doc.collab.shift_intro.resume_ai_undo = Some((idx, next));
             } else {
-                self.audit_on_undo(entry);
-                if let Some((idx, expected)) = ai_undo
-                    && expected == entry
-                    && self.ai.bound_doc_uid == Some(self.doc_uid)
-                    && let Some(message) = self.ai.messages.get_mut(idx)
-                    && message.undo_ids.last() == Some(&entry)
-                {
-                    message.undo_ids.pop();
-                    if let Some(&next) = message.undo_ids.last() {
-                        self.doc.collab.shift_intro.resume_ai_undo = Some((idx, next));
-                    } else {
-                        self.ai.status_hint = "已撤销本轮记录的表格编辑".into();
-                    }
-                }
+                self.ai.status_hint = "已撤销本轮记录的表格编辑".into();
             }
         }
     }
@@ -5820,6 +5826,7 @@ impl SheetApp {
     ) {
         let preverified = std::mem::take(&mut self.doc.collab.shift_intro.history_patch_preverified);
         let image_redo = self.queued_local_image_redo(id);
+        let local_step = self.queued_local_step(id);
         let ai_undo = if phase == CellShiftPhase::Undo
             && matches!(
                 &*patch,
@@ -5841,6 +5848,10 @@ impl SheetApp {
                 self.audit_on_redo(entry);
                 return;
             }
+            if let Some((entry, redo)) = local_step && self.undo.confirm_step_from_room(entry, redo) {
+                self.settle_replayed_step(entry, redo, ai_undo);
+                return;
+            }
             if preverified || patch.can_install(&self.wb) {
                 self.undo.push_room_tx_patch(id, patch, &self.wb);
             }
@@ -5856,23 +5867,7 @@ impl SheetApp {
             return;
         }
         if let Some(entry) = entry {
-            if redo {
-                self.audit_on_redo(entry);
-            } else {
-                self.audit_on_undo(entry);
-                if let Some((idx, expected)) = ai_undo
-                    && expected == entry && self.ai.bound_doc_uid == Some(self.doc_uid)
-                    && let Some(message) = self.ai.messages.get_mut(idx)
-                    && message.undo_ids.last() == Some(&entry)
-                {
-                    message.undo_ids.pop();
-                    if let Some(&next) = message.undo_ids.last() {
-                        self.doc.collab.shift_intro.resume_ai_undo = Some((idx, next));
-                    } else {
-                        self.ai.status_hint = "已撤销本轮记录的表格编辑".into();
-                    }
-                }
-            }
+            self.settle_replayed_step(entry, redo, ai_undo);
         }
     }
 }

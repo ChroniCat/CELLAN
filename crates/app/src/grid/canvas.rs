@@ -549,7 +549,8 @@ impl SheetApp {
             }
             crate::shape_geometry::paint_textbox_shape(&pt_body, r, tb, view.object_zoom(), canvas_pal.info_fg);
 
-            if !tb.text.is_empty() && !tb.kind.is_line_like() && editing_tb_idx != Some(i) {
+            let text = tb.shown_text(&self.wb, self.sheet_idx);
+            if !text.is_empty() && !tb.kind.is_line_like() && editing_tb_idx != Some(i) {
                 let text_clip = r.expand(if tb.rot_deg.abs() > 0.5 { 24.0 } else { 0.0 }).intersect(grid_body_clip);
                 let tpt = painter.with_clip_rect(text_clip);
                 let fs = (tb.size * 4.0 / 3.0 * view.object_zoom()).max(6.0);
@@ -573,7 +574,7 @@ impl SheetApp {
                 };
                 let galley = cached_canvas_galley(
                     &tpt,
-                    &tb.text,
+                    &text,
                     font,
                     col,
                     tb.bold,
@@ -603,7 +604,7 @@ impl SheetApp {
                     r.top(),
                     r.width(),
                     r.height(),
-                    tb.text,
+                    text,
                     tb.size,
                     tb.fill,
                     tb.line
