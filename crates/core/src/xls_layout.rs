@@ -38,6 +38,9 @@ pub struct SheetSizes {
     pub rows: Vec<(u32, f32)>,
     /// 工作表 `DEFAULTROWHEIGHT (0x0225)` 像素高（非默认 0x00FF 且非零高时）
     pub default_row_height: Option<f32>,
+    pub default_col_width: Option<f32>,
+    pub rows_hidden_by_default: bool,
+    pub visible_rows: Vec<u32>,
     /// `fUnsynced == 0` 的非默认自适应行高行号集合
     pub auto_row_heights: Vec<u32>,
 }
@@ -55,6 +58,38 @@ const BOUNDSHEET: u16 = 0x0085;
 const WINDOW1: u16 = 0x003D;
 const SELECTION: u16 = 0x001D;
 const PALETTE: u16 = 0x0092;
+pub(crate) const STANDARDWIDTH: u16 = 0x0099;
+pub(crate) const USERSVIEWBEGIN: u16 = 0x01AA;
+const USERSVIEWEND: u16 = 0x01AB;
+
+/// 自定义视图中的打印、窗口与筛选记录独立于主视图。保留整个片段。
+pub(crate) fn after_saved_view(data: &[u8], mut pos: usize) -> Option<usize> {
+    while pos + 4 <= data.len() {
+        let id = u16le(data, pos)?;
+        pos += 4 + usize::from(u16le(data, pos + 2)?);
+        if pos > data.len() || matches!(id, USERSVIEWBEGIN | BOF | 0x000A) {
+            return None;
+        }
+        if id == USERSVIEWEND {
+            return Some(pos);
+        }
+    }
+    None
+}
+
+pub(crate) fn hidden_rows(
+    by_default: bool, visible: &[u32], hidden: &[u32],
+) -> crate::layout::HiddenIndices {
+    use crate::layout::HiddenIndices;
+    if !by_default {
+        return HiddenIndices::from_intervals(hidden.iter().map(|&r| (r, r)));
+    }
+    let mut result = HiddenIndices::from_intervals([(0, u16::MAX as u32)]);
+    for row in visible {
+        result.remove(row);
+    }
+    result
+}
 const COLINFO: u16 = 0x007D;
 const ROW: u16 = 0x0208;
 pub(crate) const DEFAULTROWHEIGHT: u16 = 0x0225;
@@ -820,6 +855,11 @@ pub(crate) const DEFAULT_COLDX: u16 = 9 * 256;
 /// `fUserSet`: somebody chose the width of the column.
 pub(crate) const COL_USER_SET: u16 = 0x0002;
 
+pub(crate) fn standard_width(body: &[u8]) -> Option<f32> {
+    let chars = u16le(body, 0)? as f32 / 256.;
+    (chars > 0.).then(|| crate::layout::col_width_to_px(chars))
+}
+
 /// Whether a COLINFO only repeats the default width.
 pub(crate) fn has_default_width(body: &[u8]) -> bool {
     u16le(body, 4) == Some(DEFAULT_COLDX) && u16le(body, 8).is_some_and(|bits| bits & COL_USER_SET == 0)
@@ -1082,6 +1122,11 @@ pub fn parse(stream: &[u8]) -> XlsSizes {
                 BOF => stream_depth += 1,
                 0x000A if stream_depth > 1 => stream_depth -= 1,
                 _ if stream_depth > 1 => {}
+                USERSVIEWBEGIN => {
+                    let Some(next) = after_saved_view(stream, body_end) else { break };
+                    i = next;
+                    continue;
+                }
                 0x0012 | 0x0013 | 0x0063 | 0x00dd if body.len()>=2 => {
                     let n = u16le(body,0).unwrap();
                     let p=out.sheets[si].protection.get_or_insert_with(||crate::protection::SheetProtection {
@@ -1174,6 +1219,7 @@ pub fn parse(stream: &[u8]) -> XlsSizes {
                         link.tooltip = tip;
                     }
                 }
+                STANDARDWIDTH => out.sheets[si].default_col_width = standard_width(body),
                 COLINFO if body.len() >= 6 => {
                     if let Some((start, end)) = physical_columns(body) {
                         let flags = u16le(body, 8).unwrap_or(0);
@@ -1190,13 +1236,14 @@ pub fn parse(stream: &[u8]) -> XlsSizes {
                         && chars > 0.0 && !has_default_width(body)
                     {
                         let px = crate::layout::col_width_to_px(chars);
-                        if (px - crate::layout::DEFAULT_COL_W).abs() > 0.5 {
+                        if (px - out.sheets[si].default_col_width.unwrap_or(crate::layout::DEFAULT_COL_W)).abs() > 0.5 {
                             out.sheets[si].cols.push((first, last, px));
                         }
                     }
                 }
                 DEFAULTROWHEIGHT if body.len() >= 4 => {
                     out.sheets[si].default_row_height = decode_default_row_height_px(body);
+                    out.sheets[si].rows_hidden_by_default = body[0] & 2 != 0;
                 }
                 ROW if body.len() >= 8 => {
                     // ROW: rw(0) colMic(2) colMac(4) miyRw(6) ... grbit(12)
@@ -1207,6 +1254,8 @@ pub fn parse(stream: &[u8]) -> XlsSizes {
                     }
                     if grbit & 0x20 != 0 {
                         out.sheets[si].hidden_rows.push(r);
+                    } else if out.sheets[si].rows_hidden_by_default {
+                        out.sheets[si].visible_rows.push(r);
                     }
                     let raw_miy_rw = u16le(body, 6).unwrap();
                     if let Some((px, is_auto)) = decode_biff_row_height(

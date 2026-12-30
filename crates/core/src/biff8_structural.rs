@@ -3040,11 +3040,11 @@ fn is_cell_table_record(id: u16) -> bool {
     )
 }
 
-fn default_row_body(rw: u16, height_twips: u16) -> [u8; 16] {
+fn default_row_body(rw: u16, height_twips: u16, hidden: bool) -> [u8; 16] {
     let mut b = [0u8; 16];
     write_u16le(&mut b, 0, rw);
     write_u16le(&mut b, 6, height_twips);
-    write_u16le(&mut b, 12, DEFAULT_ROW_GRBIT);
+    write_u16le(&mut b, 12, DEFAULT_ROW_GRBIT | (u16::from(hidden) << 5));
     write_u16le(&mut b, 14, DEFAULT_CELL_XF);
     b
 }
@@ -3164,6 +3164,7 @@ struct ParsedCellTable {
     index_item_idx: Option<usize>,
     dims_item_idx: Option<usize>,
     default_row_height: u16,
+    default_hidden: bool,
     col_default_xfs: [Option<u16>; 256],
     orig_dbcell_count: usize,
     rows: BTreeMap<u16, OwnedRowData>,
@@ -3175,6 +3176,7 @@ fn parse_cell_table(items: &[TopItem]) -> Result<ParsedCellTable> {
     let mut index_item_idx = None;
     let mut dims_item_idx = None;
     let mut default_row_height = FALLBACK_ROW_HEIGHT_TWIPS;
+    let mut default_hidden = false;
     let mut col_default_xfs = [None; 256];
     let mut has_autofilter = false;
 
@@ -3198,6 +3200,7 @@ fn parse_cell_table(items: &[TopItem]) -> Result<ParsedCellTable> {
                 dims_item_idx = Some(idx);
             }
             DEFAULTROWHEIGHT if body.len() >= 4 => {
+                default_hidden = body[0] & 2 != 0;
                 let h = u16le(body, 2)?;
                 if h != 0 && h != 0x00FF {
                     default_row_height = h;
@@ -3292,7 +3295,7 @@ fn parse_cell_table(items: &[TopItem]) -> Result<ParsedCellTable> {
                 push_rec(&mut raw, *id, body)?;
                 rows.entry(rw)
                     .or_insert_with(|| OwnedRowData {
-                        body: default_row_body(rw, default_row_height),
+                        body: default_row_body(rw, default_row_height, default_hidden),
                         had_explicit_row_rec: false,
                         items: Vec::new(),
                     })
@@ -3327,7 +3330,7 @@ fn parse_cell_table(items: &[TopItem]) -> Result<ParsedCellTable> {
                 }
                 rows.entry(rw)
                     .or_insert_with(|| OwnedRowData {
-                        body: default_row_body(rw, default_row_height),
+                        body: default_row_body(rw, default_row_height, default_hidden),
                         had_explicit_row_rec: false,
                         items: Vec::new(),
                     })
@@ -3351,7 +3354,7 @@ fn parse_cell_table(items: &[TopItem]) -> Result<ParsedCellTable> {
                 }
                 rows.entry(rw)
                     .or_insert_with(|| OwnedRowData {
-                        body: default_row_body(rw, default_row_height),
+                        body: default_row_body(rw, default_row_height, default_hidden),
                         had_explicit_row_rec: false,
                         items: Vec::new(),
                     })
@@ -3375,7 +3378,7 @@ fn parse_cell_table(items: &[TopItem]) -> Result<ParsedCellTable> {
                 }
                 rows.entry(rw)
                     .or_insert_with(|| OwnedRowData {
-                        body: default_row_body(rw, default_row_height),
+                        body: default_row_body(rw, default_row_height, default_hidden),
                         had_explicit_row_rec: false,
                         items: Vec::new(),
                     })
@@ -3525,7 +3528,7 @@ fn parse_cell_table(items: &[TopItem]) -> Result<ParsedCellTable> {
 
                 rows.entry(rw)
                     .or_insert_with(|| OwnedRowData {
-                        body: default_row_body(rw, default_row_height),
+                        body: default_row_body(rw, default_row_height, default_hidden),
                         had_explicit_row_rec: false,
                         items: Vec::new(),
                     })
@@ -3577,6 +3580,7 @@ fn parse_cell_table(items: &[TopItem]) -> Result<ParsedCellTable> {
         index_item_idx,
         dims_item_idx,
         default_row_height,
+        default_hidden,
         col_default_xfs,
         orig_dbcell_count,
         rows,
@@ -5816,7 +5820,7 @@ fn rewrite_sheet_with_edits(
         parsed.rows.insert(
             rw,
             OwnedRowData {
-                body: default_row_body(rw, parsed.default_row_height),
+                body: default_row_body(rw, parsed.default_row_height, parsed.default_hidden),
                 had_explicit_row_rec: emit_blocks,
                 items: Vec::new(),
             },

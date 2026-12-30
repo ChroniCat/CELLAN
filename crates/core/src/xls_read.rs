@@ -1511,6 +1511,8 @@ fn parse_biff_worksheet_slot(
     let mut saw_sheet_protection = false;
     let mut hidden_cols: Vec<(u32, u32)> = Vec::new();
     let mut hidden_rows: Vec<u32> = Vec::new();
+    let mut rows_hidden_by_default = false;
+    let mut visible_rows = Vec::new();
     let mut pending_string: Option<(u32, u32)> = None;
     let mut last_formula_cell: Option<(u32, u32)> = None;
     let mut shared_formulas: HashMap<(u32, u32), ((u32, u32), Cow<'_, [u8]>, Cow<'_, [u8]>)> =
@@ -1533,6 +1535,11 @@ fn parse_biff_worksheet_slot(
             break;
         }
 
+        if typ == crate::xls_layout::USERSVIEWBEGIN && stream_depth == 1 {
+            p = crate::xls_layout::after_saved_view(&stream[..limit], be)
+                .ok_or_else(|| anyhow::anyhow!("工作表 {} 的自定义视图不完整", sh.name))?;
+            continue;
+        }
         // Fast-path hot cell records that never match biff_unmodeled_feature and cannot
         // participate in DVAL/DV unless an active DVAL collection is open.
         let is_hot_cell = matches!(
@@ -1819,7 +1826,12 @@ fn parse_biff_worksheet_slot(
                     push_biff_cell_style(sh, &mut pending_styles, r, c1 + k as u32, sid);
                 }
             }
-            FORMULA if body.len() >= 14 => {
+            FORMULA if body.len() < 14 => {
+                formulas_complete = false;
+                formula_issues.push((sh.name.clone(), u16le(body, 0).unwrap_or(0) as u32,
+                    u16le(body, 2).unwrap_or(0) as u32, "FORMULA 记录不完整".into()));
+            }
+            FORMULA => {
                 let (payload, after) = assemble_continued(stream, bs, len);
                 let r = u16le(&payload, 0).unwrap() as u32;
                 let c = u16le(&payload, 2).unwrap() as u32;
@@ -1858,8 +1870,14 @@ fn parse_biff_worksheet_slot(
 
                 let mut formula_str: Option<Arc<str>> = None;
                 let mut is_ptg_exp = false;
-                if payload.len() >= 22 {
-                    let cce = u16le(&payload, 20).unwrap() as usize;
+                let cce = usize::from(u16le(&payload, 20).unwrap_or(0));
+                if cce == 0 || 22 + cce > payload.len() {
+                    formulas_complete = false;
+                    formula_issues.push((sh.name.clone(), r, c, format!(
+                        "FORMULA 的公式长度异常（声明 {cce} 字节，记录剩余 {} 字节）",
+                        payload.len().saturating_sub(22)
+                    )));
+                } else {
                     if let Some(rgce) = payload.get(22..22 + cce) {
                         let rgcb = &payload[22 + cce..];
                         if rgce.len() == 5 && rgce[0] == 0x01 {
@@ -2073,6 +2091,11 @@ fn parse_biff_worksheet_slot(
                     ));
                 }
             }
+            crate::xls_layout::STANDARDWIDTH => {
+                if let Some(px) = crate::xls_layout::standard_width(body) {
+                    sh.cols.set_default(px);
+                }
+            }
             COLINFO if body.len() >= 6 => {
                 if let Some((c1, c2)) = crate::xls_layout::physical_columns(body) {
                     let flags = u16le(body, 8).unwrap_or(0);
@@ -2086,7 +2109,7 @@ fn parse_biff_worksheet_slot(
                     let chars = u16le(body, 4).unwrap() as f32 / 256.0;
                     if chars > 0.0 && !crate::xls_layout::has_default_width(body) {
                         let px = crate::layout::col_width_to_px(chars);
-                        if (px - crate::layout::DEFAULT_COL_W).abs() > 0.5 {
+                        if (px - sh.cols.default_size()).abs() > 0.5 {
                             if c2.saturating_sub(c1) < 1024 {
                                 for col in c1..=c2 {
                                     col_widths.push((col, px));
@@ -2111,6 +2134,7 @@ fn parse_biff_worksheet_slot(
             }
             crate::xls_layout::DEFAULTROWHEIGHT if body.len() >= 4 => {
                 default_row_px = crate::xls_layout::decode_default_row_height_px(body);
+                rows_hidden_by_default = body[0] & 2 != 0;
             }
             ROW_REC if body.len() >= 8 => {
                 let r = u16le(body, 0).unwrap() as u32;
@@ -2120,6 +2144,8 @@ fn parse_biff_worksheet_slot(
                 }
                 if grbit & 0x0020 != 0 {
                     hidden_rows.push(r);
+                } else if rows_hidden_by_default {
+                    visible_rows.push(r);
                 }
                 let raw_miy_rw = u16le(body, 6).unwrap();
                 if let Some((px, is_auto)) =
@@ -2427,9 +2453,8 @@ fn parse_biff_worksheet_slot(
     if !hidden_cols.is_empty() {
         sh.hidden_cols = crate::layout::HiddenIndices::from_intervals(hidden_cols.into_iter());
     }
-    if !hidden_rows.is_empty() {
-        sh.hidden_rows_user =
-            crate::layout::HiddenIndices::from_intervals(hidden_rows.into_iter().map(|r| (r, r)));
+    if rows_hidden_by_default || !hidden_rows.is_empty() {
+        sh.hidden_rows_user = crate::xls_layout::hidden_rows(rows_hidden_by_default, &visible_rows, &hidden_rows);
     }
     sh.protection = sh
         .protection

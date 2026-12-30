@@ -2925,3 +2925,6 @@ mod xlfn_table_tests {
         assert_eq!(decoded_patch, table_patch);
     }
 }
+
+#[cfg(test)]
+mod m5p2a_legacy;

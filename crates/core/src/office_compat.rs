@@ -645,6 +645,7 @@ pub(crate) struct BiffPreflight {
     /// pivots/filters/arrays/user-defined names/complex links/tab colors/outlines)
     /// that require Office COM conversion for full fidelity.
     pub(crate) needs_office: bool,
+    pub(crate) has_saved_views: bool,
     /// Presentation only. References still prohibit Office conversion.
     pub(crate) preserved_references_only: bool,
     /// If another feature routes this workbook through Office, import its BIFF
@@ -1004,6 +1005,7 @@ pub(crate) fn preflight_biff(path: &Path) -> Result<Option<BiffPreflight>> {
                 has_uncalced: false,
                 has_shared_formulas: false,
                 needs_office: false,
+                has_saved_views: false,
                 preserved_references_only: false,
                 has_character_resources: false,
                 native_validation_properties: false,
@@ -1037,6 +1039,7 @@ pub(crate) fn preflight_biff(path: &Path) -> Result<Option<BiffPreflight>> {
                 has_uncalced: false,
                 has_shared_formulas: false,
                 needs_office: false,
+                has_saved_views: false,
                 preserved_references_only: false,
                 has_character_resources: false,
                 native_validation_properties: false,
@@ -1110,6 +1113,7 @@ pub(crate) fn preflight_biff(path: &Path) -> Result<Option<BiffPreflight>> {
         let mut has_uncalced = false;
         let mut has_shared_formulas = false;
         let mut needs_office = false;
+        let mut has_saved_views = false;
         let mut has_preservable_reference = false;
         let mut has_names_or_drawings = false;
         let mut reference_records_complete = true;
@@ -1365,6 +1369,10 @@ pub(crate) fn preflight_biff(path: &Path) -> Result<Option<BiffPreflight>> {
                     0x0871 | 0x0872 | 0x0877 | 0x0878 => {
                         needs_office |= !crate::xls_table::is_modeled_table_record(tag, body);
                     }
+                    0x01A9 | crate::xls_layout::USERSVIEWBEGIN => {
+                        has_saved_views = true;
+                        needs_office = true;
+                    }
                     // Unmodeled BIFF8 feature records requiring Office conversion.
                     0x005D // Other OBJ
                     | 0x001C                          // NOTE (comments)
@@ -1476,6 +1484,7 @@ pub(crate) fn preflight_biff(path: &Path) -> Result<Option<BiffPreflight>> {
             has_uncalced,
             has_shared_formulas,
             needs_office: needs_office || has_names_or_drawings,
+            has_saved_views,
             preserved_references_only,
             native_validation_properties,
             has_character_resources,

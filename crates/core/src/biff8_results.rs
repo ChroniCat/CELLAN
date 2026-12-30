@@ -25,7 +25,7 @@ const TABLE: u16 = 0x0236;
 
 #[derive(Default)]
 pub(crate) struct ResultEdits {
-    /// 8-byte result fields, overwritten in place.
+    /// Fixed-size result fields and unchanged-length STRING records, overwritten in place.
     pub(crate) fields: Vec<Edit>,
     /// The `STRING` records after a formula, whose length may change, with its result field.
     texts: Vec<(Edit, Option<Edit>)>,
@@ -140,12 +140,10 @@ pub(crate) fn plan(data: &[u8], layout: &WorkbookLayout, wb: &Workbook) -> Resul
                 ) => Value::Error(ErrKind::Value),
                 value => value,
             };
-            let Ok((stored, text)) = (match &value {
+            let (stored, text) = match &value {
                 Value::Text(text) if text.is_empty() => encode_formula_cached(&Value::Empty),
                 value => encode_formula_cached(value),
-            }) else {
-                return Ok(());
-            };
+            }.context("公式计算结果超出旧版 .xls 缓存的编码范围")?;
             let was = &data[field.clone()];
             // Behind the shared, array or table definition that belongs to the formula.
             let mut at = rec.end;
@@ -177,8 +175,11 @@ pub(crate) fn plan(data: &[u8], layout: &WorkbookLayout, wb: &Workbook) -> Resul
                 emit_string_rec(&mut records, text)?;
             }
             let result = (!same_result(was, &stored)).then(|| (field, stored.to_vec()));
-            if old.is_empty() && records.is_empty() {
+            if old.len() == records.len() {
                 edits.fields.extend(result);
+                if !records.is_empty() {
+                    edits.fields.push((old, records));
+                }
             } else {
                 edits.texts.push(((old, records), result));
             }
@@ -188,9 +189,8 @@ pub(crate) fn plan(data: &[u8], layout: &WorkbookLayout, wb: &Workbook) -> Resul
     Ok(edits)
 }
 
-/// `data` with those results. Text that cannot be fitted in keeps its old result, which Excel
-/// recalculates on opening.
-pub(crate) fn apply(mut data: Vec<u8>, layout: &WorkbookLayout, edits: ResultEdits) -> Vec<u8> {
+/// 每次只提交整批缓存，避免同一次重算混存新版数字和旧版文本。
+pub(crate) fn apply(mut data: Vec<u8>, layout: &WorkbookLayout, edits: ResultEdits) -> Result<Vec<u8>> {
     let write = |data: &mut [u8], fields: Vec<Edit>| {
         for (span, bytes) in fields {
             data[span].copy_from_slice(&bytes);
@@ -198,17 +198,16 @@ pub(crate) fn apply(mut data: Vec<u8>, layout: &WorkbookLayout, edits: ResultEdi
     };
     write(&mut data, edits.fields);
     if edits.texts.is_empty() {
-        return data;
+        return Ok(data);
     }
     let (texts, fields): (Vec<Edit>, Vec<Option<Edit>>) = edits.texts.into_iter().unzip();
-    let mut changed = data.clone();
-    write(&mut changed, fields.into_iter().flatten().collect());
-    splice_cells(&changed, layout, texts).unwrap_or(data)
+    write(&mut data, fields.into_iter().flatten().collect());
+    splice_cells(&data, layout, texts)
 }
 
 pub(crate) fn refresh(data: Vec<u8>, layout: &WorkbookLayout, wb: &Workbook) -> Result<Vec<u8>> {
     let edits = plan(&data, layout, wb)?;
-    Ok(apply(data, layout, edits))
+    apply(data, layout, edits)
 }
 
 /// Replace whole records inside cell tables, including the distances kept in `DBCELL`.
@@ -252,7 +251,7 @@ pub(crate) fn splice_cells(
                     break;
                 }
                 let distance = u16::try_from(moved(to) - moved(from))
-                    .context("单行 BIFF8 单元格记录超出 DBCELL 65535 字节偏移上限")?;
+                    .context("单行公式缓存超过 .xls 的 DBCELL 65535 字节限制，未保存。请缩短该行的公式结果，或在确认无需保留旧版对象后另存为 .xlsx")?;
                 slot.copy_from_slice(&distance.to_le_bytes());
                 from = to;
             }
