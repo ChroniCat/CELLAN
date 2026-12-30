@@ -272,3 +272,6 @@ fn recent_menu_host_renames_closed_file_and_copies_new_path_without_opening_it()
     assert!(app.workspace.show_start);
     assert_eq!(uid, app.doc_uid);
 }
+
+#[cfg(test)]
+mod m5p2c_o_convert_menu;

@@ -406,10 +406,8 @@ pub(super) fn try_focus_path(host: &mut impl DocIoHost, path: &Path) -> FocusPat
         }
         let known = c.workspace.path_checks.known(path);
         let text_probe = delimited_extension(path).then(|| single_instance::PathComparison::new(path));
-        let path_nfc = sheetcore::path_norm::normalize_path_nfc(path);
         let matches = |p: &PathBuf| {
             p == path
-                || sheetcore::path_norm::normalize_path_nfc(p) == path_nfc
                 || known.is_some_and(|facts| facts.same_as.as_ref() == Some(p))
                 || known.is_none() && text_probe.as_ref().is_some_and(|probe| probe.matches(p))
         };
@@ -1438,6 +1436,7 @@ pub(crate) fn poll_open<H: DocIoHost>(host: &mut H) {
                     }
                     c.doc.audit.rev.clear();
                     c.doc.analysis.views.clear();
+                    c.doc.analysis.views_edited = false;
                     c.doc.analysis.view_active = None;
                     (
                         old_uid,
@@ -2075,7 +2074,7 @@ pub(crate) fn poll_open<H: DocIoHost>(host: &mut H) {
                         }
                         c.doc.audit.rev = merged;
                     }
-                    if c.doc.analysis.views.is_empty() && !aux.views.is_empty() {
+                    if !c.doc.analysis.views_edited && c.doc.analysis.views.is_empty() && !aux.views.is_empty() {
                         c.doc.analysis.views = ui_prefs::bind_views(c.wb, aux.views);
                     }
                     let path = c.wb.path.clone();
@@ -2274,6 +2273,7 @@ pub(crate) fn poll_parked_open_tabs<H: DocIoHost>(host: &mut H) {
                         // A normal parked reload also replaces every sheet identity.
                         // Allow its auxiliary data to bind to the newly installed book.
                         doc.state.analysis.views.clear();
+                        doc.state.analysis.views_edited = false;
                         doc.state.analysis.view_active = None;
                         let old_wb = std::mem::replace(&mut doc.core.wb, *wb);
                         drop_large_workbook_and_collect(old_wb);
@@ -2565,7 +2565,7 @@ pub(crate) fn poll_parked_open_tabs<H: DocIoHost>(host: &mut H) {
                             recent_updates.push(paths);
                         }
                         let live_new_len = doc.state.audit.rev.len();
-                        if doc.state.analysis.views.is_empty() && !aux.views.is_empty() {
+                        if !doc.state.analysis.views_edited && doc.state.analysis.views.is_empty() && !aux.views.is_empty() {
                             doc.state.analysis.views = ui_prefs::bind_views(&doc.core.wb, aux.views);
                         }
                         if !aux.revisions.is_empty() {

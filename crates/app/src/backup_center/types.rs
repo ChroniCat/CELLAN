@@ -144,6 +144,7 @@ pub struct BackupSnapshotItem {
     pub load_incomplete: bool,
     pub sheet_count: usize,
     pub sheet_names: Vec<String>,
+    pub requires_copy_for_path: bool,
     pub is_legacy_clv: bool,
     pub legacy_path: Option<PathBuf>,
     pub corrupted: bool,

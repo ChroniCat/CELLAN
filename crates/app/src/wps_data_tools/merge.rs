@@ -338,7 +338,7 @@ impl MergePanel {
                 }
                 if current_path
                     .as_ref()
-                    .is_some_and(|cp| crate::recent::same(cp, &path))
+                    .is_some_and(|cp| crate::recent::same_spelling(cp, &path))
                 {
                     warnings.push(format!(
                         "{}（当前已打开文件，请直接在上方选择其工作表）",
@@ -349,7 +349,7 @@ impl MergePanel {
                 }
                 let open_pos = open_pool
                     .iter()
-                    .position(|t| crate::recent::same(&t.path, &path));
+                    .position(|t| crate::recent::same_spelling(&t.path, &path));
                 let source = if let Some(idx) = open_pos {
                     let tab = open_pool.swap_remove(idx);
                     OtherSource::Open {
@@ -375,7 +375,7 @@ impl MergePanel {
     }
 
     fn reload_generation(&self, path: &Path) -> Option<u64> {
-        self.external_files.iter().find(|file| crate::recent::same(&file.path, path))
+        self.external_files.iter().find(|file| crate::recent::same_spelling(&file.path, path))
             .map(|file| file.generation)
     }
 
@@ -435,7 +435,7 @@ impl MergePanel {
         if let Some(existing) = self
             .external_files
             .iter_mut()
-            .find(|f| crate::recent::same(&f.path, &item.path))
+            .find(|f| crate::recent::same_spelling(&f.path, &item.path))
         {
             let prev_names: HashSet<String> = existing
                 .book
@@ -3031,3 +3031,6 @@ fn combining_only_report_never_uses_the_receivers_detail_in_dynamic_ranges() {
     a.do_undo(true);
     verify(&a.wb);
 }
+
+#[cfg(test)]
+mod m5p2c_o_identity;

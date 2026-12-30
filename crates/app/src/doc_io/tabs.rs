@@ -633,11 +633,30 @@ pub(crate) fn can_manual_restart_after_update(host: &impl DocIoHost) -> bool {
 
 /// 读取并删除一次性更新重启会话清单，恢复全部标签页与活动标签状态。
 pub(crate) fn restore_restart_session(host: &mut impl DocIoHost) -> bool {
-    let sess_path = debug_flags::app_dir().join("restart-session.txt");
+    // 新版带上父进程单独交付的清单名，旧版沿用固定文件名。
+    let name = std::env::args().find_map(|a| a.strip_prefix("--restart-session=").map(str::to_owned));
+    restore_session_file(host, name.as_deref().unwrap_or("restart-session.txt"))
+}
+
+fn restore_session_file(host: &mut impl DocIoHost, name: &str) -> bool {
+    if name == "none" {
+        return false;
+    }
+    if name != "restart-session.txt" {
+        let Some((pid, id)) = name.strip_prefix("restart-session-")
+            .and_then(|s| s.strip_suffix(".txt")).and_then(|s| s.split_once('-'))
+        else { return false };
+        if pid.parse::<u32>().is_err() || id.parse::<u128>().is_err() {
+            return false;
+        }
+    }
+    let sess_path = debug_flags::app_dir().join(name);
     let Ok(raw) = std::fs::read_to_string(&sess_path) else {
         return false;
     };
-    let _ = std::fs::remove_file(&sess_path);
+    if std::fs::remove_file(&sess_path).is_err() {
+        return false;
+    }
     let mut active_idx = 0usize;
     let mut paths: Vec<PathBuf> = Vec::new();
     // A missing file is left to the open worker. Its tab says so, and the others still open.
@@ -681,10 +700,46 @@ pub(crate) fn restore_restart_session(host: &mut impl DocIoHost) -> bool {
     true
 }
 
+/// 导出旧版格式，保留已有清单。新版自动重启始终使用本次启动独有的名称。
 pub(crate) fn save_restart_session(host: &impl DocIoHost) -> bool {
+    let Some(data) = restart_session_text(host) else { return false };
+    write_restart_session("restart-session.txt", &data).is_ok()
+}
+
+fn write_restart_session(name: &str, data: &str) -> std::io::Result<()> {
+    use std::io::Write;
+    let dir = debug_flags::app_dir();
+    std::fs::create_dir_all(&dir)?;
+    let path = dir.join(name);
+    let mut file = std::fs::File::create_new(&path)?;
+    if let Err(e) = file.write_all(data.as_bytes()).and_then(|_| file.sync_all()) {
+        drop(file);
+        let _ = std::fs::remove_file(path);
+        return Err(e);
+    }
+    Ok(())
+}
+
+fn prepare_restart_session(host: &impl DocIoHost) -> std::io::Result<Option<String>> {
+    let Some(data) = restart_session_text(host) else { return Ok(None) };
+    let epoch = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default().as_nanos();
+    let pid = std::process::id();
+    for id in epoch..epoch+32 {
+        let name = format!("restart-session-{pid}-{id}.txt");
+        match write_restart_session(&name, &data) {
+            Ok(()) => return Ok(Some(name)),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    Err(std::io::ErrorKind::AlreadyExists.into())
+}
+
+fn restart_session_text(host: &impl DocIoHost) -> Option<String> {
     let (c, _) = host.io_ref();
     if !c.workspace.has_open_workbook {
-        return false;
+        return None;
     }
     let mut lines = Vec::new();
     let has_file = |tab: &TabSlot| match tab {
@@ -703,11 +758,7 @@ pub(crate) fn save_restart_session(host: &impl DocIoHost) -> bool {
             lines.push(format!("tab={}", p.display()));
         }
     }
-    if lines.len() > 1 {
-        let p = debug_flags::app_dir().join("restart-session.txt");
-        return std::fs::write(p, lines.join("\n")).is_ok();
-    }
-    false
+    (lines.len() > 1).then(|| lines.join("\n"))
 }
 
 /// 保存指定标签页的上次打开位置（加载中或未落盘的空白文档自动跳过）。
@@ -764,13 +815,15 @@ pub(crate) fn restart_for_update_now<H: DocIoHost>(host: &mut H, ctx: &egui::Con
     }
     save_all_open_tab_positions(host);
     // 若成功写出会话清单，重启进程时不额外再传单文件命令行参数，避免只打开当前文件并遗留未消费的会话文件。
-    let saved_session = save_restart_session(host);
-    let reopen_path = if saved_session {
-        None
-    } else {
-        host.io_ref().0.wb.path.clone()
+    let session = match prepare_restart_session(host) {
+        Ok(s) => s,
+        Err(e) => {
+            host.io_mut().1.update_ui.error = Some(format!("无法保存重启标签清单（{e}），请稍后重试"));
+            return;
+        }
     };
-    match update::spawn_restarted_process(reopen_path.as_deref()) {
+    let reopen_path = if session.is_some() { None } else { host.io_ref().0.wb.path.clone() };
+    match update::spawn_restarted_process(reopen_path.as_deref(), session.as_deref()) {
         Ok(()) => {
             // 重启更新前先优雅停止活动与后台标签页的宿主心跳并撤下 `.lock`/`.elect`，
             // 避免新启动进程撞上旧进程的残留卡片或端口占锁。
@@ -793,6 +846,9 @@ pub(crate) fn restart_for_update_now<H: DocIoHost>(host: &mut H, ctx: &egui::Con
             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
         }
         Err(e) => {
+            if let Some(name) = session {
+                let _ = std::fs::remove_file(debug_flags::app_dir().join(name));
+            }
             host.io_mut().1.update_ui.error = Some(format!(
                 "自动重启失败（{e}）。新版本已完成替换，请手动关闭并重新打开 CELLAN 即可生效。"
             ));
@@ -1078,6 +1134,7 @@ pub(crate) fn install_blank_doc_state(host: &mut impl DocIoHost, wb: Workbook) {
     *c.tasks = Box::default();
     *c.net = None;
     *c.doc = Box::new(DocState::new_for_blank(c.wb));
+    c.doc.calc.manual_calc = c.wb.calc_manual;
     c.doc.load.notice = carry_global_notice;
 }
 
@@ -1675,6 +1732,12 @@ pub(crate) fn validate_workbook_tab_name(raw: &str) -> Result<String, &'static s
 }
 
 fn resolve_saved_file_name(old_path: &std::path::Path, raw_input: &str) -> Result<String, &'static str> {
+    // 初始草稿已去掉一次扩展名。原样回车或失焦必须保留磁盘上的完整文件名。
+    if let (Some(stem), Some(name)) = (old_path.file_stem(), old_path.file_name())
+        && sheetcore::path_norm::normalize_nfc(&stem.to_string_lossy()) == raw_input
+    {
+        return Ok(name.to_string_lossy().into_owned());
+    }
     let validated = validate_workbook_tab_name(raw_input)?;
     let orig_ext = old_path
         .extension()
@@ -1963,7 +2026,7 @@ pub(crate) fn check_rename_collab(old_path: &Path, new_path: &Path) -> Result<()
         )
         .into());
     }
-    if single_instance::same_path_text(old_path, new_path) {
+    if single_instance::same_save_spelling(old_path, new_path) {
         return Ok(());
     }
     if let Some(msg) = super::save::check_save_host(new_path, None) {
@@ -3422,3 +3485,6 @@ mod file_association_tests {
         assert!(app.status.contains("默认打开方式"), "{}", app.status);
     }
 }
+
+#[cfg(test)]
+mod m5p2c_o_restart;

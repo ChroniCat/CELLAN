@@ -13,6 +13,7 @@ const MENU_W: f32 = 28.0;
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum Event {
     Use(String),
+    Convert(String),
     Rename(String),
     Delete(String),
 }
@@ -108,8 +109,15 @@ fn more_menu(ui: &mut egui::Ui, item: &Item, rect: Rect) -> Option<Event> {
     .flatten()
 }
 
+fn conversion_item(ui: &mut egui::Ui, item: &Item) -> bool {
+    super::store::is_xls(std::path::Path::new(&item.file))
+        && ui_kit::popup_item(ui, pick("转换为 XLSX", "Convert to XLSX"), true, 0.0)
+            .on_hover_text(pick("生成一份新模板，保留原件", "Create a new template and keep the original"))
+            .clicked()
+}
+
 fn menu_items(ui: &mut egui::Ui, item: &Item) -> Option<Event> {
-    let mut event = None;
+    let mut event = conversion_item(ui, item).then(|| Event::Convert(item.file.clone()));
     for (label, picked) in [
         (pick("新建", "Create"), Event::Use(item.file.clone())),
         (pick("重命名…", "Rename…"), Event::Rename(item.file.clone())),
@@ -127,6 +135,7 @@ const HOME_MAX: usize = 3;
 
 pub(crate) enum HomeEvent {
     Use(String),
+    Convert(String),
     All,
 }
 
@@ -169,6 +178,14 @@ pub(crate) fn home_row(ui: &mut egui::Ui, rect: Rect, items: &[Item]) -> Option<
         paint_fitted_label(ui.painter(), label, &item.name, FontId::proportional(13.0), pal.text);
         ui_kit::focus_ring(ui, &resp, chip, 7.0);
         let tip = if is_en() { format!("New from \"{}\"", item.name) } else { format!("用「{}」新建一份", item.name) };
+        if super::store::is_xls(std::path::Path::new(&item.file)) {
+            resp.context_menu(|ui| {
+                if conversion_item(ui, item) {
+                    event = Some(HomeEvent::Convert(item.file.clone()));
+                    ui.close_menu();
+                }
+            });
+        }
         if resp.on_hover_text(tip).clicked() {
             event = Some(HomeEvent::Use(item.file.clone()));
         }

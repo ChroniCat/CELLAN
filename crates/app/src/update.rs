@@ -2341,56 +2341,60 @@ pub fn install_to_target(verified_exe: &Path, target_exe: &Path) -> Result<(), S
         .map(|s| s.to_string_lossy().to_string())
         .unwrap_or_else(|| "CELLAN.exe".into());
     let pid = std::process::id();
-    let staged_same_vol = parent.join(format!(".{file_name}.{pid}.new"));
-    let _ = std::fs::remove_file(&staged_same_vol);
-
-    let moved_in_place = match std::fs::rename(verified_exe, &staged_same_vol) {
-        Ok(()) => true,
-        Err(_) => {
-            std::fs::copy(verified_exe, &staged_same_vol).map_err(|e| {
-                format!(
-                    "当前程序所在目录不可写（{}），请将 CELLAN.exe 放在桌面或个人目录运行：{e}",
-                    parent.display()
-                )
-            })?;
-            false
-        }
-    };
-    if let Ok(f) = std::fs::OpenOptions::new().write(true).open(&staged_same_vol) {
-        let _ = f.sync_all();
-    }
-
-    let primary_old = parent.join(format!("{file_name}.old"));
-    let backup_old = if !primary_old.exists() || std::fs::remove_file(&primary_old).is_ok() {
-        primary_old
-    } else {
-        parent.join(format!("{file_name}.{pid}.old"))
-    };
-
-    if target_exe.exists() {
-        if let Err(e) = std::fs::rename(target_exe, &backup_old) {
-            if !moved_in_place || std::fs::rename(&staged_same_vol, verified_exe).is_err() {
-                let _ = std::fs::remove_file(&staged_same_vol);
+    use crate::doc_io::tabs::rename_file_no_overwrite;
+    let choose = |prefix: &str, suffix: &str| -> Result<PathBuf, String> {
+        for seq in 0..128 {
+            let path = parent.join(format!("{prefix}{file_name}.{pid}.{seq}.{suffix}"));
+            if !path.try_exists().map_err(|e| e.to_string())? {
+                return Ok(path);
             }
-            return Err(format!("重命名当前运行程序失败：{e}"));
+        }
+        Err("安装目录中已有同名临时文件，请稍后重试".into())
+    };
+    let primary_old = parent.join(format!("{file_name}.old"));
+    let backup_old = if primary_old.try_exists().map_err(|e| e.to_string())? {
+        choose("", "old")?
+    } else {
+        primary_old
+    };
+    let had_old = target_exe.try_exists().map_err(|e| e.to_string())?;
+    let staged_same_vol = choose(".", "new")?;
+    let moved_in_place = rename_file_no_overwrite(verified_exe, &staged_same_vol, false).is_ok();
+    if !moved_in_place {
+        let mut source = std::fs::File::open(verified_exe).map_err(|e| e.to_string())?;
+        let mut staged = std::fs::File::create_new(&staged_same_vol)
+            .map_err(|e| format!("无法在安装目录创建临时文件：{e}"))?;
+        if let Err(e) = std::io::copy(&mut source, &mut staged).and_then(|_| staged.sync_all()) {
+            drop(staged);
+            let _ = std::fs::remove_file(&staged_same_vol);
+            return Err(format!("无法写入更新副本：{e}"));
         }
     }
-
-    if let Err(e) = std::fs::rename(&staged_same_vol, target_exe) {
-        let rolled_back = std::fs::rename(&backup_old, target_exe).is_ok();
-        if !moved_in_place || std::fs::rename(&staged_same_vol, verified_exe).is_err() {
+    let put_back = || {
+        if moved_in_place {
+            let _ = rename_file_no_overwrite(&staged_same_vol, verified_exe, false);
+        } else {
             let _ = std::fs::remove_file(&staged_same_vol);
         }
+    };
+    if had_old && let Err(e) = rename_file_no_overwrite(target_exe, &backup_old, false) {
+        put_back();
+        return Err(format!("重命名当前运行程序失败：{e}"));
+    }
+    if let Err(e) = rename_file_no_overwrite(&staged_same_vol, target_exe, false) {
+        let rolled_back = had_old && rename_file_no_overwrite(&backup_old, target_exe, false).is_ok();
+        put_back();
         return Err(if rolled_back {
             format!("替换新版可执行文件失败（已回滚原版本）：{e}")
+        } else if !had_old {
+            format!("安装程序失败：{e}")
         } else {
-            format!(
-                "替换新版可执行文件失败且自动回滚失败（原备份位于 {}）：{e}",
-                backup_old.display()
-            )
+            format!("替换新版可执行文件失败且自动回滚失败（原备份位于 {}）：{e}", backup_old.display())
         });
     }
-
+    if had_old {
+        install_cleanup::register(target_exe, &backup_old);
+    }
     if !moved_in_place {
         let _ = std::fs::remove_file(verified_exe);
     }
@@ -2406,11 +2410,12 @@ pub fn install_in_place(verified_exe: &Path) -> Result<PathBuf, String> {
 }
 
 /// 拉起替换后的新版 `CELLAN.exe`（传入 `--after-update=<当前PID>` 以便新进程等待旧进程释放单实例端口并清理 `.old`）
-pub fn spawn_restarted_process(reopen_file: Option<&Path>) -> Result<(), String> {
+pub fn spawn_restarted_process(reopen_file: Option<&Path>, session: Option<&str>) -> Result<(), String> {
     let current = std::env::current_exe().map_err(|e| format!("无法获取程序路径：{e}"))?;
     let mut cmd = std::process::Command::new(&current);
     cmd.arg(format!("--after-update={}", std::process::id()));
-    if let Some(f) = reopen_file {
+    cmd.arg(restart_session_arg(session));
+    if let Some(f) = reopen_file.filter(|_| session.is_none()) {
         if f.is_file() {
             cmd.arg(f);
         }
@@ -2420,38 +2425,25 @@ pub fn spawn_restarted_process(reopen_file: Option<&Path>) -> Result<(), String>
     Ok(())
 }
 
-/// 清理上一次原地自更新遗留的 `CELLAN.exe.old` / `.CELLAN.exe.*.new` 以及旧版本残留的 `.prev` 文件。
-pub fn cleanup_old_exe_for_target(target_exe: &Path, my_pid: u32) {
-    let Some(parent) = target_exe.parent() else {
-        return;
-    };
-    let Some(name) = target_exe.file_name().map(|n| n.to_string_lossy().to_string()) else {
-        return;
-    };
-    let exact_old = format!("{name}.old");
-    let exact_prev = format!("{name}.prev");
-    let old_prefix = format!("{name}.");
-    let new_prefix = format!(".{name}.");
-    let own_new = format!(".{name}.{my_pid}.new");
-
-    if let Ok(rd) = std::fs::read_dir(parent) {
-        for entry in rd.flatten() {
-            let fname = entry.file_name().to_string_lossy().to_string();
-            let is_old = fname == exact_old
-                || (fname.starts_with(&old_prefix) && fname.ends_with(".old"));
-            let is_legacy_prev = fname == exact_prev
-                || (fname.starts_with(&new_prefix) && fname.ends_with(".prev.old"));
-            let is_stale_new = fname != own_new
-                && fname.starts_with(&new_prefix)
-                && fname.ends_with(".new");
-            if is_old || is_legacy_prev || is_stale_new {
-                let _ = std::fs::remove_file(entry.path());
-            }
-        }
-    }
+// Explicitly distinguish an empty session from launchers using the legacy shared file.
+pub(crate) fn restart_session_arg(session: Option<&str>) -> String {
+    format!("--restart-session={}", session.unwrap_or("none"))
 }
 
-/// 清理上一次原地自更新遗留的 `.old` / `.new` / 历史 `.prev` 临时文件与过期的 `updates/` 缓存。
+fn finished_update_pid(raw: &str, my_pid: u32) -> bool {
+    raw.parse::<u32>().is_ok_and(|pid| {
+        pid != 0 && pid != my_pid && pid.to_string() == raw
+            && !sheetcore::xlsx::is_process_alive(pid)
+    })
+}
+
+mod install_cleanup;
+
+/// 只清理成功安装时登记的旧程序和完整旧版回滚组，逐项核对文件身份。
+pub fn cleanup_old_exe_for_target(target_exe: &Path, my_pid: u32) {
+    install_cleanup::cleanup(target_exe, my_pid);
+}
+
 pub fn cleanup_old_exe() {
     let my_pid = std::process::id();
     if let Ok(current) = std::env::current_exe() {
@@ -2461,20 +2453,7 @@ pub fn cleanup_old_exe() {
 }
 
 fn has_any_old_exe(target_exe: &Path) -> bool {
-    let Some(parent) = target_exe.parent() else {
-        return false;
-    };
-    let Some(name) = target_exe.file_name().map(|n| n.to_string_lossy().to_string()) else {
-        return false;
-    };
-    let exact = format!("{name}.old");
-    let prefix = format!("{name}.");
-    std::fs::read_dir(parent).ok().is_some_and(|rd| {
-        rd.flatten().any(|entry| {
-            let fname = entry.file_name().to_string_lossy().to_string();
-            fname == exact || (fname.starts_with(&prefix) && fname.ends_with(".old"))
-        })
-    })
+    install_cleanup::pending(target_exe)
 }
 
 fn cleanup_stale_update_cache(my_pid: u32) {
@@ -2482,15 +2461,19 @@ fn cleanup_stale_update_cache(my_pid: u32) {
     let Ok(rd) = std::fs::read_dir(dir) else {
         return;
     };
-    let own_tag = format!("-{my_pid}.");
     let cutoff = std::time::SystemTime::now()
         .checked_sub(Duration::from_secs(600))
         .unwrap_or(std::time::UNIX_EPOCH);
     for entry in rd.flatten() {
         let fname = entry.file_name().to_string_lossy().to_string();
-        if !fname.starts_with("CELLAN-")
-            || (!fname.ends_with(".part") && !fname.ends_with(".verified.exe"))
-            || fname.contains(&own_tag)
+        let Some((version, tail)) = fname.strip_prefix("CELLAN-")
+            .and_then(|s| s.strip_suffix(".part").or_else(|| s.strip_suffix(".verified.exe")))
+            .and_then(|s| s.split_once('-'))
+        else { continue };
+        let Some((pid, attempt)) = tail.split_once('.') else { continue };
+        if version.is_empty() || !version.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'.')
+            || attempt.parse::<u64>().is_err() || !finished_update_pid(pid, my_pid)
+            || !entry.file_type().is_ok_and(|kind| kind.is_file())
         {
             continue;
         }
@@ -3985,3 +3968,6 @@ mod tests {
         let _ = srv.join();
     }
 }
+
+#[cfg(test)]
+mod m5p2c_o_update_cleanup;

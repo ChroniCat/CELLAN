@@ -16,6 +16,7 @@ use crate::recent;
 use crate::ui_icons::{self, Icon};
 use crate::{HomeRecentEntry, my_templates, paint_fitted_label, templates, theme, ui_kit, update};
 
+mod gallery;
 mod recent_menu;
 use recent_menu::RecentMenu;
 
@@ -33,12 +34,14 @@ pub(crate) enum HomePageAction {
     ReturnToWorkbook,
     ResumeSession(u64),
     OpenRecent(PathBuf),
+    ConvertXls(PathBuf),
     RenameRecent(PathBuf),
     RecentShell(PathBuf, recent::ShellAction),
     CopyRecentFile(PathBuf),
     CopyRecentText(String),
     SearchBackups(PathBuf),
     RelinkRecent(PathBuf),
+    Preset(my_templates::PresetCommand),
     CreateFromTemplate(usize),
     MyTemplate(my_templates::Event),
     AddTemplateFiles,
@@ -538,6 +541,7 @@ fn draw_home_page(
     if let Ok(v) = std::env::var("SC_HOME_TEMPLATE")
         && let Ok(k) = v.parse::<usize>()
         && k < templates::ALL.len()
+        && my_templates::PresetVisibility::current(ui.ctx()).allows(&templates::ALL[k])
     {
         new_template = Some(k);
     }
@@ -713,6 +717,9 @@ fn draw_home_files(
         match my_templates::home_row(ui, row, ctx.my_templates) {
             Some(my_templates::HomeEvent::Use(file)) => {
                 action = Some(HomePageAction::MyTemplate(my_templates::Event::Use(file)));
+            }
+            Some(my_templates::HomeEvent::Convert(file)) => {
+                action = Some(HomePageAction::MyTemplate(my_templates::Event::Convert(file)));
             }
             Some(my_templates::HomeEvent::All) => *view_mode = 1,
             None => {}
@@ -909,13 +916,13 @@ fn recent_toolbar(
     action: &mut Option<HomePageAction>,
 ) -> Rect {
     let p = ui.painter_at(rect);
-    let show_prune = rect.width() >= 277.0;
+    let show_prune = rect.width() >= 216.0;
     let reserve = if !show_prune {
         0.0
     } else if crate::i18n::is_en() {
-        108.0
+        118.0
     } else {
-        85.0
+        86.0
     };
     let width = (rect.width() - reserve).clamp(1.0, 360.0);
     let sb = Rect::from_min_size(rect.min, Vec2::new(width, 32.0));
@@ -969,22 +976,14 @@ fn recent_toolbar(
             egui::pos2(rect.right() - reserve + 8.0, rect.top() + 2.0),
             Vec2::new(reserve - 8.0, 28.0),
         );
-        let resp = ui
-            .interact(r, egui::Id::new("home_prune_recent"), Sense::click())
-            .on_hover_cursor(egui::CursorIcon::PointingHand);
-        let label = pick("清理失效", "Clean Missing");
-        if resp.hovered() {
-            p.rect_filled(r, 5.0, pal.hover_on_page);
-        }
-        p.text(
-            r.center(),
-            Align2::CENTER_CENTER,
-            label,
-            FontId::proportional(12.0),
-            if resp.hovered() { pal.text } else { pal.text_weak },
+        let mut slot = ui.new_child(
+            egui::UiBuilder::new()
+                .id_salt("home_prune_recent")
+                .max_rect(r)
+                .layout(egui::Layout::right_to_left(egui::Align::Center)),
         );
-        ui_kit::a11y_name(&resp, label, true, None);
-        ui_kit::focus_ring(ui, &resp, r, 5.0);
+        let resp = ui_kit::compact_button_sized(&mut slot, pick("清理失效", "Clean Missing"), r.size())
+            .on_hover_cursor(egui::CursorIcon::PointingHand);
         if resp
             .on_hover_text(pick(
                 "从列表移除文件已不存在的记录，保留已固定和暂时无法访问的记录",
@@ -1294,31 +1293,8 @@ fn draw_home_templates_gallery(
             .max_rect(rect)
             .layout(egui::Layout::top_down(egui::Align::Min)),
         |ui| {
-            ui.horizontal(|ui| {
-                ui.label(
-                    egui::RichText::new(crate::i18n::pick("模板库", "Templates"))
-                        .font(ui_kit::ui_bold_in(ui.ctx(), 20.0))
-                        .color(pal.text),
-                );
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if ui_kit::secondary_button(
-                        ui,
-                        crate::i18n::pick("返回主页", "Back to Home"),
-                    )
-                    .clicked()
-                    {
-                        *view_mode = 0;
-                    }
-                    let (label, enabled) = if ctx.templates_busy {
-                        (pick("正在处理…", "Working…"), false)
-                    } else {
-                        (pick("添加文件…", "Add File…"), true)
-                    };
-                    if ui.add_enabled_ui(enabled, |ui| ui_kit::primary_button(ui, label)).inner.clicked() {
-                        picked = Some(HomePageAction::AddTemplateFiles);
-                    }
-                });
-            });
+            let presets = my_templates::PresetVisibility::current(ui.ctx());
+            picked = gallery::header(ui, pal, ctx.templates_busy, presets.can_restore(), view_mode);
             ui.add_space(4.0);
             ui.label(
                 egui::RichText::new(crate::i18n::pick(
@@ -1373,42 +1349,30 @@ fn draw_home_templates_gallery(
 
                     let mut render_section =
                         |ui: &mut egui::Ui, heading: &str, indices: &[usize]| {
+                            let visible: Vec<_> = indices.iter().copied()
+                                .filter(|&ti| presets.allows(&templates::ALL[ti]))
+                                .collect();
+                            if visible.is_empty() {
+                                return;
+                            }
                             ui.label(
                                 egui::RichText::new(heading)
                                     .font(ui_kit::medium_in(ui.ctx(), 13.0))
                                     .color(pal.text),
                             );
                             ui.add_space(8.0);
-                            for row_indices in indices.chunks(cols) {
+                            for row_indices in visible.chunks(cols) {
                                 ui.horizontal(|ui| {
                                     ui.spacing_mut().item_spacing = Vec2::new(gap, gap);
                                     for &ti in row_indices {
-                                        let tpl = &templates::ALL[ti];
-                                        let (card_r, resp) = ui.allocate_exact_size(
-                                            Vec2::new(card_w, card_h),
-                                            Sense::click(),
-                                        );
-                                        if resp.hovered() {
-                                            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
-                                        }
-                                        ui_kit::a11y_name(&resp, tpl.display_name(), true, None);
-                                        let hov_t = ui_kit::anim_toggle(
-                                            ui.ctx(),
-                                            egui::Id::new(("home_gallery_tpl", ti)),
-                                            resp.hovered(),
-                                        );
-                                        paint_template_card_animated(
-                                            ui.painter(),
+                                        if let Some(action) = gallery::builtin_card(
+                                            ui,
                                             ti,
-                                            card_r,
-                                            tpl,
+                                            Vec2::new(card_w, card_h),
                                             &previews[ti],
-                                            hov_t,
-                                        );
-                                        ui_kit::focus_ring(ui, &resp, card_r, 10.0);
-                                        let resp = resp.on_hover_text(tpl.subtitle());
-                                        if resp.clicked() {
-                                            picked = Some(HomePageAction::CreateFromTemplate(ti));
+                                            ctx.templates_busy,
+                                        ) {
+                                            picked = Some(action);
                                         }
                                     }
                                 });
@@ -1577,7 +1541,7 @@ pub(crate) fn paint_template_card(
     prev: &templates::Preview,
     hovered: bool,
 ) {
-    paint_template_card_animated(p, idx, card, t, prev, if hovered { 1.0 } else { 0.0 });
+    paint_template_card_animated(p, idx, card, t, prev, if hovered { 1.0 } else { 0.0 }, 0.0);
 }
 
 pub(crate) fn paint_template_card_animated(
@@ -1587,6 +1551,7 @@ pub(crate) fn paint_template_card_animated(
     t: &templates::Template,
     prev: &templates::Preview,
     hover_t: f32,
+    trailing: f32,
 ) {
     let hover_t = hover_t.clamp(0.0, 1.0);
     if idx == 0 {
@@ -1594,7 +1559,7 @@ pub(crate) fn paint_template_card_animated(
         return;
     }
     let badge = (t.category() == templates::TemplateCategory::Finance).then(|| t.category_badge());
-    let face = CardFace { title: t.display_name(), badge, preview: Some(prev), totals: true, trailing: 0.0 };
+    let face = CardFace { title: t.display_name(), badge, preview: Some(prev), totals: true, trailing };
     paint_sheet_card(p, card, &face, hover_t);
 }
 
@@ -1796,7 +1761,7 @@ pub(crate) fn paint_sheet_card(p: &egui::Painter, card: Rect, face: &CardFace<'_
         egui::StrokeKind::Inside,
     );
     let label_y = pv.bottom() + (draw_card.bottom() - pv.bottom()) * 0.5;
-    let badge = face.badge.filter(|_| draw_card.width() >= 170.0);
+    let badge = face.badge.filter(|_| draw_card.width() - face.trailing >= 170.0);
     let show_badge = badge.is_some();
     let badge_w = if show_badge {
         if crate::i18n::is_en() { 46.0 } else { 34.0 }
@@ -1816,7 +1781,7 @@ pub(crate) fn paint_sheet_card(p: &egui::Painter, card: Rect, face: &CardFace<'_
     );
     if let Some(badge) = badge {
         let badge_r = Rect::from_center_size(
-            egui::pos2(draw_card.right() - 12.0 - badge_w * 0.5, label_y),
+            egui::pos2(draw_card.right() - 12.0 - face.trailing - badge_w * 0.5, label_y),
             Vec2::new(badge_w, 18.0),
         );
         p.rect_filled(badge_r, 9.0, pal.accent_tint);
@@ -1835,6 +1800,7 @@ mod tests {
     use super::*;
 
     mod recent_menu_tests;
+    mod m5p2c_o_visual;
 
     struct HomeProbe {
         ctx: egui::Context,

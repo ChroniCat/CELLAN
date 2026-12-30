@@ -2,7 +2,7 @@
 
 use eframe::egui::{self, RichText};
 
-use super::{MyTemplates, store};
+use super::{MyTemplates, PresetCommand, PresetVisibility, store};
 use crate::confirmation::PendingConfirmation;
 use crate::i18n::{is_en, pick};
 use crate::ui_kit;
@@ -11,6 +11,7 @@ pub(super) enum Dialog {
     Save { doc_uid: u64, name: String, shown: PendingConfirmation<SaveRequest> },
     Rename { file: String, old: String, name: String },
     Delete { file: String, name: String },
+    Preset(PresetCommand),
 }
 
 /// 用户确认后的保存要求。
@@ -45,6 +46,12 @@ impl MyTemplates {
         if let Some(item) = self.items.iter().find(|i| i.file == file) {
             self.dialog =
                 Some(Dialog::Rename { file: file.to_owned(), old: item.name.clone(), name: item.name.clone() });
+        }
+    }
+
+    pub(crate) fn ask_preset(&mut self, ctx: &egui::Context, command: PresetCommand) {
+        if !self.busy() && self.dialog.is_none() && PresetVisibility::current(ctx).permits(command) {
+            self.dialog = Some(Dialog::Preset(command));
         }
     }
 
@@ -131,6 +138,7 @@ impl MyTemplates {
                     },
                 )
             }
+            Dialog::Preset(command) => preset_dialog(ctx, *command),
             Dialog::Delete { name, .. } => delete_dialog(ctx, name),
         };
         match choice {
@@ -144,6 +152,7 @@ impl MyTemplates {
                     let failed = store::rename(dir, &file, &name).err()?;
                     Some((format!("{}{failed}", pick("未重命名：", "Not renamed: ")), ui_kit::ToastLevel::Warn))
                 }),
+                Dialog::Preset(command) => self.change_preset(ctx, command),
                 Dialog::Delete { file, name } => self.change(ctx, move |dir| {
                     Some(match store::delete(dir, &file) {
                         Ok(()) if is_en() => (format!("Deleted template \"{name}\""), ui_kit::ToastLevel::Success),
@@ -201,6 +210,47 @@ fn name_dialog(
         }
     });
     if open { choice } else { Choice::Cancel }
+}
+
+fn preset_dialog(ctx: &egui::Context, command: PresetCommand) -> Choice {
+    let (title, text) = match command {
+        PresetCommand::Remove(id) => {
+            let Some(name) = crate::templates::ALL.iter()
+                .find(|tpl| tpl.preset_id == Some(id)).map(|tpl| tpl.display_name()) else {
+                return Choice::Cancel;
+            };
+            let text = if is_en() {
+                format!("Remove “{name}” from Templates and New? You can restore it later. Your own templates and workbooks will stay unchanged.")
+            } else {
+                format!("从模板库和「新建」中删除预设「{name}」？可随时恢复，不影响「我的模板」和已有工作簿。")
+            };
+            (pick("删除预设模板", "Remove Preset"), text)
+        }
+        PresetCommand::Restore => (
+            pick("恢复预设模板", "Restore Presets"),
+            pick(
+                "恢复所有已删除的预设？「我的模板」中的同名文件会保留。",
+                "Restore all removed presets? Personal templates with the same names will be kept.",
+            ).into(),
+        ),
+    };
+    let (mut open, mut choice) = (true, Choice::None);
+    ui_kit::window(ctx, title, 360.0).collapsible(false).open(&mut open).show(ctx, |ui| {
+        ui.label(RichText::new(text).size(13.0).color(crate::theme::palette().text));
+        ui_kit::footer_split(ui, |_| {}, |ui| {
+            if ui_kit::secondary_button(ui, pick("取消", "Cancel")).clicked() {
+                choice = Choice::Cancel;
+            }
+            let confirmed = match command {
+                PresetCommand::Remove(_) => ui_kit::danger_button(ui, pick("删除", "Remove"), true).clicked(),
+                PresetCommand::Restore => ui_kit::primary_button(ui, pick("恢复", "Restore")).clicked(),
+            };
+            if confirmed {
+                choice = Choice::Confirm;
+            }
+        });
+    });
+    if open || matches!(choice, Choice::Confirm) { choice } else { Choice::Cancel }
 }
 
 fn delete_dialog(ctx: &egui::Context, name: &str) -> Choice {

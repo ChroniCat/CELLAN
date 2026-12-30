@@ -1234,6 +1234,8 @@ pub(crate) struct DocAnalysisState {
     /// 工作表视图
     pub(crate) views: Vec<ui_prefs::SavedView>,
     pub(crate) view_active: Option<usize>,
+    /// 手动编辑时已读取最新视图，即使删空也不接收更早的打开回包。
+    pub(crate) views_edited: bool,
     /// 圈释无效数据
     pub(crate) circle_invalid: bool,
     /// 公式审核箭头：（来源区域行1,列1,行2,列2）→（目标行,目标列）

@@ -261,7 +261,7 @@ pub(crate) enum BackupWorkerResult {
         result: Result<RetentionReport, String>,
     },
     VerifyRebuildDone {
-        result: Result<(VaultStats, usize, usize), String>,
+        result: Result<(VaultStats, usize, Vec<(String, String)>), String>,
     },
     WorkerPanicked {
         restoring: bool,
@@ -438,12 +438,12 @@ impl BackupWorker {
             return false;
         }
         if let BackupWorkerCmd::RekeyPath { old_path, new_path, .. } = &cmd {
-            let old_id = sheetcore::backup::vault::doc_id_for_path(old_path);
+            let old_id = sheetcore::backup::vault::saved_doc_id_for_path(old_path);
             if let Some(job) = q.coalesced_autosaves.remove(&old_id) {
                 q.coalesced_order.retain(|id| *id != old_id);
                 q.cmds.push_back(job.into_command());
             }
-            if old_id != sheetcore::backup::vault::doc_id_for_path(new_path) {
+            if old_id != sheetcore::backup::vault::saved_doc_id_for_path(new_path) {
                 // The old filename may already name a different file. All
                 // jobs still queued for this key must use their own bytes.
                 for queued in &mut q.cmds {
@@ -858,7 +858,7 @@ fn handle_cmd(
                     .extension()
                     .and_then(|s| s.to_str())
                     .map(|s| s.to_ascii_lowercase());
-                let norm = sheetcore::backup::vault::normalize_doc_path(&new_path);
+                let norm = sheetcore::backup::vault::saved_doc_path(&new_path);
                 let req = CaptureFileRequest {
                     source_path: new_path.clone(),
                     doc_key: DocKey::Path(norm),
@@ -902,7 +902,7 @@ fn handle_cmd(
             new_path,
             title,
         } => {
-            let doc_id = sheetcore::backup::vault::doc_id_for_path(&new_path);
+            let doc_id = sheetcore::backup::vault::saved_doc_id_for_path(&new_path);
             let mut rekeyed_doc_id = None;
             let outcome = (|| -> Result<Option<CaptureOutcome>, String> {
                 let vault = open_or_reuse_vault(root, cached_vault).map_err(|e| e.to_string())?;
@@ -1167,6 +1167,7 @@ fn handle_cmd(
                 if mat.meta().doc_id != target_doc_id
                     || mat.meta().snap_id != target_snap_id
                     || mat.meta().doc_key != current_doc_key
+                    || mat.meta().requires_copy_for_path()
                 {
                     return Err(LoadSnapError::Other(super::restore_changed().into()));
                 }
@@ -1477,11 +1478,11 @@ fn handle_cmd(
         }
         BackupWorkerCmd::VerifyAndRebuildCatalog => {
             *cached_vault = None;
-            let result = (|| -> Result<(VaultStats, usize, usize), String> {
+            let result = (|| -> Result<(VaultStats, usize, Vec<(String, String)>), String> {
                 let vault = open_or_reuse_vault(root, cached_vault).map_err(|e| e.to_string())?;
                 let rep = vault.verify_all_dedup().map_err(|e| e.to_string())?;
                 *pending_delete_gc = None;
-                Ok((rep.stats, rep.checked_snapshots, rep.corrupted_snapshots))
+                Ok((rep.stats, rep.checked_snapshots, rep.corrupted_ids))
             })();
             BackupWorkerResult::VerifyRebuildDone { result }
         }
@@ -1521,11 +1522,10 @@ fn load_doc_snaps_with_legacy(
         item.corrupted = true;
         item.pinned = false;
     }
-    items.sort_by(|a, b| b.created_unix_ms.cmp(&a.created_unix_ms));
     let mut legacy_out = Vec::new();
     if let (Some(orig), Some(legacy_root)) = (original_path, crate::version_history::storage_root())
     {
-        if let Ok(versions) = timeline::list(&legacy_root, orig) {
+        if let Ok(versions) = timeline::list_for_catalog(&legacy_root, orig, doc_id) {
             let title = orig
                 .file_name()
                 .map(|s| s.to_string_lossy().into_owned())
@@ -1543,7 +1543,7 @@ fn load_doc_snaps_with_legacy(
                     title: title.clone(),
                     ext: ext.clone(),
                     trigger: SnapshotTriggerKind::LegacyVersion,
-                    created_unix_ms: 0,
+                    created_unix_ms: ver.created_unix_ms,
                     time_label: ver.stamp.clone(),
                     pinned: false,
                     note: "旧版历史版本（只读）".into(),
@@ -1555,6 +1555,7 @@ fn load_doc_snaps_with_legacy(
                     load_incomplete: false,
                     sheet_count: 0,
                     sheet_names: Vec::new(),
+                    requires_copy_for_path: false,
                     is_legacy_clv: true,
                     legacy_path: Some(orig.to_path_buf()),
                     corrupted: false,
@@ -1563,6 +1564,7 @@ fn load_doc_snaps_with_legacy(
             }
         }
     }
+    items.sort_by(|a, b| b.created_unix_ms.cmp(&a.created_unix_ms));
     (items, legacy_out)
 }
 
@@ -1833,6 +1835,7 @@ pub(crate) fn map_doc_item(entry: &DocCatalogEntry, active_doc_id: Option<&str>)
 
 pub(crate) fn map_snapshot_item(meta: SnapshotMeta) -> BackupSnapshotItem {
     BackupSnapshotItem {
+        requires_copy_for_path: meta.requires_copy_for_path(),
         doc_id: meta.doc_id,
         snap_id: meta.snap_id,
         title: meta.title,
@@ -2646,3 +2649,6 @@ mod m3_restore_points {
         assert!(v.get_snapshot_meta(&guarded.doc_id, &guarded.snap_id).is_err());
     }
 }
+
+#[cfg(test)]
+mod m5p2c_o_unicode_backup;

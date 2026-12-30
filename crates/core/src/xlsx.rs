@@ -5711,7 +5711,7 @@ fn set_win_file_attrs(path: &Path, attrs: u32) {
     }
 }
 
-/// 暂存目录过期清理阈值（跨机器/旧格式无法确认 PID 存活时，绝不按 30 秒误删活跃大文件保存）
+/// 完整跨机器暂存文件名的保留期限。无法识别归属的文件不自动清理。
 const FOREIGN_STAGE_ABANDON_SECS: u64 = 6 * 3600;
 
 fn local_host_tag() -> &'static str {
@@ -5726,17 +5726,6 @@ fn local_host_tag() -> &'static str {
     })
 }
 
-fn parse_stage_owner(fname: &str) -> Option<(&str, u32)> {
-    let rest = fname.strip_prefix(".~cellan-stage-")?;
-    let (host, after_host) = rest.split_once('-')?;
-    if host.len() != 8 || !host.bytes().all(|b| b.is_ascii_hexdigit()) {
-        return None;
-    }
-    let (pid_str, _) = after_host.split_once('-')?;
-    let pid = pid_str.parse::<u32>().ok()?;
-    Some((host, pid))
-}
-
 fn open_stage_active_lock(dir: &Path) -> Option<std::fs::File> {
     let lock_path = dir.join(".active");
     let mut opts = std::fs::OpenOptions::new();
@@ -5747,47 +5736,6 @@ fn open_stage_active_lock(dir: &Path) -> Option<std::fs::File> {
         opts.share_mode(0);
     }
     opts.open(lock_path).ok()
-}
-
-fn is_stage_lock_busy(dir: &Path) -> bool {
-    let lock_path = dir.join(".active");
-    if !lock_path.exists() {
-        return false;
-    }
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::OpenOptionsExt;
-        match std::fs::OpenOptions::new()
-            .write(true)
-            .share_mode(0)
-            .open(&lock_path)
-        {
-            Ok(_) => false,
-            Err(e) => {
-                e.kind() == std::io::ErrorKind::PermissionDenied
-                    || matches!(e.raw_os_error(), Some(5 | 32 | 33))
-            }
-        }
-    }
-    #[cfg(not(windows))]
-    {
-        false
-    }
-}
-
-fn latest_dir_activity_age(dir: &Path, now: std::time::SystemTime) -> Option<std::time::Duration> {
-    let mut latest = std::fs::metadata(dir).ok().and_then(|m| m.modified().ok());
-    if let Ok(rd) = std::fs::read_dir(dir) {
-        for child in rd.flatten() {
-            if let Some(t) = child.metadata().ok().and_then(|m| m.modified().ok()) {
-                latest = Some(match latest {
-                    Some(prev) if prev >= t => prev,
-                    _ => t,
-                });
-            }
-        }
-    }
-    latest.and_then(|t| now.duration_since(t).ok())
 }
 
 struct StagingDir {
@@ -5945,16 +5893,29 @@ fn saving_file_name(name: &str, sequence: u64) -> String {
 /// Owner of a `.saving-` file: whether it is from this computer, its process and sequence.
 /// Names from earlier versions have no computer tag and are taken as local, as before.
 fn parse_saving_owner(rest: &str) -> (bool, Option<u32>, Option<u64>) {
-    let (local, rest) = match rest.strip_prefix('h') {
-        Some(tagged) => match tagged.split_once('-') {
-            Some((host, owner)) => (host == local_host_tag(), owner),
-            None => return (false, None, None),
-        },
-        None => (true, rest),
+    fn tag(s: &str) -> bool {
+        s.len() == 8 && s.bytes().all(|b| b.is_ascii_hexdigit())
+    }
+    let invalid = (false, None, None);
+    let (local, pid, seq) = if let Some(tagged) = rest.strip_prefix('h') {
+        let mut parts = tagged.split('-');
+        let (Some(host), Some(pid), Some(seq), Some(nonce), None) =
+            (parts.next(), parts.next(), parts.next(), parts.next(), parts.next())
+        else { return invalid };
+        if !tag(host) || !tag(nonce) {
+            return invalid;
+        }
+        (host == local_host_tag(), pid, seq)
+    } else if let Some((pid, seq)) = rest.split_once('-') {
+        (true, pid, seq)
+    } else {
+        return invalid;
     };
-    let mut parts = rest.split('-');
-    let pid = parts.next().and_then(|p| p.parse().ok());
-    (local, pid, parts.next().and_then(|s| s.parse().ok()))
+    match (pid.parse::<u32>(), seq.parse::<u64>()) {
+        (Ok(p), Ok(s)) if p > 0 && p.to_string() == pid && s.to_string() == seq =>
+            (local, Some(p), Some(s)),
+        _ => invalid,
+    }
 }
 
 /// Move without replacing a file that is already there.
@@ -5984,42 +5945,25 @@ fn is_active_saving_file(path: &Path, owner_pid: Option<u32>, owner_seq: Option<
     owner_pid == Some(my_pid) && owner_seq.is_some_and(|seq| reg.seqs.contains(&seq))
 }
 
-/// 清理同目录下因异常中断残留的临时文件/目录（绝不触碰活跃保存任务正在使用的暂存目录或临时文件）。
+/// 只清理同目录内有完整归属信息的保存文件。工作目录由私有临时区管理，
+/// 即使名称相似，也不在用户目录递归清除任何文件夹。
 fn sweep_stale_saving_files(dir: &Path, name: &str, keep_active: Option<&Path>) {
     let prefix = format!(".~{name}.saving-");
     let Ok(rd) = std::fs::read_dir(dir) else { return };
     let now = std::time::SystemTime::now();
     let my_pid = std::process::id();
-    let my_host = local_host_tag();
     for entry in rd.flatten() {
         let p = entry.path();
         if keep_active.is_some_and(|k| k == p.as_path()) {
             continue;
         }
         let fname = entry.file_name().to_string_lossy().to_string();
-        if fname.starts_with(".~cellan-stage-") {
-            if !p.is_dir() {
-                continue;
-            }
-            if is_stage_lock_busy(&p) {
-                continue;
-            }
-            let safe_to_remove = match parse_stage_owner(&fname) {
-                // 本机当前进程：正常生命周期完全由 `StagingDir::drop` 负责，绝不跨保存任务误删
-                Some((host, pid)) if host == my_host && pid == my_pid => false,
-                // 本机已退出进程的崩溃残留目录：安全清理
-                Some((host, pid)) if host == my_host => !is_process_alive(pid),
-                // 其他主机（共享盘）或旧格式无属主标记目录：绝不按 30 秒删，仅超过 6 小时无活动才清理
-                _ => latest_dir_activity_age(&p, now)
-                    .is_some_and(|age| age >= std::time::Duration::from_secs(FOREIGN_STAGE_ABANDON_SECS)),
-            };
-            if safe_to_remove {
-                let _ = std::fs::remove_dir_all(&p);
-            }
+        let Some(rest) = fname.strip_prefix(&prefix) else { continue };
+        let (local, owner_pid @ Some(_), owner_seq @ Some(_)) = parse_saving_owner(rest)
+            else { continue };
+        if !entry.file_type().is_ok_and(|ty| ty.is_file()) {
             continue;
         }
-        let Some(rest) = fname.strip_prefix(&prefix) else { continue };
-        let (local, owner_pid, owner_seq) = parse_saving_owner(rest);
         if is_active_saving_file(&p, owner_pid.filter(|_| local), owner_seq, my_pid) {
             continue;
         }
@@ -6032,9 +5976,13 @@ fn sweep_stale_saving_files(dir: &Path, name: &str, keep_active: Option<&Path>) 
         let is_mine = local && owner_pid == Some(my_pid) && age >= std::time::Duration::from_secs(5);
         let is_dead_other = local && owner_pid.is_some_and(|pid| pid != my_pid && !is_process_alive(pid))
             && age >= std::time::Duration::from_secs(30);
-        let is_unowned_ancient =
-            (!local || owner_pid.is_none()) && age >= std::time::Duration::from_secs(FOREIGN_STAGE_ABANDON_SECS);
-        if is_mine || is_dead_other || is_unowned_ancient {
+        let is_stale_peer =
+            !local && age >= std::time::Duration::from_secs(FOREIGN_STAGE_ABANDON_SECS);
+        // 无登记的非空旧文件可能是用户留存或尚未完成的保存。历史版本的空占位
+        // 只有在名称、归属、占用和时限均已核实后才回收。
+        if (is_mine || is_dead_other || is_stale_peer)
+            && std::fs::symlink_metadata(&p).is_ok_and(|m| m.is_file() && m.len() == 0)
+        {
             let _ = std::fs::remove_file(&p);
         }
     }
@@ -7618,7 +7566,7 @@ pub fn cleanup_stale_workbook_temp_dirs() {
 }
 
 #[cfg(windows)]
-fn is_process_alive(pid: u32) -> bool {
+pub fn is_process_alive(pid: u32) -> bool {
     #[link(name = "kernel32")]
     unsafe extern "system" {
         fn OpenProcess(access: u32, inherit: i32, pid: u32) -> *mut core::ffi::c_void;
@@ -7630,17 +7578,18 @@ fn is_process_alive(pid: u32) -> bool {
     unsafe {
         let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
         if h.is_null() {
-            return false;
+            // 仅 ERROR_INVALID_PARAMETER 表示该 PID 不存在，拒绝访问等情况保留文件。
+            return std::io::Error::last_os_error().raw_os_error() != Some(87);
         }
         let mut code = 0u32;
         let ok = GetExitCodeProcess(h, &mut code) != 0;
         CloseHandle(h);
-        ok && code == STILL_ACTIVE
+        !ok || code == STILL_ACTIVE
     }
 }
 
 #[cfg(not(windows))]
-fn is_process_alive(_pid: u32) -> bool {
+pub fn is_process_alive(_pid: u32) -> bool {
     false
 }
 
@@ -9359,6 +9308,9 @@ pub fn same_file(a: &Path, b: &Path) -> bool {
         return true;
     }
     match (a.canonicalize(), b.canonicalize()) {
+        // Resolved Windows names are authoritative. A second normalization
+        // could mistake a sibling workbook for the approved original.
+        (Ok(x), Ok(y)) if cfg!(windows) => x == y,
         (Ok(x), Ok(y)) => {
             x == y
                 || crate::path_norm::normalize_path_nfc(&x)
@@ -18403,3 +18355,6 @@ fn print_names_do_at_most_one_scan_per_disk_or_buffer_open() {
         }
     }
 }
+
+#[cfg(test)]
+mod m5p2c_o_save_cleanup;

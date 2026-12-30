@@ -3876,17 +3876,15 @@ pub(crate) fn view_new_dialog<H: CellSheetHost>(host: &mut H, egui_ctx: &egui::C
     if ok && !name.trim().is_empty() {
         let v = view_capture(ctx.wb, *ctx.sheet_idx, ctx.view.zoom, *ctx.sel, name.trim());
         let persistent = ctx.wb.path.is_some() && v.source_part.is_some();
-        // 同名覆盖
-        if let Some(i) = ctx.analysis.views.iter().position(|x| x.name == v.name) {
-            ctx.analysis.views[i] = v;
-            ctx.analysis.view_active = Some(i);
-        } else {
-            ctx.analysis.views.push(v);
-            ctx.analysis.view_active = Some(ctx.analysis.views.len() - 1);
+        if let Err(e) = ui_prefs::edit_saved_view(
+            ctx.wb, &mut ctx.analysis.views, &mut ctx.analysis.view_active,
+            name.trim(), Some(v), persistent,
+        ) {
+            *ctx.status = format!("{} ({e})", tr("视图未保存，请重试", "View not saved. Try again."));
+            ctx.cell_sheet.view_new = Some(name);
+            return;
         }
-        if persistent {
-            ui_prefs::save_views(&views_key(ctx.wb), &ctx.analysis.views);
-        }
+        ctx.analysis.views_edited = true;
         *ctx.status = if !persistent {
             tr("已创建视图，当前文件没有可绑定的工作表部件，仅本次会话可用",
                "View created for this session only. The sheet has no saved package part.").into()
@@ -4015,11 +4013,15 @@ pub(crate) fn views_window<H: CellSheetHost>(host: &mut H, egui_ctx: &egui::Cont
     }
     let ctx = host.ctx_mut();
     if let Some(i) = del {
-        ctx.analysis.views.remove(i);
-        ctx.analysis.view_active = None;
-        if ctx.wb.biff8_source.is_none() {
-            ui_prefs::save_views(&views_key(ctx.wb), &ctx.analysis.views);
+        let name = ctx.analysis.views[i].name.clone();
+        let persistent = ctx.wb.path.is_some() && ctx.wb.biff8_source.is_none();
+        if let Err(e) = ui_prefs::edit_saved_view(
+            ctx.wb, &mut ctx.analysis.views, &mut ctx.analysis.view_active, &name, None, persistent,
+        ) {
+            *ctx.status = format!("{} ({e})", tr("视图未删除，请重试", "View not deleted. Try again."));
+            return;
         }
+        ctx.analysis.views_edited = true;
         *ctx.status = tr("已删除视图", "Sheet view deleted").into();
     }
     ctx.cell_sheet.views_open = open;

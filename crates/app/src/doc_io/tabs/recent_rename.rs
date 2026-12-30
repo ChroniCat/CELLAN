@@ -74,7 +74,7 @@ fn owner(host: &impl DocIoHost, path: &Path) -> Option<u64> {
         };
         book.path
             .as_deref()
-            .filter(|p| recent::same(p, path))
+            .filter(|p| recent::same_spelling(p, path))
             .map(|_| uid)
     })
 }
@@ -176,8 +176,8 @@ fn check(
     let source = identity(old).map_err(|_| unavailable())?;
     let alias = crate::single_instance::PathComparison::new(old);
     if protected.iter().any(|p| {
-        recent::same(p, old)
-            || recent::same(p, &target)
+        recent::same_spelling(p, old)
+            || recent::same_spelling(p, &target)
             || alias.matches(p)
             || identity(p).is_ok_and(|other| source == other)
     }) {
@@ -243,8 +243,15 @@ impl Form {
         if self.original.get().and_then(|r| r.as_ref().ok()) != Some(&checked.source)
             || owner(host, &self.path) != self.owner
             || checked.protected != protected_paths(host, self.owner)
-            || !recent::load().iter().any(|p| recent::same(p, &self.path))
-            || identity(&self.path).map_err(|_| unavailable())? != checked.source
+            || !recent::load().iter().any(|p| recent::same_spelling(p, &self.path))
+            || identity(
+                self.owner
+                    .and_then(|uid| super::saved_tab_path(host, uid))
+                    .as_deref()
+                    .unwrap_or(&self.path),
+            )
+            .map_err(|_| unavailable())?
+                != checked.source
         {
             return Err(changed());
         }
@@ -254,14 +261,14 @@ impl Form {
             return Ok(None);
         }
         let target = &checked.target;
-        let views_moved = super::rename_owned_path(&self.path, target, recent::same(&self.path, target))?;
+        let views_moved = super::rename_owned_path(&self.path, target, recent::same_spelling(&self.path, target))?;
         let (c, a) = host.io_mut();
         if !views_moved {
             *c.status = super::views_move_warning().into();
         }
         *a.recent_cache = None;
         for path in &mut c.workspace.recently_closed_tabs {
-            if recent::same(path, &self.path) {
+            if recent::same_spelling(path, &self.path) {
                 path.clone_from(target);
             }
         }
@@ -556,3 +563,6 @@ fn o14_home_replaced_after_approval_does_not_move_the_position_or_views() {
     assert_eq!(crate::ui_prefs::load_views(&old.to_string_lossy()).len(), 1);
     assert!(crate::ui_prefs::load_views(&new.to_string_lossy()).is_empty());
 }
+
+#[cfg(test)]
+mod m5p2c_o_identity;

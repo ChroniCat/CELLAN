@@ -485,10 +485,13 @@ fn sanitize_rel_dir(rel: &Path) -> PathBuf {
 
 /// 归一化路径字符串为去重键（正确处理 Windows `\\?\UNC\server\share` -> `\\server\share` 与 `\\?\` 前缀）。
 pub(crate) fn normalize_dedup_key_str(raw: &str) -> String {
-    let nfc = normalize_nfc_owned(raw);
+    dedup_key_from_spelling(normalize_nfc_owned(raw))
+}
+
+fn dedup_key_from_spelling(spelling: String) -> String {
     #[cfg(windows)]
     {
-        let normalized_sep = nfc.replace('/', "\\");
+        let normalized_sep = spelling.replace('/', "\\");
         let stripped = if normalized_sep
             .get(..8)
             .is_some_and(|p| p.eq_ignore_ascii_case(r"\\?\UNC\"))
@@ -503,6 +506,7 @@ pub(crate) fn normalize_dedup_key_str(raw: &str) -> String {
     }
     #[cfg(not(windows))]
     {
+        let nfc = spelling;
         if nfc
             .get(..8)
             .is_some_and(|p| p.eq_ignore_ascii_case(r"\\?\UNC\"))
@@ -516,10 +520,16 @@ pub(crate) fn normalize_dedup_key_str(raw: &str) -> String {
     }
 }
 
-/// 生成用于去重的文件路径键（优先规范路径、NFC 归一化，Windows 下忽略大小写与斜杠差异）。
+/// 已解析的 Windows 文件可以具有不同的组合与分解拼写。保留实际文件名，
+/// 仅在解析失败时沿用原 NFC 回退。大小写、斜杠和 UNC 前缀仍按原规则处理。
 pub fn path_dedup_key(path: &Path) -> String {
-    let canonical = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
-    normalize_dedup_key_str(&canonical.to_string_lossy())
+    match std::fs::canonicalize(path) {
+        #[cfg(windows)]
+        Ok(p) => dedup_key_from_spelling(p.to_string_lossy().into_owned()),
+        #[cfg(not(windows))]
+        Ok(p) => normalize_dedup_key_str(&p.to_string_lossy()),
+        Err(_) => normalize_dedup_key_str(&path.to_string_lossy()),
+    }
 }
 
 /// 将新加入的输入文件与已有队列去重合并，返回本次实际新增的条目（严格受 [`MAX_BATCH_FILES`] 约束）。

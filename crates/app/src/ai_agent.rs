@@ -4246,6 +4246,7 @@ impl SheetApp {
                                                     ui,
                                                     egui::Id::new("ai_settings_exec_mode"),
                                                     self.ai.draft_cfg.execution_mode,
+                                                    self.ai.persisted_exec_mode,
                                                     0.0,
                                                 ) {
                                                     if picked == AiExecutionMode::Turbo {
@@ -4779,16 +4780,12 @@ impl SheetApp {
                                                     {
                                                         self.ai.persisted_exec_mode
                                                     } else if self.ai.draft_mode_explicitly_set {
-                                                        let m =
-                                                            next.execution_mode.persisted_mode();
-                                                        self.ai.persisted_exec_mode = m;
-                                                        m
+                                                        next.execution_mode.persisted_mode()
                                                     } else {
                                                         self.ai.persisted_exec_mode
                                                     };
                                                     self.update_runtime_approval_policy(next.execution_mode);
                                                     self.ai.cfg = next;
-                                                    self.ai.draft_mode_explicitly_set = false;
                                                     match self
                                                         .ai
                                                         .cfg
@@ -4797,7 +4794,9 @@ impl SheetApp {
                                                         )
                                                     {
                                                         Ok(()) => {
-                                                            self.ai.settings_open = false;
+                                                            self.ai.persisted_exec_mode = mode_to_persist;
+                                                        self.ai.draft_mode_explicitly_set = false;
+                                                        self.ai.settings_open = false;
                                                             self.ai.show_key = false;
                                                             self.ai.status_hint =
                                                                 "模型配置已保存".into();
@@ -5950,6 +5949,7 @@ impl SheetApp {
                                         ui,
                                         egui::Id::new("ai_composer_exec_mode"),
                                         self.ai.cfg.execution_mode,
+                                        self.ai.persisted_exec_mode,
                                         62.0,
                                     ) {
                                         if picked == AiExecutionMode::Turbo {
@@ -8918,6 +8918,7 @@ fn ai_execution_mode_pill(
     ui: &mut egui::Ui,
     id: egui::Id,
     current: AiExecutionMode,
+    persisted: AiExecutionMode,
     trailing_space: f32,
 ) -> Option<AiExecutionMode> {
     let pal = crate::theme::palette();
@@ -9041,7 +9042,9 @@ fn ai_execution_mode_pill(
             ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
         }
         ui_kit::a11y_name(&seg_resp, lbl, true, Some(is_active));
-        if seg_resp.on_hover_text(ai_mode_ui_tip(mode)).clicked() && !is_active {
+        if seg_resp.on_hover_text(ai_mode_ui_tip(mode)).clicked()
+            && (!is_active || (!is_turbo && mode != persisted))
+        {
             clicked_mode = Some(mode);
         }
     }
@@ -13463,3 +13466,6 @@ mod m5p2a_r;
 
 #[cfg(test)]
 mod m5p2b_jobs;
+
+#[cfg(test)]
+mod m5p2c_o_ai_mode;

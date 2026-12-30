@@ -1062,7 +1062,7 @@ pub(crate) fn save_committed<H: DocIoHost>(
     };
     if let Some(target) = chosen.as_ref() {
         // The save worker repeats this check with resolved paths before writing.
-        let matches = |p: &Path| single_instance::same_path_text(target.path(), p);
+        let matches = |p: &Path| single_instance::same_save_spelling(target.path(), p);
         if other_paths.iter().any(|p| matches(p)) {
             let (c, _) = host.io_mut();
             *c.status = if shared_requires_host
@@ -1150,7 +1150,7 @@ pub(crate) fn save_committed<H: DocIoHost>(
                 .wb
                 .path
                 .as_deref()
-                .is_some_and(|p| single_instance::same_path_text(p, t.path())),
+                .is_some_and(|p| single_instance::same_save_spelling(p, t.path())),
         }
     };
     if same_as_current {
@@ -1346,7 +1346,7 @@ fn save_after_media<H: DocIoHost>(
     }
     if let Some(target) = chosen.as_ref() {
         // The save worker repeats this check with resolved paths before writing.
-        let matches = |p: &Path| single_instance::same_path_text(target.path(), p);
+        let matches = |p: &Path| single_instance::same_save_spelling(target.path(), p);
         if other_paths.iter().any(|p| matches(p)) {
             let (c, _) = host.io_mut();
             *c.status = if shared_requires_host
@@ -1379,7 +1379,7 @@ fn save_after_media<H: DocIoHost>(
                 .wb
                 .path
                 .as_deref()
-                .is_some_and(|p| single_instance::same_path_text(p, t.path())),
+                .is_some_and(|p| single_instance::same_save_spelling(p, t.path())),
         }
     };
     if same_as_current {
@@ -1950,7 +1950,7 @@ pub(crate) fn start_document_save_to(
     let export_path = tasks.csv_export.as_ref().map(|job| job.target.clone());
     if export_path
         .as_deref()
-        .is_some_and(|p| single_instance::same_path_text(p, &path))
+        .is_some_and(|p| single_instance::same_save_spelling(p, &path))
     {
         return Err("此路径正在导出 CSV，请选择其他目标".into());
     }
@@ -1974,7 +1974,7 @@ pub(crate) fn start_document_save_to(
     }
     if other_paths
         .iter()
-        .any(|p| single_instance::same_path_text(p, &path))
+        .any(|p| single_instance::same_save_spelling(p, &path))
     {
         return Err(format!(
             "{} 已由其他标签页打开或正在保存，请选择其他目标",
@@ -1984,7 +1984,7 @@ pub(crate) fn start_document_save_to(
     let same_as_current = wb
         .path
         .as_deref()
-        .is_some_and(|p| single_instance::same_path_text(p, &path));
+        .is_some_and(|p| single_instance::same_save_spelling(p, &path));
     // A host overwriting its own file through another spelling would skip the save receipt.
     let hosted_source = (host.is_some() && !same_as_current)
         .then(|| wb.path.clone())
@@ -2465,7 +2465,7 @@ pub(crate) fn poll_save<H: DocIoHost>(host: &mut H) {
                     if c.wb
                         .path
                         .as_deref()
-                        .is_some_and(|p| single_instance::same_path_text(p, &path))
+                        .is_some_and(|p| single_instance::same_save_spelling(p, &path))
                     {
                         if c.wb.xlsb_source.is_none() && c.wb.biff8_source.is_none() {
                             c.doc.load.load_diag = None;
@@ -2830,7 +2830,7 @@ pub(crate) fn poll_save<H: DocIoHost>(host: &mut H) {
                             .wb
                             .path
                             .as_deref()
-                            .is_some_and(|p| single_instance::same_path_text(p, &path))
+                            .is_some_and(|p| single_instance::same_save_spelling(p, &path))
                         {
                             if doc.core.wb.xlsb_source.is_none()
                                 && doc.core.wb.biff8_source.is_none()

@@ -781,6 +781,13 @@ fn write_named_checkpoint(
             None
         }
     };
+    // 首次快照前先取得索引暂存文件。若索引目录暂时不可写，不能留下
+    // 一份没有来源索引的基准，导致下次写入被上面的孤立草稿保护规则拒绝。
+    let initial_index = if prior_epoch.is_none() {
+        Some(std::fs::File::create(entry.meta_path().with_extension("meta.tmp"))?)
+    } else {
+        None
+    };
     let next_epoch = prior_epoch.unwrap_or(0).wrapping_add(1).max(1);
     drop(prior_state);
     let cacheable = wb.encryption.is_none()
@@ -862,7 +869,15 @@ fn write_named_checkpoint(
     // Publish the updated `.meta` (new `ext` + strictly bumped `wal_epoch`) BEFORE removing
     // stale `.wal` or previous-extension snapshot files so a crash at any point either recovers
     // the full prior snapshot+WAL or the full new snapshot (never a dangling `.meta`).
-    publish_metadata_with_epoch(&entry, next_epoch, draft_key.as_deref())?;
+    if let Some(index) = initial_index {
+        finish_metadata_write(
+            &entry.meta_path(),
+            index,
+            &metadata_text(&entry, next_epoch, draft_key.as_deref()),
+        )?;
+    } else {
+        publish_metadata_with_epoch(&entry, next_epoch, draft_key.as_deref())?;
+    }
     if let Some(old) = old {
         old.commit();
     }
@@ -970,9 +985,13 @@ fn metadata_text(entry: &RecoveryEntry, epoch: u64, draft_key: Option<&str>) -> 
 }
 
 fn write_metadata_text(path: &Path, text: &str) -> anyhow::Result<()> {
+    let file = std::fs::File::create(path.with_extension("meta.tmp"))?;
+    finish_metadata_write(path, file, text)
+}
+
+fn finish_metadata_write(path: &Path, mut file: std::fs::File, text: &str) -> anyhow::Result<()> {
     use std::io::Write;
     let tmp = path.with_extension("meta.tmp");
-    let mut file = std::fs::File::create(&tmp)?;
     file.write_all(text.as_bytes())?;
     file.sync_all()?;
     drop(file);

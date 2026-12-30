@@ -22,8 +22,10 @@ use sheetcore::Workbook;
 use sheetcore::backup::timeline;
 use sheetcore::backup::vault::{
     BackupTrigger, CaptureWorkbookRequest, DocKey, LocalPackageSource, RetentionPolicy,
-    doc_id_for_path, doc_id_for_untitled, normalize_doc_path, workbook_fingerprint,
+    saved_doc_id_for_path, doc_id_for_untitled, saved_doc_path, workbook_fingerprint,
 };
+#[cfg(test)]
+use sheetcore::backup::vault::doc_id_for_path;
 
 use crate::recovery::RecoveryEntry;
 use crate::ui_prefs::UiPrefs;
@@ -69,9 +71,9 @@ fn draft_key(id: u128) -> String {
 fn doc_key_and_id(draft_id: u128, path: Option<&Path>) -> (DocKey, String) {
     match path {
         Some(p) => {
-            let norm = normalize_doc_path(p);
-            let id = doc_id_for_path(p);
-            (DocKey::Path(norm), id)
+            let key = DocKey::Path(saved_doc_path(p));
+            let id = key.doc_id();
+            (key, id)
         }
         None => {
             let key_s = draft_key(draft_id);
@@ -167,6 +169,7 @@ pub(crate) fn same_crash_drafts(approved: &[CrashDraftItem], entries: &[Recovery
 
 /// 运行时轮询或动作处理后需要宿主执行的显式副作用（严禁在 `backup_center` 内直接修改宿主状态）。
 pub(crate) enum BackupHostEffect {
+    RefreshCrashDrafts,
     StatusMessage(String),
     SavePrefs(BackupSettingsView),
     OpenNewTab {
@@ -285,6 +288,7 @@ pub(crate) struct BackupCenterState {
     displayed_version: Option<RestoreVersion>,
     restoring: bool,
     current_doc_snapshots: Vec<BackupSnapshotItem>,
+    verified_bad: HashMap<String, HashSet<String>>,
     current_legacy_map: HashMap<String, (PathBuf, timeline::Version)>,
     selected_doc_snapshots: Vec<BackupSnapshotItem>,
     selected_legacy_map: HashMap<String, (PathBuf, timeline::Version)>,
@@ -333,6 +337,7 @@ impl Default for BackupCenterState {
             displayed_version: None,
             restoring: false,
             current_doc_snapshots: Vec::new(),
+            verified_bad: HashMap::new(),
             current_legacy_map: HashMap::new(),
             selected_doc_snapshots: Vec::new(),
             selected_legacy_map: HashMap::new(),
@@ -433,7 +438,7 @@ impl BackupCenterState {
     pub(crate) fn search_recent_file(&mut self, path: &Path) {
         self.ui_state.doc_filter = types::BackupDocFilter::All;
         self.ui_state.search_query = crate::recent::display_path(path);
-        self.ui_state.selected_doc_id = Some(doc_id_for_path(path));
+        self.ui_state.selected_doc_id = Some(saved_doc_id_for_path(path));
         self.ui_state.recent_search_doc = self.ui_state.selected_doc_id.clone();
         self.ui_state.selected_snap_key = None;
         self.ui_state.reset_transient();
@@ -836,7 +841,7 @@ impl BackupCenterState {
             }
             return;
         }
-        let doc_id = doc_id_for_path(&new_path);
+        let doc_id = saved_doc_id_for_path(&new_path);
         self.track_badge(doc_uid, &doc_id, Some(&new_path));
         let title = new_path
             .file_name()
@@ -943,7 +948,7 @@ impl BackupCenterState {
         new_path: PathBuf,
     ) {
         // A new document can immediately reuse the old path.
-        self.last_post_save_at.remove(&doc_id_for_path(&old_path));
+        self.last_post_save_at.remove(&saved_doc_id_for_path(&old_path));
         let title = new_path
             .file_name()
             .map(|s| s.to_string_lossy().into_owned())
@@ -1137,7 +1142,7 @@ impl BackupCenterState {
             if prefs.backup_on_save
                 && let Some(path) = cand.wb.path.as_deref()
             {
-                let doc_id = doc_id_for_path(path);
+                let doc_id = saved_doc_id_for_path(path);
                 let post_save_queued = self
                     .worker
                     .as_ref()
@@ -1411,13 +1416,13 @@ impl BackupCenterState {
                         continue;
                     }
                     self.docs = docs;
-                    self.current_doc_snapshots = current_snaps;
+                    self.current_doc_snapshots = self.flag_damaged(current_snaps);
                     self.current_legacy_map = current_legacy
                         .into_iter()
                         .map(|(id, p, v)| (id, (p, v)))
                         .collect();
                     self.ui_state.selected_doc_id = selected_doc_id;
-                    self.selected_doc_snapshots = selected_snaps;
+                    self.selected_doc_snapshots = self.flag_damaged(selected_snaps);
                     self.selected_legacy_map = selected_legacy
                         .into_iter()
                         .map(|(id, p, v)| (id, (p, v)))
@@ -1434,7 +1439,7 @@ impl BackupCenterState {
                     error,
                 } => {
                     if self.ui_state.selected_doc_id.as_deref() == Some(doc_id.as_str()) {
-                        self.selected_doc_snapshots = snaps;
+                        self.selected_doc_snapshots = self.flag_damaged(snaps);
                         self.selected_legacy_map = legacy
                             .into_iter()
                             .map(|(id, p, v)| (id, (p, v)))
@@ -1510,7 +1515,7 @@ impl BackupCenterState {
                 },
                 BackupWorkerResult::CheckRestoreWrite { version, path, approve } => {
                     if active_path.as_ref() == Some(&path)
-                        && active_doc_id.as_ref() == Some(&doc_id_for_path(&path))
+                        && active_doc_id.as_ref() == Some(&saved_doc_id_for_path(&path))
                     {
                         effects.push(BackupHostEffect::CheckRestoreWrite { version, path, approve });
                     }
@@ -1652,7 +1657,12 @@ impl BackupCenterState {
                     }
                 },
                 BackupWorkerResult::VerifyRebuildDone { result } => match result {
-                    Ok((stats, checked, corrupted)) => {
+                    Ok((stats, checked, bad_ids)) => {
+                        let corrupted = bad_ids.len();
+                        self.verified_bad.clear();
+                        for (doc_id, snap_id) in bad_ids {
+                            self.verified_bad.entry(doc_id).or_default().insert(snap_id);
+                        }
                         let backup_dir_display = storage_root()
                             .map(|p| p.display().to_string())
                             .unwrap_or_default();
@@ -1941,7 +1951,7 @@ impl BackupCenterState {
                         || self.displayed_version != Some(active.version)
                         || active_doc_id.as_ref() != Some(&doc_id)
                         || !self.current_doc_snapshots.iter().chain(&self.selected_doc_snapshots)
-                            .any(|s| s.doc_id == doc_id && s.snap_id == snap_id && !s.is_legacy_clv && !s.corrupted)
+                            .any(|s| s.doc_id == doc_id && s.snap_id == snap_id && !s.is_legacy_clv && !s.corrupted && !s.requires_copy_for_path)
                     {
                         self.set_feedback(restore_changed(), true);
                         continue;
@@ -2046,6 +2056,7 @@ impl BackupCenterState {
                     }
                 }
                 BackupCenterAction::Refresh => {
+                    effects.push(BackupHostEffect::RefreshCrashDrafts);
                     self.ui_state.confirm_clear_all_crash.clear();
                     self.trigger_refresh(
                         Some(ctx),
@@ -2057,6 +2068,18 @@ impl BackupCenterState {
             }
         }
         effects
+    }
+
+    // 复用本次校验已经逐块核实的结果。刷新时不在前台重新读取快照内容。
+    fn flag_damaged(&self, mut items: Vec<BackupSnapshotItem>) -> Vec<BackupSnapshotItem> {
+        if !self.verified_bad.is_empty() {
+            for item in &mut items {
+                if self.verified_bad.get(&item.doc_id).is_some_and(|ids| ids.contains(&item.snap_id)) {
+                    item.corrupted = true;
+                }
+            }
+        }
+        items
     }
 
     fn find_snapshot_item(&self, doc_id: &str, snap_id: &str) -> Option<&BackupSnapshotItem> {

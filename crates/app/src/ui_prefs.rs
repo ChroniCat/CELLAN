@@ -29,8 +29,48 @@ pub fn clamp_ui_scale_pct(pct: u16) -> u16 {
     pct.clamp(UI_SCALE_MIN_PCT, UI_SCALE_MAX_PCT)
 }
 
+// 每个窗口独立保存上次本地提交的快照。快照不是偏好值的一部分。
+#[derive(Default, Debug)]
+pub(crate) struct PrefOrigin(std::sync::Mutex<Option<(std::path::PathBuf, String)>>);
+
+impl PartialEq for PrefOrigin {
+    fn eq(&self, _: &Self) -> bool { true }
+}
+
+impl Clone for PrefOrigin {
+    fn clone(&self) -> Self {
+        Self(std::sync::Mutex::new(self.0.lock().unwrap_or_else(|e| e.into_inner()).clone()))
+    }
+}
+
+// 固定的旁路文件不会随原子替换更换身份。读改写重叠时短暂等待，异常时保留旧文件。
+fn lock_settings(path: &std::path::Path) -> std::io::Result<std::fs::File> {
+    use std::fs::{OpenOptions, TryLockError};
+    let parent = path.parent().ok_or_else(|| std::io::Error::from(std::io::ErrorKind::InvalidInput))?;
+    std::fs::create_dir_all(parent)?;
+    let file = OpenOptions::new().read(true).write(true).create(true).truncate(false)
+        .open(parent.join(".cellan-settings.lock"))?;
+    let start = std::time::Instant::now();
+    loop {
+        match file.try_lock() {
+            Ok(()) => return Ok(file),
+            Err(TryLockError::WouldBlock) if start.elapsed().as_millis() < 20 =>
+                std::thread::sleep(std::time::Duration::from_millis(2)),
+            Err(e) => return Err(e.into()),
+        }
+    }
+}
+
+fn read_settings(path: &std::path::Path) -> std::io::Result<String> {
+    match std::fs::read_to_string(path) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(String::new()),
+        result => result,
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct UiPrefs {
+    pub(crate) origin: PrefOrigin,
     /// 上次用的简繁变体（0 通用 / 1 台湾 / 2 香港）
     pub zh_variant: u8,
     /// 校对结果按类型分组显示
@@ -115,6 +155,7 @@ pub struct UiPrefs {
 impl Default for UiPrefs {
     fn default() -> Self {
         Self {
+            origin: PrefOrigin::default(),
             zh_variant: 0,
             proof_group: true,
             stat_mask: 0b00_1011,
@@ -430,10 +471,13 @@ impl UiPrefs {
 
     /// 从指定文件读（测试用，不碰环境变量）
     pub fn load_from(p: &std::path::Path) -> Self {
+        let me = Self::parse_settings(&read_settings(p).unwrap_or_default());
+        *me.origin.0.lock().unwrap_or_else(|e| e.into_inner()) = Some((p.to_owned(), me.ini_text()));
+        me
+    }
+
+    fn parse_settings(text: &str) -> Self {
         let mut me = Self::default();
-        let Ok(text) = std::fs::read_to_string(p) else {
-            return me;
-        };
         for line in text.trim_start_matches('\u{FEFF}').lines() {
             let Some((k, v)) = line.split_once('=') else {
                 continue;
@@ -575,9 +619,33 @@ impl UiPrefs {
 
     /// 写到指定文件（测试用）
     pub fn save_to(&self, p: &std::path::Path) {
-        if let Some(dir) = p.parent() {
-            let _ = std::fs::create_dir_all(dir);
+        let Ok(_guard) = lock_settings(p) else { return };
+        let mut origin = self.origin.0.lock().unwrap_or_else(|e| e.into_inner());
+        let current = self.ini_text();
+        let mut merged = current.clone();
+        if let Some((source, previous)) = origin.as_ref() && source == p {
+            let Ok(raw) = read_settings(p) else { return };
+            let latest = Self::parse_settings(&raw).ini_text();
+            // 以本窗口改变的键为准。未触碰的项取磁盘最新值，避免覆盖其他窗口。
+            let old: std::collections::HashMap<_, _> = previous.lines().filter_map(|l| l.split_once('=')).collect();
+            let local: std::collections::HashMap<_, _> = current.lines().filter_map(|l| l.split_once('=')).collect();
+            merged.clear();
+            for line in latest.lines() {
+                let Some((key, value)) = line.split_once('=') else { continue };
+                let chosen = local.get(key).filter(|v| Some(**v) != old.get(key).copied())
+                    .copied().unwrap_or(value);
+                merged.push_str(key);
+                merged.push('=');
+                merged.push_str(chosen);
+                merged.push('\n');
+            }
         }
+        if sheetcore::atomic_file::write(p, merged.as_bytes()).is_ok() {
+            *origin = Some((p.to_owned(), current));
+        }
+    }
+
+    fn ini_text(&self) -> String {
         let fmt_opt = |v: Option<f32>| v.map(|n| format!("{n:.1}")).unwrap_or_default();
         let mut text = format!(
             "zh_variant={}\nproof_group={}\nstat_mask={}\nuser_name={}\nspotlight={}\nautosave={}\nautorecover={}\nautorecover_secs={}\ntheme={}\nui_scale_pct={}\nwin_x={}\nwin_y={}\nwin_w={}\nwin_h={}\nwin_maximized={}\nsmooth_scroll={}\nautocomplete={}\ngpu_backend={}\ngpu_backend_env={}\n",
@@ -655,7 +723,7 @@ impl UiPrefs {
             self.spotlight_opacity.clamp(5, 50)
         };
         text.push_str(&format!("spotlight_opacity={op}\n"));
-        let _ = sheetcore::atomic_file::write(p, text.as_bytes());
+        text
     }
 
     pub fn save(&self) {
@@ -1126,6 +1194,7 @@ pub(crate) fn refresh_views_after_save(
     if views.is_empty() || wb.biff8_source.is_some() { return; }
     let Some(path) = &wb.path else { return };
     let mut changed = new_path;
+    let mut touched = std::collections::HashSet::new();
     // An unbound in-memory workbook can still supply its own explicit parts.
     // Once a package exists, only that receipt can confirm a restored tab.
     let fallback: std::collections::HashMap<_, _> = if wb.sheets.iter()
@@ -1146,11 +1215,26 @@ pub(crate) fn refresh_views_after_save(
             // Keep the session identity for undo, but invalidate deleted sheets on disk.
             v.sheet_name = name.to_owned();
             v.source_part = part.map(str::to_owned);
+            touched.insert(v.name.clone());
             changed = true;
         }
     }
     if changed {
-        save_views(&path.to_string_lossy(), views);
+        // 只提交发生工作表绑定变化的项目，保留其他窗口刚添加或修改的视图。
+        let Some(p) = views_path(&path.to_string_lossy()) else { return };
+        let Ok(_guard) = lock_settings(&p) else { return };
+        let Ok(text) = read_settings(&p) else { return };
+        let Some(mut saved): Option<Vec<_>> = text.lines().filter(|l| !l.trim().is_empty())
+            .map(SavedView::from_line).collect() else { return };
+        for v in views.iter().filter(|v| new_path || touched.contains(&v.name)) {
+            if let Some(prev) = saved.iter_mut().find(|item| item.name == v.name) {
+                prev.source_part = v.source_part.clone();
+                prev.sheet_name.clone_from(&v.sheet_name);
+            } else {
+                saved.push(v.clone());
+            }
+        }
+        let _ = write_views(&p, &saved);
     }
 }
 
@@ -1166,21 +1250,77 @@ pub fn load_views(key: &str) -> Vec<SavedView> {
     text.lines().filter_map(SavedView::from_line).collect()
 }
 
-/// 写某个工作簿的视图（空列表 = 删文件）
-pub fn save_views(key: &str, views: &[SavedView]) {
-    if key.is_empty() { return; }
-    let Some(p) = views_path(key) else {
-        return;
-    };
+fn write_views(p: &std::path::Path, views: &[SavedView]) -> anyhow::Result<()> {
     if views.is_empty() {
-        let _ = std::fs::remove_file(p);
-        return;
-    }
-    if let Some(dir) = p.parent() {
-        let _ = std::fs::create_dir_all(dir);
+        match std::fs::remove_file(p) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e.into()),
+            _ => return Ok(()),
+        }
     }
     let text: String = views.iter().map(|v| format!("{}\n", v.to_line())).collect();
-    let _ = std::fs::write(p, text);
+    sheetcore::atomic_file::write(p, text.as_bytes())?;
+    Ok(())
+}
+
+/// 在同一个文件锁内合并一项命名视图。首次打开的辅助回包可能尚未到达。
+/// 拒绝读写或解析失败时，不改变内存列表、选中项或磁盘内容。
+pub(crate) fn edit_saved_view(
+    wb: &sheetcore::Workbook,
+    views: &mut Vec<SavedView>,
+    active: &mut Option<usize>,
+    name: &str,
+    value: Option<SavedView>,
+    persistent: bool,
+) -> anyhow::Result<()> {
+    let target = if persistent || (wb.path.is_some() && wb.biff8_source.is_none()) {
+        let key = wb.path.as_ref().ok_or_else(|| std::io::Error::from(std::io::ErrorKind::InvalidInput))?.to_string_lossy();
+        let p = views_path(&key).filter(|_| !key.is_empty()).ok_or_else(|| std::io::Error::from(std::io::ErrorKind::NotFound))?;
+        let guard = lock_settings(&p)?;
+        Some((p, guard))
+    } else { None };
+    let mut next = if let Some((p, _)) = &target {
+        let text = read_settings(p)?;
+        let saved: Vec<_> = text.lines().filter(|l| !l.trim().is_empty())
+            .map(|l| SavedView::from_line(l).ok_or_else(|| std::io::Error::from(std::io::ErrorKind::InvalidData)))
+            .collect::<Result<_, _>>()?;
+        let mut merged = bind_views(wb, saved);
+        for current in views.iter() {
+            let found = merged.iter_mut().find(|v| v.name == current.name);
+            if let Some(v) = found {
+                // 同一份视图已经在本次会话绑定过，保留原身份，不能误指向重建的同名工作表。
+                if v.sheet_name == current.sheet_name && v.source_part == current.source_part {
+                    v.sheet_identity = current.sheet_identity;
+                }
+            } else if current.source_part.is_none() {
+                merged.push(current.clone());
+            }
+        }
+        merged
+    } else {
+        views.clone()
+    };
+    let index = next.iter().position(|v| v.name == name);
+    let selected = if let Some(v) = value {
+        let i = index.unwrap_or(next.len());
+        if i == next.len() { next.push(v); } else { next[i] = v; }
+        Some(i)
+    } else {
+        if let Some(i) = index { next.remove(i); }
+        None
+    };
+    if persistent && let Some((p, _)) = &target {
+        write_views(p, &next)?;
+    }
+    *views = next;
+    *active = selected;
+    Ok(())
+}
+
+/// 写某个工作簿的视图（空列表 = 删文件）
+pub fn save_views(key: &str, views: &[SavedView]) {
+    let Some(p) = views_path(key).filter(|_| !key.is_empty()) else { return };
+    let Ok(_guard) = lock_settings(&p) else { return };
+    let _ = write_views(&p, views);
 }
 
 #[cfg(test)]
@@ -1468,3 +1608,6 @@ mod view_tests {
         assert!(leftovers.is_empty(), "L6: temp files leaked: {leftovers:?}");
     }
 }
+
+#[cfg(test)]
+mod m5p2c_o_prefs;

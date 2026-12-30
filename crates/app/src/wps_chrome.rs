@@ -335,7 +335,7 @@ enum FileMenuAction {
     NewWindow,
     Open,
     OpenPath(PathBuf),
-    TogglePinRecent(PathBuf),
+    SetRecentPin(PathBuf, bool),
     RemoveRecent(PathBuf),
     PruneRecent,
     Save,
@@ -4067,7 +4067,7 @@ impl SheetApp {
                                     ui_kit::focus_ring(ui, &pin_resp, pin_btn, 4.0);
                                     ui_kit::a11y_name(&pin_resp, pin_tip, true, Some(ent.pinned));
                                     if pin_resp.on_hover_text(pin_tip).clicked() {
-                                        act = Some(FileMenuAction::TogglePinRecent(ent.path.clone()));
+                                        act = Some(FileMenuAction::SetRecentPin(ent.path.clone(), !ent.pinned));
                                     }
 
                                     let rm_hov = ui_kit::anim_hover(ui.ctx(), rm_resp.id.with("rm_hov"), rm_resp.hovered());
@@ -4128,8 +4128,8 @@ impl SheetApp {
 
         if let Some(a) = act {
             match a {
-                FileMenuAction::TogglePinRecent(p) => {
-                    crate::recent::toggle_pin(&p);
+                FileMenuAction::SetRecentPin(p, pinned) => {
+                    crate::recent::set_existing_pin(&p, pinned);
                     self.app.recent_cache = None;
                     self.app.tree.set_recent(crate::recent::load());
                     return;
@@ -4200,7 +4200,7 @@ impl SheetApp {
                 FileMenuAction::CheckUpdate => self.check_update(),
                 FileMenuAction::DefaultApp => self.register_file_association(true),
                 FileMenuAction::Exit => ctx.send_viewport_cmd(egui::ViewportCommand::Close),
-                FileMenuAction::TogglePinRecent(_)
+                FileMenuAction::SetRecentPin(..)
                 | FileMenuAction::RemoveRecent(_)
                 | FileMenuAction::PruneRecent => {}
             }

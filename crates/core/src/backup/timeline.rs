@@ -74,6 +74,7 @@ fn read_chunk_full(reader: &mut impl Read, buf: &mut [u8]) -> io::Result<usize> 
 pub struct Version {
     path: PathBuf,
     sha256: String,
+    pub created_unix_ms: u64,
     pub stamp: String,
     pub bytes: u64,
 }
@@ -121,9 +122,21 @@ pub fn protect_directory(path: &Path) -> Result<()> {
 }
 
 fn directory(root: &Path, file: &Path) -> Result<PathBuf> {
+    directory_for_binding(root, file, true)
+}
+
+fn current_directory(root: &Path, file: &Path) -> Result<PathBuf> {
+    directory_for_binding(root, file, !cfg!(windows))
+}
+
+fn directory_for_binding(root: &Path, file: &Path, compose: bool) -> Result<PathBuf> {
     let path = std::path::absolute(file)?;
     let raw = path.to_string_lossy().replace('\\', "/");
-    let name = crate::path_norm::normalize_nfc(&raw);
+    let name = if compose {
+        crate::path_norm::normalize_nfc(&raw)
+    } else {
+        std::borrow::Cow::Borrowed(raw.as_str())
+    };
     let key = if cfg!(windows) {
         let lower = name.to_lowercase();
         match lower.strip_prefix("//?/") {
@@ -146,7 +159,9 @@ fn version(path: PathBuf, bytes: u64) -> Option<(u128, Version)> {
         return None;
     }
     let ts: u128 = ts.parse().ok()?;
-    let raw = super::format_stamp(u64::try_from(ts / 1_000_000).ok()?);
+    // 文件名使用微秒。列表与备份库按毫秒比较，显示时间按秒格式化。
+    let created_unix_ms = u64::try_from(ts / 1_000).ok()?;
+    let raw = super::format_stamp(created_unix_ms / 1_000);
     let stamp = format!(
         "{}-{}-{} {}:{}:{} UTC",
         &raw[..4],
@@ -161,6 +176,7 @@ fn version(path: PathBuf, bytes: u64) -> Option<(u128, Version)> {
         Version {
             sha256: digest.into(),
             path,
+            created_unix_ms,
             stamp,
             bytes,
         },
@@ -190,14 +206,30 @@ fn entries(dir: &Path) -> Result<Vec<(u128, Version)>> {
 }
 
 pub fn list(root: &Path, file: &Path) -> Result<Vec<Version>> {
-    Ok(entries(&directory(root, file)?)?
+    versions_in(&current_directory(root, file)?)
+}
+
+/// The archive catalog can contain old normalized IDs with an NFD display
+/// path. A read-only bridge for that ID must use its historical CLV directory.
+pub fn list_for_catalog(root: &Path, file: &Path, doc_id: &str) -> Result<Vec<Version>> {
+    if cfg!(windows) && super::vault::saved_doc_id_for_path(file) != doc_id {
+        if super::vault::doc_id_for_path(file) == doc_id {
+            return versions_in(&directory(root, file)?);
+        }
+        return Ok(Vec::new());
+    }
+    list(root, file)
+}
+
+fn versions_in(dir: &Path) -> Result<Vec<Version>> {
+    Ok(entries(dir)?
         .into_iter()
         .map(|(_, v)| v)
         .collect())
 }
 
 pub fn autosave_due(root: &Path, file: &Path) -> Result<bool> {
-    let versions = entries(&directory(root, file)?)?;
+    let versions = entries(&current_directory(root, file)?)?;
     let now = SystemTime::now().duration_since(UNIX_EPOCH)?.as_micros();
     Ok(versions
         .first()
@@ -432,7 +464,7 @@ fn capture_ordered(
     ensure!(count > 0, "本地历史至少需保留一个版本");
     // Canonical Windows paths use the extended-length prefix, including on redirected profiles.
     let root = protect_directory_canonical(root)?;
-    let dir = directory(&root, logical_target)?;
+    let dir = current_directory(&root, logical_target)?;
     fs::create_dir_all(&dir)?;
     // Acquire before opening the source: two writers for this document cannot
     // publish an older file handle after a newer one. Other documents prepare independently.
@@ -585,6 +617,7 @@ fn capture_ordered(
         let staged = Version {
             path: tmp.path().to_owned(),
             sha256: digest.clone(),
+            created_unix_ms: 0,
             stamp: String::new(),
             bytes: tmp.as_file().metadata()?.len(),
         };

@@ -1262,6 +1262,8 @@ fn render_snapshot_detail_pane(
                         Some(crate::i18n::pick("快照已损坏，无法恢复", "Cannot restore a corrupt snapshot"))
                     } else if snap.is_legacy_clv {
                         Some(crate::i18n::pick("旧版只读副本请使用「新标签打开副本」或「另存为…」", "For legacy copies, choose Open a copy or Save As"))
+                    } else if snap.requires_copy_for_path {
+                        Some(crate::i18n::pick("旧版备份无法区分同形路径，请在新标签打开副本或另存为", "An older backup cannot distinguish these file names. Open a copy or choose Save As."))
                     } else if !can_restore_target
                         || !view.has_active_doc
                         || view.active_doc_id.as_deref() != Some(snap.doc_id.as_str())
@@ -1377,7 +1379,7 @@ fn render_snapshot_detail_pane(
                 });
 
                 // 恢复二次确认内联条
-                if ui_state.confirm_restore_snap.as_ref() == Some(&snap_key) {
+                if !snap.requires_copy_for_path && ui_state.confirm_restore_snap.as_ref() == Some(&snap_key) {
                     egui::Frame::NONE
                         .fill(pal.warn_bg)
                         .stroke(Stroke::new(tokens::stroke::HAIR, pal.warn_border()))
