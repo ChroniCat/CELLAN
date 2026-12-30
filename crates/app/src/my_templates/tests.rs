@@ -828,3 +828,58 @@ fn damaged_index_and_missing_file_do_not_block_templates() {
     assert_eq!(amount(&p.app.wb), Value::Number(2.0));
     assert!(store::list(&dir)[0].preview.is_some(), "使用后补上缩略图");
 }
+
+#[test]
+fn m314x_window_close_waits_for_a_template_that_is_still_being_saved() {
+    let env = TestEnv::new("m314x-template-close");
+    env.sc("SC_AUTO_SHARE", "0");
+    let d = dir(&env);
+    for fails in [false, true] {
+        let name = if fails { "Blocked" } else { "Wait" };
+        let mut p = Probe::new();
+        p.app.app.prefs.name_onboarded = true;
+        p.app.doc.collab.auto_share = false;
+        p.app.wb = book(44.);
+        p.app.wb.dirty = false;
+        p.app.wb.draft_title = Some(name.into());
+        p.open_page(0);
+        p.click("存为模板…");
+        p.type_name(name);
+        let _ = p.step(vec![]);
+        let hold = store::lock();
+        p.click("存为模板");
+        assert!(p.app.app.my_templates.busy());
+        let mut close = |p: &mut Probe, request: bool| {
+            p.time += 0.05;
+            let mut raw = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, SCREEN)),
+                time: Some(p.time),
+                ..Default::default()
+            };
+            if request {
+                raw.viewports.get_mut(&egui::ViewportId::ROOT).unwrap().events.push(egui::ViewportEvent::Close);
+            }
+            let (app, frame) = (&mut p.app, &mut p.frame);
+            let mut out = p.ctx.run(raw, |ctx| eframe::App::update(&mut **app, ctx, frame));
+            out.viewport_output.remove(&egui::ViewportId::ROOT).unwrap().commands
+        };
+        assert!(close(&mut p, true).contains(&egui::ViewportCommand::CancelClose));
+        assert!(!close(&mut p, false).contains(&egui::ViewportCommand::Close));
+        assert!(!d.join(format!("{name}.xlsx")).exists());
+        if fails {
+            // The library turns read-only for this name while the job waits.
+            std::fs::create_dir(d.join(format!("{name}.xlsx"))).unwrap();
+        }
+        drop(hold);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        let mut closed = false;
+        while p.app.workspace.save_all_before_exit {
+            closed |= close(&mut p, false).contains(&egui::ViewportCommand::Close);
+            assert!(std::time::Instant::now() < deadline, "{}", p.app.status);
+            std::thread::sleep(std::time::Duration::from_millis(3));
+        }
+        assert_eq!(closed, !fails);
+        assert!(!p.app.app.my_templates.busy());
+        assert_eq!(d.join(format!("{name}.xlsx")).is_file(), !fails);
+    }
+}

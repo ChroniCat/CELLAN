@@ -105,23 +105,40 @@ impl SheetApp {
     }
 
     pub(super) fn poll_excel_multiselect_copy(&mut self, ctx: &egui::Context) {
-        let Some(rx) = &self.tasks.multiselect_export else {
-            return;
-        };
-        self.status = match rx.try_recv() {
-            Ok(Ok((path, count))) => format!(
+        let mut done = poll_copy(&mut self.tasks.multiselect_export, ctx);
+        for tab in &mut self.workspace.tabs {
+            if let crate::doc_session::TabSlot::Parked(doc) = tab {
+                done = done.or(poll_copy(&mut doc.core.tasks.multiselect_export, ctx));
+            }
+        }
+        let Some((ok, text)) = done else { return };
+        self.status = text;
+        if !ok {
+            crate::doc_io::save::keep_window_open_after_failure(self);
+        }
+    }
+}
+
+/// `(succeeded, message)` once the worker is done.
+fn poll_copy(
+    slot: &mut Option<mpsc::Receiver<Result<(std::path::PathBuf, usize), String>>>,
+    ctx: &egui::Context,
+) -> Option<(bool, String)> {
+        let rx = slot.as_ref()?;
+        let done = match rx.try_recv() {
+            Ok(Ok((path, count))) => (true, format!(
                 "已导出含 {count} 个多选单元格的 Excel 副本：{}",
                 path.display()
-            ),
-            Ok(Err(error)) => format!("多选副本导出失败：{error}"),
+            )),
+            Ok(Err(error)) => (false, format!("多选副本导出失败：{error}")),
             Err(mpsc::TryRecvError::Empty) => {
                 ctx.request_repaint_after(Duration::from_millis(100));
-                return;
+                return None;
             }
-            Err(mpsc::TryRecvError::Disconnected) => "多选副本导出线程已中断".into(),
+            Err(mpsc::TryRecvError::Disconnected) => (false, "多选副本导出线程已中断".into()),
         };
-        self.tasks.multiselect_export = None;
-    }
+        *slot = None;
+        Some(done)
 }
 
 #[cfg(test)]

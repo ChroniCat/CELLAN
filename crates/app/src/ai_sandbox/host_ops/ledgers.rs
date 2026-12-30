@@ -108,6 +108,26 @@ impl WorkbookBridge {
         Ok(entries)
     }
 
+    fn source_digest(&self, file: &mut std::fs::File) -> ResultOf<[u8; 32]> {
+        use sha2::Digest;
+        use std::io::Read;
+        let mut hash = sha2::Sha256::new();
+        let mut block = vec![0; 256 * 1024];
+        loop {
+            if self.is_cancelled() {
+                return Err(HostResponse::runtime_error("已取消业务任务"));
+            }
+            let n = file
+                .read(&mut block)
+                .map_err(|_| HostResponse::value_error("来源读取失败，请重新核对"))?;
+            if n == 0 {
+                return Ok(hash.finalize().into());
+            }
+            hash.update(&block[..n]);
+            self.touch_progress();
+        }
+    }
+
     fn business_inventory(&mut self) -> ResultOf<Manifest> {
         let roots: Vec<_> = self
             .mounts
@@ -292,6 +312,8 @@ impl WorkbookBridge {
         let inventory = verify_all.then(|| self.business_inventory()).transpose()?;
         let mut manifest = Manifest::new();
         let count = inputs.len();
+        // 大小和修改时间可以在换过内容后保持不变，所以交付前再核对一次内容。
+        let mut contents: Vec<(String, [u8; 32])> = Vec::with_capacity(count);
         let mut prepared = Vec::with_capacity(count);
         let mut identities: Vec<Option<Handle>> = Vec::with_capacity(count);
         let mut remaining = reuse::MAX_PREFETCH;
@@ -333,15 +355,19 @@ impl WorkbookBridge {
                 }
                 cacheable &= size <= remaining as u64;
                 if cacheable {
+                    use sha2::Digest;
                     use std::io::Read;
                     let mut bytes = vec![0; size as usize];
                     f.read_exact(&mut bytes)
                         .map_err(|_| HostResponse::value_error("来源读取失败，请重新核对"))?;
+                    contents.push((path.clone(), sha2::Sha256::digest(&bytes).into()));
                     let data = self
                         .fingerprint(path, bytes)
                         .map_err(|e| source_error(n, e))?;
                     remaining -= data.len();
                     snapshot = Some(data);
+                } else {
+                    contents.push((path.clone(), self.source_digest(&mut f)?));
                 }
                 let handle = Handle::from_file(f)
                     .map_err(|_| HostResponse::value_error("无法确认附件身份"))?;
@@ -445,6 +471,21 @@ impl WorkbookBridge {
             return Err(HostResponse::runtime_error(
                 "分区归并数量与输入不一致，未生成汇总",
             ));
+        }
+        #[cfg(test)]
+        if let Some(change) = tests::BEFORE_DELIVERY.with(|h| h.borrow_mut().take()) {
+            change();
+        }
+        for (path, old) in &contents {
+            let (mut f, _) = self
+                .mounts
+                .open_confined_file(path, io_helpers::MAX_TABLE_FILE_BYTES)
+                .map_err(HostResponse::from)?;
+            if self.source_digest(&mut f)? != *old {
+                return Err(HostResponse::value_error(
+                    "分析期间来源文件发生变化，请重新核对",
+                ));
+            }
         }
         for (path, old) in &manifest {
             if self.mounts.stat(path).map_err(HostResponse::from)? != *old {
@@ -592,6 +633,62 @@ mod tests {
     use crate::ai_sandbox::fs_guard::mount_specs_from_paths;
     use crate::test_env::TestEnv;
     use std::fmt::Write;
+
+    std::thread_local! {
+        /// 汇总算完、交付核对之前执行一次，用来模拟其他程序改写来源。
+        pub(super) static BEFORE_DELIVERY: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+            const { std::cell::RefCell::new(None) };
+    }
+
+    #[test]
+    fn m314x_a_report_is_refused_when_a_source_changed_but_kept_its_size_and_time() {
+        let env = TestEnv::new("ledger-source-contents");
+        let (root, out) = (env.path("input"), env.path("out"));
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::create_dir_all(&out).unwrap();
+        let write = |p: &std::path::Path, id: &str, amount: u32| {
+            std::fs::write(p, format!("\u{feff}订单号,金额\n{id},{amount}\n")).unwrap();
+        };
+        // With a report name the sources are streamed. Without one they are kept in memory.
+        for report in [true, false] {
+            for changed in [false, true] {
+                let (a, z) = (root.join("a.csv"), root.join("z.csv"));
+                write(&a, "A", 10);
+                write(&z, "Z", 20);
+                let mounts = mount_specs_from_paths(std::slice::from_ref(&root));
+                let mut bridge = WorkbookBridge::from_workbook(
+                    &Workbook::new_blank(), 0, &mounts,
+                    Some(crate::ai_sandbox::fs_guard::OutputDirSpec::new(out.clone())),
+                )
+                .unwrap();
+                if changed {
+                    BEFORE_DELIVERY.with(|h| {
+                        *h.borrow_mut() = Some(Box::new(move || {
+                            for (p, id, amount) in [(&a, "A", 11), (&z, "Z", 21)] {
+                                let time = std::fs::metadata(p).unwrap().modified().unwrap();
+                                write(p, id, amount);
+                                std::fs::File::options().write(true).open(p).unwrap()
+                                    .set_modified(time).unwrap();
+                            }
+                        }))
+                    });
+                }
+                let file = format!("report-{report}-{changed}.xlsx");
+                let mut args = vec![json!({"folder":"/input"})];
+                if report {
+                    args.push(json!(file));
+                }
+                let response = bridge.handle_call(HostRequest {
+                    name: "combine_tables".into(),
+                    args,
+                    kwargs: [("verify_all".into(), json!(true))].into(),
+                });
+                let ok = matches!(response, HostResponse::Ok { .. });
+                assert_eq!(ok, !changed, "report={report}: {response:?}");
+                assert_eq!(out.join(&file).exists(), report && !changed);
+            }
+        }
+    }
 
     #[test]
     fn ledger_host_partitions_all_rows_across_large_folder_inputs() {

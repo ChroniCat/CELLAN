@@ -105,6 +105,8 @@ pub(crate) struct DocTabRenameState {
     pub(crate) error: Option<String>,
     pub(crate) request_focus_and_select_all: bool,
     pub(crate) opened_pass: u64,
+    /// 开始输入时原路径上的那份文件。提交前核对，避免移动期间换入的另一份文件。
+    pub(crate) source: Option<crate::doc_io::tabs::RenameSource>,
 }
 
 /// 1. 多标签工作区、关闭退出队列、拖放队列与多窗口视图和大表自动保存调度。

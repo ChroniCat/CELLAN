@@ -4668,6 +4668,9 @@ impl SheetApp {
             let level = if done.ok { app_state::StatusLevel::Info } else { app_state::StatusLevel::Error };
             self.app.apply_explicit_status(level, &done.text, app_state::StatusSource::Output);
             self.status = done.text;
+            if !done.ok && done.print_failure.is_none() {
+                doc_io::save::keep_window_open_after_failure(self);
+            }
             if let Some((title, detail)) = done.print_failure {
                 let mut banner = NoticeBanner {
                     level: NoticeLevel::Error,
@@ -16624,7 +16627,11 @@ fn elide(s: &str, max_chars: usize) -> String {
         let can_open = !doc_io::DocIoHost::is_modal_blocking_open(self)
             && !self.app.my_templates.dialog_open()
             && (self.editing.is_none() || self.workspace.show_start);
-        if let Some(opened) = self.app.my_templates.poll(ctx, can_open) {
+        let opened = self.app.my_templates.poll(ctx, can_open);
+        if self.app.my_templates.take_failure() {
+            doc_io::save::keep_window_open_after_failure(self);
+        }
+        if let Some(opened) = opened {
             let status = if i18n::is_en() {
                 format!("Created from template \"{}\"", opened.name)
             } else {
@@ -18753,6 +18760,8 @@ impl frame_pipeline::FramePipelineHost for SheetApp {
         self.poll_pivot_model_bg();
         self.poll_parked_pivot_refreshes(ctx);
         self.tick_recovery(ctx);
+        self.poll_copy_exports(ctx);
+        self.show_my_templates(ctx);
         self.advance_save_and_exit(ctx);
         mandatory_update::expire_unconfirmed_saves(
             self.doc_uid, &mut self.doc.collab, &mut self.workspace.tabs, &mut self.status,
@@ -21376,6 +21385,12 @@ impl doc_io::DocIoHost for SheetApp {
 
     fn is_editing(&self) -> bool { self.editing.is_some() }
     fn is_note_editing(&self) -> bool { self.dialogs.note.note_edit.is_some() }
+    fn has_uncommitted_save_input(&self) -> bool {
+        !self.workspace.polling_parked_collab
+            && (self.editor.dv_alert.is_some()
+                || (self.editing.is_some()
+                    && self.editor.edit_doc_uid.is_none_or(|uid| uid == self.doc_uid)))
+    }
     fn has_pending_join_input(&self) -> bool {
         self.editor.dv_alert.is_some() || self.editor.idle_ime_composing
             || self.caches.ui_ctx.as_ref().is_some_and(Self::incoming_cell_text)
@@ -21501,6 +21516,16 @@ impl doc_io::DocIoHost for SheetApp {
     }
     fn pivot_bg_running(&self) -> bool { self.pivot_ui.bg_rx.is_some() }
     fn pivot_has_save_after_refresh(&self) -> bool { self.pivot_ui.save_after_refresh.is_some() }
+    fn has_pending_file_output(&self) -> bool {
+        self.app.outputs.writes_files()
+            || self.app.my_templates.busy()
+            || self.chart_studio.bg_svg_export_rx.is_some()
+            || self.tasks.has_pending_copy()
+            || self.workspace.tabs.iter().any(|tab| {
+                matches!(tab, TabSlot::Parked(doc) if doc.core.tasks.has_pending_copy())
+            })
+    }
+    fn undo_goes_before_save(&mut self) -> bool { SheetApp::undo_goes_before_save(self) }
     fn set_pivot_save_after_refresh(
         &mut self,
         doc_uid: u64,

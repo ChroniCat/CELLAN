@@ -796,6 +796,11 @@ impl DocumentTasks {
         self.member_join.take_if(|j| j.step == JoinStep::Saving)
     }
 
+    /// A picture or a copy the user asked for is still being written. CSV has its own slot.
+    pub(crate) fn has_pending_copy(&self) -> bool {
+        self.png_export.is_some() || self.multiselect_export.is_some()
+    }
+
     /// A change the user asked for is still being worked out on a worker or over several frames.
     pub(crate) fn has_unfinished_edit(&self) -> bool {
         self.reorder.is_some() || self.long_edit.is_some()

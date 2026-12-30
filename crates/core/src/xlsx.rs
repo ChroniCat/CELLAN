@@ -29,6 +29,7 @@ use calamine::{open_workbook_auto, Data, Reader};
 #[path = "xlsx_save_target.rs"]
 mod save_target;
 pub use save_target::{SaveTarget, export_folder, write_new_file};
+pub(crate) use save_target::{PublishedFile, StagedVersion, TakeBack};
 use std::borrow::Cow;
 use std::path::Path;
 
@@ -6743,6 +6744,20 @@ fn save_atomic_model_inner(
             target.expected == Some(expected),
             "原文件已被其他进程修改或移走，请重新打开或另存副本"
         );
+        // Without the opened bytes a save rebuilds the package and drops every part CELLAN does
+        // not model. Never do that to the original.
+        if !wb.load_incomplete
+            && wb.office_source.is_none()
+            && wb.decrypted.is_none()
+            && wb.base_package.is_none()
+            && let Some(template) = wb.package_revision.template(Some(path))
+            && template.preserved.ready_path().is_none()
+        {
+            anyhow::ensure!(
+                template.wait_digest() == Some(expected),
+                "本机保留的原件副本已丢失，无法确认完整内容，已停止覆盖。请另存为新文件"
+            );
+        }
         match std::fs::metadata(path) {
             Ok(meta) if meta.is_file() => {}
             Ok(_) => anyhow::bail!("保存目标 {} 不是普通文件，无法覆盖", path.display()),
@@ -7739,7 +7754,25 @@ pub fn detach_as_base_package(wb: &mut Workbook, source_path: &Path) -> Result<(
         .unwrap_or(if wb.has_vba { "xlsm" } else { "xlsx" });
     let scratch = private_workbook_dir()?;
     let copy_path = scratch.path().join(format!("recovered-base.{ext}"));
+    // The copy must hold the bytes this workbook was read from. A file replaced in between would
+    // lend its own sheets to the next save.
+    let opened = wb
+        .path
+        .as_deref()
+        .is_some_and(|p| same_file(p, source_path))
+        .then(|| wb.shared_disk_digest_for_current_path())
+        .flatten();
+    let same_version = |path: &Path| -> Result<()> {
+        if let Some(opened) = opened {
+            anyhow::ensure!(
+                SaveTarget::capture(path)?.expected_digest() == Some(opened),
+                "文件在读取期间被更换，请重新选择"
+            );
+        }
+        Ok(())
+    };
     if wb.document_signature_source.is_some() {
+        same_version(source_path)?;
         let is_ooxml_encrypted = crate::crypto::is_encrypted(source_path)
             && cfb::open(source_path)
                 .is_ok_and(|cf| cf.is_stream("EncryptedPackage") && cf.is_stream("EncryptionInfo"));
@@ -7795,10 +7828,12 @@ pub fn detach_as_base_package(wb: &mut Workbook, source_path: &Path) -> Result<(
             crate::document_sign::unsigned_copy(source_path, &copy_path)
                 .with_context(|| format!("无法剥离恢复基准包签名 {}", source_path.display()))?;
         }
+        same_version(source_path)?;
         wb.document_signature_source = None;
     } else {
         std::fs::copy(source_path, &copy_path)
             .with_context(|| format!("无法保留恢复基准包 {}", source_path.display()))?;
+        same_version(&copy_path)?;
         // 若为加密文档，把内存解密缓存一并迁移到新基准路径键下，避免后续保存重复解密
         if let Some(enc) = wb.source_encryption.as_ref().or(wb.encryption.as_ref()) {
             if let Some(plain) = decrypted_cache_get(source_path, &enc.password) {
@@ -8142,8 +8177,10 @@ fn write_ooxml_with_cache(
         let revision_path = revision_source
             .as_ref()
             .and_then(|s| s.preserved.ready_path());
+        let recovered = recovered_template(wb);
         let encrypted_source = revision_path
             .as_ref()
+            .or_else(|| recovered.as_ref().map(|(_, copy)| copy))
             .or_else(|| wb.path.as_ref().filter(|p| wb.package_revision.expected(p).is_none()))
             .or_else(|| wb.base_package.as_ref().map(|b| &b.path))
             .filter(|src| {
@@ -9586,6 +9623,21 @@ fn imported_pivot_cache_sources(
     sources
 }
 
+/// A private copy of the original, for a save whose own retained copy is gone (removed by a
+/// cleaner, or never written). `None` unless the original still is the version that was opened.
+fn recovered_template(wb: &Workbook) -> Option<(PrivateWorkbookDir, std::path::PathBuf)> {
+    let path = wb.path.as_deref()?;
+    let template = wb.package_revision.template(Some(path))?;
+    if wb.load_incomplete || wb.office_source.is_some() || template.preserved.ready_path().is_some() {
+        return None;
+    }
+    let opened = template.wait_digest()?;
+    let scratch = private_workbook_dir().ok()?;
+    let copy = scratch.path().join("base").with_extension(path.extension().unwrap_or_default());
+    std::fs::copy(path, &copy).ok()?;
+    (SaveTarget::capture(&copy).ok()?.expected_digest() == Some(opened)).then_some((scratch, copy))
+}
+
 fn save_plain_base(
     path: &Path, input: &mut Cow<'_, Workbook>, base_override: Option<&Path>,
 ) -> Result<CellWrite> {
@@ -9593,6 +9645,7 @@ fn save_plain_base(
         Cow::Borrowed(book) => Some(book),
         Cow::Owned(_) => None,
     };
+    let recovered = base_override.is_none().then(|| recovered_template(input)).flatten();
     let source = if input.load_incomplete {
         None
     } else {
@@ -9605,6 +9658,7 @@ fn save_plain_base(
                     .template(input.path.as_deref())
                     .and_then(|s| s.preserved.ready_path())
             })
+            .or_else(|| recovered.as_ref().map(|(_, copy)| copy.clone()))
             .or_else(|| input.path.as_ref()
                 .filter(|p| p.exists() && input.package_revision.expected(p).is_none()).cloned())
             .or_else(|| input.base_package.as_ref().map(|b| b.path.clone()).filter(|p| p.exists()))
@@ -13949,6 +14003,159 @@ mod tests {
         assert!(back.styles.get(bsh.style_of(2, 1)).bold);
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A plain workbook has no spare base package, as when it was just opened.
+    #[test]
+    fn m314x_a_lost_private_copy_is_taken_again_or_the_original_is_left_alone() {
+        let dir = tempfile::tempdir().unwrap();
+        let owner = |path: &Path| read_part(path, "docProps/custom.xml")
+            .is_some_and(|b| String::from_utf8_lossy(&b).contains("OwnerCode"));
+        for password in [None, Some("pw")] {
+            let original = dir.path().join(format!("original-{}.xlsx", password.is_some()));
+            let mut wb = Workbook::new_blank();
+            wb.sheets[0].set(0, 0, Cell { value: Value::Number(123.0), formula: None });
+            save(&original, &wb).unwrap();
+            add_custom_property(&original);
+            assert!(owner(&original));
+            if let Some(password) = password {
+                let mut wb = load(&original).unwrap();
+                wb.encryption = Some(crate::crypto::EncryptionSettings { password: password.into(), spin: 64 });
+                save_atomic(&original, &wb).unwrap();
+            }
+            let open = |path: &Path| match password {
+                Some(password) => load_with_password(path, password).unwrap(),
+                None => load(path).unwrap(),
+            };
+            for mode in ["cleaned", "never written", "replaced"] {
+                let path = dir.path().join(format!("{mode}-{}.xlsx", password.is_some()));
+                std::fs::copy(&original, &path).unwrap();
+                let mut wb = open(&path);
+                assert!(wb.base_package.is_none());
+                let source = wb.package_revision.snapshot(Some(&path)).unwrap();
+                let digest = source.wait_digest().unwrap();
+                let kept = source.preserved.ready_path().unwrap();
+                drop(source);
+                if mode == "cleaned" {
+                    std::fs::remove_file(&kept).unwrap();
+                } else {
+                    // What a full temp drive leaves behind.
+                    let missing = dir.path().join("no-such-dir").join("base.xlsx");
+                    wb.package_revision.set(Some(crate::model::PackageSource::new(
+                        path.clone(),
+                        digest,
+                        true,
+                        crate::model::BasePackage::retained_temp_async(missing, vec![1]),
+                    )));
+                }
+                decrypted_cache_invalidate(&path);
+                if let Ok(mut cache) = decrypted_cache().lock() {
+                    cache.clear();
+                }
+                wb.sheets[0].set(0, 1, Cell { value: Value::Number(550.0), formula: None });
+                if mode == "replaced" {
+                    let mut other = Workbook::new_blank();
+                    other.sheets[0].set(0, 0, Cell { value: Value::Number(9.0), formula: None });
+                    std::fs::remove_file(&path).unwrap();
+                    save(&path, &other).unwrap();
+                    let before = std::fs::read(&path).unwrap();
+                    assert!(save_atomic(&path, &wb).is_err());
+                    assert_eq!(std::fs::read(&path).unwrap(), before);
+                    continue;
+                }
+                save_atomic(&path, &wb).unwrap();
+                let back = open(&path);
+                assert_eq!(back.sheets[0].value(0, 0), Value::Number(123.0), "{mode}");
+                assert_eq!(back.sheets[0].value(0, 1), Value::Number(550.0), "{mode}");
+                let plain = dir.path().join("plain.xlsx");
+                let mut back = back;
+                back.encryption = None;
+                save_atomic(&plain, &back).unwrap();
+                assert!(owner(&plain), "{mode} {password:?}");
+            }
+        }
+    }
+
+    fn add_custom_property(path: &Path) {
+        use std::io::Write;
+        let mut old = zip::ZipArchive::new(std::fs::File::open(path).unwrap()).unwrap();
+        let next = path.with_extension("next");
+        let mut out = zip::ZipWriter::new(std::fs::File::create(&next).unwrap());
+        let options: zip::write::SimpleFileOptions = Default::default();
+        for i in 0..old.len() {
+            let mut part = old.by_index(i).unwrap();
+            let name = part.name().unwrap().into_owned();
+            let mut bytes = Vec::new();
+            std::io::Read::read_to_end(&mut part, &mut bytes).unwrap();
+            let add = match name.as_str() {
+                "[Content_Types].xml" => Some(("</Types>", r#"<Override PartName="/docProps/custom.xml" ContentType="application/vnd.openxmlformats-officedocument.custom-properties+xml"/>"#)),
+                "_rels/.rels" => Some(("</Relationships>", r#"<Relationship Id="rIdOwner" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/custom-properties" Target="docProps/custom.xml"/>"#)),
+                _ => None,
+            };
+            if let Some((end, xml)) = add {
+                bytes = String::from_utf8(bytes).unwrap().replace(end, &format!("{xml}{end}")).into_bytes();
+            }
+            out.start_file(name, options).unwrap();
+            out.write_all(&bytes).unwrap();
+        }
+        out.start_file("docProps/custom.xml", options).unwrap();
+        out.write_all(br#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Properties xmlns="http://schemas.openxmlformats.org/officeDocument/2006/custom-properties" xmlns:vt="http://schemas.openxmlformats.org/officeDocument/2006/docPropsVTypes"><property fmtid="{D5CDD505-2E9C-101B-9397-08002B2CF9AE}" pid="2" name="OwnerCode"><vt:lpwstr>A-17</vt:lpwstr></property></Properties>"#).unwrap();
+        out.finish().unwrap();
+        drop(old);
+        std::fs::remove_file(path).unwrap();
+        std::fs::rename(next, path).unwrap();
+    }
+
+    #[test]
+    fn m314x_an_unloaded_picture_always_comes_from_the_opened_version() {
+        let dir = tempfile::tempdir().unwrap();
+        let make = |path: &Path, bytes: &[u8]| {
+            let mut wb = Workbook::new_blank();
+            wb.sheets[0].pictures.push(crate::pic::Picture {
+                part: "xl/media/image1.png".into(),
+                data: Some(std::sync::Arc::new(bytes.to_vec())),
+                rect: (0, 0, 3, 3),
+                ext: "png".into(),
+                ..Default::default()
+            });
+            wb.sheets[0].pictures_dirty = true;
+            save(path, &wb).unwrap();
+        };
+        const PNG: &str = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==";
+        let png = || base64::Engine::decode(&base64::engine::general_purpose::STANDARD, PNG).unwrap();
+        let (red, blue) = (png(), {
+            let mut other = png();
+            other.extend_from_slice(b"second version");
+            other
+        });
+        for (first, second) in [(&red, &blue), (&blue, &red)] {
+            for lost in [false, true] {
+                let path = dir.path().join("book.xlsx");
+                let _ = std::fs::remove_file(&path);
+                make(&path, first);
+                let wb = load(&path).unwrap();
+                let pic = wb.sheets[0].pictures[0].clone();
+                assert!(pic.data.is_none());
+                assert_eq!(wb.read_picture_bytes(&pic).as_ref(), Some(first));
+                let kept = wb.package_revision.snapshot(None).unwrap().preserved.ready_path().unwrap();
+                if lost {
+                    std::fs::remove_file(kept).unwrap();
+                    // The original is still that version, so it can stand in for the lost copy.
+                    assert_eq!(wb.read_picture_bytes(&pic).as_ref(), Some(first));
+                }
+                let next = dir.path().join("next.xlsx");
+                make(&next, second);
+                std::fs::rename(&next, &path).unwrap();
+                assert_eq!(wb.read_picture_bytes(&pic).as_ref(), (!lost).then_some(first));
+                if !lost {
+                    let out = dir.path().join("copy.xlsx");
+                    let _ = std::fs::remove_file(&out);
+                    save_atomic(&out, &wb).unwrap();
+                    let copy = load(&out).unwrap();
+                    assert_eq!(copy.read_picture_bytes(&copy.sheets[0].pictures[0]).as_ref(), Some(first));
+                }
+            }
+        }
     }
 
     #[test]

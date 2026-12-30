@@ -3376,6 +3376,7 @@ impl SheetApp {
             }
             Ok(Err(e)) => {
                 self.chart_studio.bg_svg_export_rx = None;
+                crate::doc_io::save::keep_window_open_after_failure(self);
                 self.status = if is_en() {
                     format!("Failed to export SVG: {e}")
                 } else {
@@ -3387,6 +3388,8 @@ impl SheetApp {
             }
             Err(std::sync::mpsc::TryRecvError::Disconnected) => {
                 self.chart_studio.bg_svg_export_rx = None;
+                self.status = crate::i18n::pick("导出 SVG 失败：后台任务意外中止", "Failed to export SVG: the worker stopped").into();
+                crate::doc_io::save::keep_window_open_after_failure(self);
             }
         }
     }

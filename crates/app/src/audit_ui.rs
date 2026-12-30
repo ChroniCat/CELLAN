@@ -146,6 +146,8 @@ pub(crate) struct DirtyCellAuthors {
     author_counts: Vec<usize>,
     cells: HashMap<(u64, u32, u32), u16>,
     base: Option<Arc<DirtyCellAuthors>>,
+    /// 已把 `id` 交给在途保存或验签。此后的登记必须换用新的 `id`，否则回执会连同新改动一起清掉。
+    handed_out: std::sync::OnceLock<()>,
 }
 
 impl Default for DirtyCellAuthors {
@@ -156,6 +158,7 @@ impl Default for DirtyCellAuthors {
             author_counts: Vec::new(),
             cells: HashMap::new(),
             base: None,
+            handed_out: std::sync::OnceLock::new(),
         }
     }
 }
@@ -163,6 +166,12 @@ impl Default for DirtyCellAuthors {
 impl DirtyCellAuthors {
     #[inline]
     pub(crate) fn id(&self) -> u64 {
+        self.id
+    }
+
+    /// 取快照编号并封存当前层。空表以及后台提前释放引用时，后续登记同样落到新的编号上。
+    pub(crate) fn hand_out(&self) -> u64 {
+        let _ = self.handed_out.set(());
         self.id
     }
 
@@ -207,7 +216,10 @@ impl DirtyCellAuthors {
     /// Mutate in-place when uniquely owned (`Arc::strong_count == 1`), or O(1)-fork a fresh
     /// overlay layer backed by `base` when a background save or undo snapshot shares the `Arc`.
     pub(crate) fn fork_or_mut(slot: &mut Arc<Self>) -> &mut Self {
-        if Arc::strong_count(slot) > 1 && !slot.is_empty() {
+        let handed_out = slot.handed_out.get().is_some();
+        if handed_out && slot.is_empty() {
+            *slot = Arc::new(Self::default());
+        } else if (handed_out || Arc::strong_count(slot) > 1) && !slot.is_empty() {
             // Always wrap `slot` itself (even when `slot.cells.is_empty() && slot.base.is_some()`)
             // so `slot.id` stays in the overlay chain and `detach_committed_snapshot(slot, id)`
             // always finds and drops the exact committed snapshot on save completion.
@@ -218,6 +230,7 @@ impl DirtyCellAuthors {
                 author_counts: Vec::new(),
                 cells: HashMap::new(),
                 base: frozen_base,
+                handed_out: std::sync::OnceLock::new(),
             });
         }
         Arc::make_mut(slot)
@@ -504,6 +517,7 @@ impl DirtyCellAuthors {
                 author_counts: Vec::new(),
                 cells,
                 base: shifted_base,
+                handed_out: std::sync::OnceLock::new(),
             }
         } else {
             Self {
@@ -512,6 +526,7 @@ impl DirtyCellAuthors {
                 author_counts,
                 cells,
                 base: shifted_base,
+                handed_out: std::sync::OnceLock::new(),
             }
         }
     }
@@ -522,6 +537,7 @@ impl DirtyCellAuthors {
         op: &AxisStep,
     ) {
         self.id = next_dirty_cell_authors_id();
+        self.handed_out = std::sync::OnceLock::new();
         if let Some(base) = self.base.take() {
             let shifted = Self::shifted_structural_arc(&base, sheet_id, op);
             drop_dirty_cell_authors_arc(base);
@@ -1432,6 +1448,8 @@ pub(crate) struct DocAuditState {
     pub(crate) popped_structural_ops: Vec<PendingStructuralOp>,
     /// 本轮每步操作，按发生先后排列
     pub(crate) pending_steps: Vec<PendingStep>,
+    /// 最近一次交给保存的步骤序号。不大于它的步骤已在快照里，不能再并入、抵消或跨界压缩。
+    pub(crate) steps_handed_out_seq: std::cell::Cell<u64>,
     pub(crate) step_hint: Option<Box<StepHint>>,
     /// 撤销栈中已登记到的位置
     pub(crate) step_cursor: u64,
@@ -1633,33 +1651,37 @@ impl DocAuditState {
         const MAX_PENDING: usize = 4_096;
         step.action = step.action.chars().take(40).collect();
         let mut cancelled = false;
+        let handed_out = self.steps_handed_out_seq.get();
         if replay && let Some(prev) = self
             .pending_steps
             .iter_mut()
             .rev()
             .find(|s| s.undo_id == undo_id && !s.cancelled)
+            .filter(|s| s.seq > handed_out)
         {
             prev.cancelled = true;
             cancelled = true;
         }
         if self.pending_steps.len() >= MAX_PENDING {
-            let old: Vec<PendingStep> = self.pending_steps.drain(..MAX_PENDING / 2).collect();
-            let seq = old.last().map_or(0, |s| s.seq);
-            let steps = old
-                .into_iter()
-                .map(|s| self.with_structural_before(&s))
-                .collect();
-            // 压缩后不再区分先后坐标系，范围转为文字保留。
-            let condensed = sheetcore::audit_ops::condense_steps(steps, MAX_PENDING / 16);
-            self.pending_steps.splice(
-                0..0,
-                condensed.into_iter().map(|mut step| {
+            let mut saving: Vec<PendingStep> = self.pending_steps.drain(..MAX_PENDING / 2).collect();
+            // 在途保存已带走的步骤与其后的步骤分开压缩，回执才能只清掉前一段。
+            let later = saving.split_off(saving.partition_point(|s| s.seq <= handed_out));
+            let mut condensed = Vec::new();
+            for part in [saving, later] {
+                let seq = part.last().map_or(0, |s| s.seq);
+                let steps = part
+                    .into_iter()
+                    .map(|s| self.with_structural_before(&s))
+                    .collect();
+                // 压缩后不再区分先后坐标系，范围转为文字保留。
+                condensed.extend(sheetcore::audit_ops::condense_steps(steps, MAX_PENDING / 16).into_iter().map(|mut step| {
                     step.detail = step.summary();
                     step.area = None;
                     step.merged = 1;
                     PendingStep { seq, undo_id: None, sheet_id: 0, cancelled: false, revisions: None, revision_key: None, step }
-                }),
-            );
+                }));
+            }
+            self.pending_steps.splice(0..0, condensed);
         }
         let seq = self.alloc_seq();
         self.pending_steps.push(PendingStep { seq, undo_id, sheet_id, cancelled, revisions: None, revision_key: None, step });
@@ -3995,6 +4017,7 @@ impl SheetApp {
             let now = sheetcore::revision::now_ms();
             let state = &mut self.doc.audit.audit_state;
             let last_structural = state.pending_structural_ops.last().map_or(0, |o| o.seq);
+            let handed_out = state.steps_handed_out_seq.get();
             let step = sheetcore::audit_ops::OpStep {
                 ts_ms: now,
                 author,
@@ -4010,6 +4033,7 @@ impl SheetApp {
                 && last.undo_id.is_none()
                 && last.sheet_id == sheet_id
                 && last.seq > last_structural
+                && last.seq > handed_out
                 && last.step.action == ACTION
                 && last.step.author == step.author
                 && now.saturating_sub(last.step.ts_ms) < SAME_STEP_MS
@@ -4340,6 +4364,7 @@ impl SheetApp {
             normalize_dirty_author(au, &committer).clone()
         };
         let cell_attributions = Arc::clone(&audit_state.dirty_cell_authors);
+        cell_attributions.hand_out();
         let bulk_ops: Vec<(String, AuditAuthor, String, String)> = audit_state
             .dirty_bulk_ops
             .iter()
@@ -4459,6 +4484,9 @@ impl SheetApp {
             had_external_gap: audit_state.pending_external_gap.is_some(),
             committed_rev_len: rev_mark,
         });
+        if let Some(last) = audit_state.pending_steps.last() {
+            audit_state.steps_handed_out_seq.set(last.seq);
+        }
     }
 
     /// 后台保存成功回包后推进基线、精准消费已提交事件（保留保存飞行期间并发新增事件）、
@@ -4658,7 +4686,7 @@ impl SheetApp {
             return;
         }
         let event_seq = self.doc.audit.audit_state.next_event_seq;
-        let cell_authors_id = self.doc.audit.audit_state.dirty_cell_authors.id();
+        let cell_authors_id = self.doc.audit.audit_state.dirty_cell_authors.hand_out();
         let rx = self.doc.audit.audit_state.audit_sync_verifier.dispatch(
             &self.wb,
             self.doc_uid,
@@ -4713,7 +4741,7 @@ impl SheetApp {
             return;
         }
         let event_seq = audit_state.next_event_seq;
-        let cell_authors_id = audit_state.dirty_cell_authors.id();
+        let cell_authors_id = audit_state.dirty_cell_authors.hand_out();
         let rx = audit_state.audit_sync_verifier.dispatch(
             wb,
             doc_uid,

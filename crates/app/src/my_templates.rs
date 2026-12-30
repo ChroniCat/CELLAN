@@ -57,6 +57,8 @@ pub(crate) struct MyTemplates {
     ready: Option<Opened>,
     /// 正在进行的添加、保存、重命名和删除。
     pending: usize,
+    /// 有改动失败或只完成一部分，等待中的关窗要停下来让人看到。
+    failed: bool,
     dialog: Option<dialogs::Dialog>,
 }
 
@@ -71,6 +73,7 @@ impl Default for MyTemplates {
             opening: None,
             ready: None,
             pending: 0,
+            failed: false,
             dialog: None,
         }
     }
@@ -98,6 +101,10 @@ impl MyTemplates {
 
     pub(crate) fn busy(&self) -> bool {
         self.pending > 0
+    }
+
+    pub(crate) fn take_failure(&mut self) -> bool {
+        std::mem::take(&mut self.failed)
     }
 
     pub(crate) fn dialog_open(&self) -> bool {
@@ -207,6 +214,7 @@ impl MyTemplates {
             match msg {
                 Msg::Listed(items) => self.items = items,
                 Msg::Toast(text, level) => {
+                    self.failed |= matches!(level, ToastLevel::Warn);
                     let secs = if matches!(level, ToastLevel::Warn) { 6.0 } else { 2.5 };
                     push_floating_toast(ctx, text, level, secs);
                 }

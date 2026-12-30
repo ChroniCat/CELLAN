@@ -28,9 +28,30 @@ struct DeferredFileSnapshot {
     write_high: u32,
     #[cfg(windows)]
     write_low: u32,
+    /// Moves on every write, even when the writer restores the size and the write time.
+    #[cfg(windows)]
+    changed: Option<i64>,
 }
 
 impl DeferredFileSnapshot {
+    /// The same file with the same data, whatever name it has now. Renaming moves the change
+    /// time, and a reused name can inherit the creation time of the file it replaced.
+    fn same_data(&self, other: &Self) -> bool {
+        #[cfg(windows)]
+        {
+            self.len == other.len
+                && self.volume_serial == other.volume_serial
+                && self.index_high == other.index_high
+                && self.index_low == other.index_low
+                && self.write_high == other.write_high
+                && self.write_low == other.write_low
+        }
+        #[cfg(not(windows))]
+        {
+            self.matches(other)
+        }
+    }
+
     fn matches(&self, other: &Self) -> bool {
         if self.len != other.len {
             return false;
@@ -49,11 +70,136 @@ impl DeferredFileSnapshot {
                 && self.creation_low == other.creation_low
                 && self.write_high == other.write_high
                 && self.write_low == other.write_low
+                && self.changed.zip(other.changed).is_none_or(|(a, b)| a == b)
         }
         #[cfg(not(windows))]
         {
             self.modified == other.modified
         }
+    }
+}
+
+#[cfg(windows)]
+fn change_time(file: &File) -> Option<i64> {
+    use std::os::windows::io::AsRawHandle;
+    #[repr(C)]
+    #[derive(Default)]
+    struct FileBasicInfo {
+        creation: i64,
+        access: i64,
+        write: i64,
+        change: i64,
+        attributes: u32,
+    }
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetFileInformationByHandleEx(
+            handle: *mut core::ffi::c_void,
+            class: i32,
+            info: *mut FileBasicInfo,
+            size: u32,
+        ) -> i32;
+    }
+    let mut info = FileBasicInfo::default();
+    let size = std::mem::size_of::<FileBasicInfo>() as u32;
+    // FileBasicInfo is class 0. A file system without change times reports zero.
+    let ok = unsafe { GetFileInformationByHandleEx(file.as_raw_handle(), 0, &mut info, size) };
+    (ok != 0 && info.change != 0).then_some(info.change)
+}
+
+/// A file this process has just published. Taking it back never removes what someone else has
+/// put there or written into it since.
+pub(crate) struct PublishedFile {
+    path: PathBuf,
+    /// Unknown when the file already differed right after publishing.
+    version: Option<DeferredFileSnapshot>,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum TakeBack {
+    Removed,
+    /// Changed or replaced since, so it was left alone.
+    Changed,
+    Busy,
+}
+
+/// Identity of a staged file, taken before it is moved to its final name.
+pub(crate) struct StagedVersion(Option<DeferredFileSnapshot>);
+
+impl StagedVersion {
+    pub(crate) fn of(staged: &Path) -> Self {
+        Self(capture_file_snapshot(staged).ok().flatten())
+    }
+
+    pub(crate) fn published(&self, path: PathBuf) -> PublishedFile {
+        let version = capture_file_snapshot(&path)
+            .ok()
+            .flatten()
+            .filter(|now| self.0.as_ref().is_some_and(|staged| staged.same_data(now)));
+        PublishedFile { path, version }
+    }
+}
+
+impl PublishedFile {
+    pub(crate) fn path(&self) -> &Path {
+        &self.path
+    }
+
+    pub(crate) fn into_path(self) -> PathBuf {
+        self.path
+    }
+
+    pub(crate) fn take_back(&self) -> io::Result<TakeBack> {
+        match capture_file_snapshot(&self.path) {
+            Ok(None) => return Ok(TakeBack::Removed),
+            Ok(Some(now)) if self.version.as_ref().is_some_and(|v| v.matches(&now)) => {}
+            Ok(Some(_)) => return Ok(TakeBack::Changed),
+            Err(e) => return Err(e),
+        }
+        self.remove_unchanged()
+    }
+
+    /// Checked and removed through one handle that keeps writers and renames out meanwhile.
+    #[cfg(windows)]
+    fn remove_unchanged(&self) -> io::Result<TakeBack> {
+        use std::os::windows::{fs::OpenOptionsExt, io::AsRawHandle};
+        const DELETE: u32 = 0x0001_0000;
+        const FILE_READ_ATTRIBUTES: u32 = 0x0000_0080;
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            fn SetFileInformationByHandle(
+                handle: *mut core::ffi::c_void,
+                class: i32,
+                info: *const u8,
+                size: u32,
+            ) -> i32;
+        }
+        let file = match File::options()
+            .access_mode(DELETE | FILE_READ_ATTRIBUTES)
+            .share_mode(1)
+            .open(&self.path)
+        {
+            Ok(file) => file,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(TakeBack::Removed),
+            Err(e) if matches!(e.raw_os_error(), Some(5 | 32 | 33)) => return Ok(TakeBack::Busy),
+            Err(e) => return Err(e),
+        };
+        let now = snapshot_from_handle(&file)?;
+        if !self.version.as_ref().is_some_and(|v| v.matches(&now)) {
+            return Ok(TakeBack::Changed);
+        }
+        // FileDispositionInfo { DeleteFile: TRUE }
+        let delete = 1u8;
+        if unsafe { SetFileInformationByHandle(file.as_raw_handle(), 4, &delete, 1) } == 0 {
+            let e = io::Error::last_os_error();
+            return if matches!(e.raw_os_error(), Some(5 | 32 | 33)) { Ok(TakeBack::Busy) } else { Err(e) };
+        }
+        Ok(TakeBack::Removed)
+    }
+
+    #[cfg(not(windows))]
+    fn remove_unchanged(&self) -> io::Result<TakeBack> {
+        std::fs::remove_file(&self.path).map(|()| TakeBack::Removed)
     }
 }
 
@@ -108,6 +254,7 @@ fn win_snapshot_from_handle(file: &File) -> Option<DeferredFileSnapshot> {
         creation_low: info.creation_time.low,
         write_high: info.last_write_time.high,
         write_low: info.last_write_time.low,
+        changed: change_time(file),
     })
 }
 
@@ -130,6 +277,7 @@ fn snapshot_from_metadata(meta: &std::fs::Metadata) -> io::Result<DeferredFileSn
             creation_low: creation as u32,
             write_high: (write >> 32) as u32,
             write_low: write as u32,
+            changed: None,
         })
     }
     #[cfg(not(windows))]
@@ -557,6 +705,35 @@ pub fn export_folder(
 mod tests {
     use super::*;
     use crate::{Cell, Value};
+
+    /// The approved version is fixed when the user picks the file, not when the worker first
+    /// reads it: a rewrite of the same size that puts the old write time back is a change too.
+    #[cfg(windows)]
+    #[test]
+    fn m314x_an_equal_sized_update_before_the_first_digest_is_never_overwritten() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("report.csv");
+        for resized in [false, true] {
+            std::fs::write(&path, "1,2").unwrap();
+            let old = std::fs::metadata(&path).unwrap().modified().unwrap();
+            let target = SaveTarget::capture_deferred(&path).unwrap();
+            std::thread::sleep(std::time::Duration::from_millis(40));
+            let update = if resized { "78" } else { "7,8" };
+            std::fs::write(&path, update).unwrap();
+            File::options().write(true).open(&path).unwrap().set_modified(old).unwrap();
+            assert_eq!(std::fs::metadata(&path).unwrap().modified().unwrap(), old);
+            assert!(target.clone().resolve().is_err());
+            assert!(target.write_export(|stage| Ok(std::fs::write(stage, "3,4")?)).is_err());
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), update);
+        }
+        // Reading the file, as a virus scanner or a preview does, is not a change.
+        std::fs::write(&path, "1,2").unwrap();
+        let target = SaveTarget::capture_deferred(&path).unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(40));
+        std::fs::read(&path).unwrap();
+        target.write_export(|stage| Ok(std::fs::write(stage, "3,4")?)).unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "3,4");
+    }
 
     #[test]
     fn prepare_deferred_reuses_known_workbook_digest_without_deferral() {

@@ -6145,6 +6145,159 @@ fn error_badge_conversion_rechecks_current_report_output() {
     }
 }
 
+#[test]
+fn m314x_save_queued_after_undo_waits_for_that_undo_while_a_draft_is_open() {
+    let env = TestEnv::new("m314x-undo-before-save");
+    env.sc("SC_AUTO_SHARE", "0");
+    // Undo then save, the draft cancelled or committed; and the reverse order, where the save
+    // rightly holds the refreshed report.
+    for (name, undo_first, commit, expected) in [
+        ("cancel", true, false, 100.),
+        ("commit", true, true, 8300.),
+        ("save-first", false, false, 8300.),
+    ] {
+        let path = env.path(&format!("{name}.xlsx"));
+        let mut app = two_reports_with_pending_source_growth(true);
+        app.app.autosave = false;
+        app.app.prefs.backup_enabled = false;
+        app.doc.collab.auto_share = false;
+        app.wb.path = Some(path.clone());
+        let (tx, done) = held_refresh(&mut app);
+        if undo_first {
+            app.do_undo(false);
+            app.save(false);
+        } else {
+            app.save(false);
+            app.do_undo(false);
+        }
+        assert!(app.pivot_ui.save_after_refresh.is_some(), "{name}");
+        app.sel = (15, 7);
+        app.sel_end = app.sel;
+        app.begin_edit(Some("777".into()));
+        tx.send(done).unwrap();
+        let pump = |app: &mut SheetApp, until: &dyn Fn(&SheetApp) -> bool| {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+            while !until(app) {
+                app.poll_pivot_model_bg();
+                app.poll_save();
+                assert!(std::time::Instant::now() < deadline, "{name}: {}", app.status);
+                std::thread::sleep(std::time::Duration::from_millis(3));
+            }
+        };
+        pump(&mut app, &|a| a.pivot_ui.bg_rx.is_none());
+        if undo_first {
+            for _ in 0..20 {
+                app.poll_pivot_model_bg();
+                app.poll_save();
+            }
+            assert!(!path.exists() && !app.tasks.saving.is_some(), "{name}: saved before the undo");
+            assert!(app.pivot_ui.save_after_refresh.is_some(), "{name}");
+            assert_eq!(app.editing.as_ref().unwrap().buf, "777");
+        }
+        if commit {
+            assert!(app.commit_edit(None));
+        } else if undo_first {
+            app.cancel_edit();
+        }
+        pump(&mut app, &|a| path.exists() && !a.has_pending_save() && a.pivot_ui.save_after_refresh.is_none());
+        let disk = sheetcore::xlsx::load(&path).unwrap();
+        assert_eq!(disk.sheet(1).value(2, 1), Value::Number(expected), "{name}: {}", app.status);
+        assert_eq!(
+            disk.sheet(1).value(15, 7),
+            if commit { Value::Number(777.) } else { Value::Empty },
+            "{name}"
+        );
+        if undo_first {
+            assert_eq!(total(&app), Value::Number(expected), "{name}");
+            assert!(!app.wb.dirty && app.doc.calc.waiting_undo.is_empty(), "{name}: {}", app.status);
+        } else {
+            app.cancel_edit();
+            app.poll_pivot_model_bg();
+            assert_eq!(total(&app), Value::Number(100.));
+            assert!(app.wb.dirty);
+        }
+    }
+}
+
+#[test]
+fn m314x_save_pressed_during_the_draft_still_runs_the_earlier_undo_first() {
+    let env = TestEnv::new("m314x-undo-then-late-save");
+    env.sc("SC_AUTO_SHARE", "0");
+    let path = env.path("late.xlsx");
+    let mut app = two_reports_with_pending_source_growth(true);
+    app.app.autosave = false;
+    app.app.prefs.backup_enabled = false;
+    app.doc.collab.auto_share = false;
+    app.wb.path = Some(path.clone());
+    let (tx, done) = held_refresh(&mut app);
+    app.do_undo(false);
+    // Reopening an empty cell and leaving it unchanged adds no history of its own.
+    app.sel = (15, 7);
+    app.sel_end = app.sel;
+    app.begin_edit(None);
+    tx.send(done).unwrap();
+    app.poll_pivot_model_bg();
+    assert_eq!((total(&app), app.doc.calc.waiting_undo.len()), (Value::Number(8300.), 1));
+    app.save(false);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    while !path.exists() || app.has_pending_save() {
+        app.poll_pivot_model_bg();
+        app.poll_save();
+        assert!(std::time::Instant::now() < deadline, "{}", app.status);
+        std::thread::sleep(std::time::Duration::from_millis(3));
+    }
+    assert_eq!(sheetcore::xlsx::load(&path).unwrap().sheet(1).value(2, 1), Value::Number(100.));
+    assert_eq!(total(&app), Value::Number(100.));
+}
+
+#[test]
+fn m314x_undo_of_a_rejected_refresh_keeps_the_earlier_edit_and_the_reason() {
+    let env = TestEnv::new("m314x-refused-refresh");
+    env.sc("SC_AUTO_SHARE", "0");
+    for (blocked, deliver_first) in [(true, false), (true, true), (false, false)] {
+        let mut app = two_reports_with_pending_source_growth(false);
+        app.app.autosave = false;
+        app.doc.collab.auto_share = false;
+        app.wb.pivots.truncate(1);
+        app.wb.pivots[0].spec.source.2 = 8001;
+        // A new group makes the report grow one row, onto the cell below it.
+        app.wb.sheet_mut(0).set(2, 0, text("West"));
+        let below = app.wb.pivots[0].rect.2 + 1;
+        for (r, c) in (0..40).flat_map(|r| (3..13).map(move |c| (r, c))) {
+            app.wb.sheet_mut(1).remove(r, c);
+        }
+        if blocked {
+            type_at(&mut app, (below, 1), "711");
+        }
+        type_at(&mut app, (4, 9), "333");
+        let prior = (app.undo.depth(), app.undo.top_undo_id());
+        let (tx, done) = held_refresh(&mut app);
+        assert!(done.record_undo);
+        if deliver_first {
+            tx.send(done).unwrap();
+            app.do_undo(false);
+        } else {
+            app.do_undo(false);
+            assert_eq!(app.doc.calc.waiting_undo.len(), 1);
+            tx.send(done).unwrap();
+        }
+        app.poll_pivot_model_bg();
+        assert!(app.doc.calc.waiting_undo.is_empty());
+        assert_eq!(app.wb.sheet(1).value(4, 9), Value::Number(333.), "{blocked} {deliver_first}: {}", app.status);
+        if blocked {
+            assert_eq!((app.undo.depth(), app.undo.top_undo_id()), prior);
+            assert_eq!(app.wb.sheet(1).value(below, 1), Value::Number(711.));
+            assert!(app.status.contains("没有撤销之前的编辑"), "{}", app.status);
+            assert!(app.status.chars().count() > 25, "the reason is gone: {}", app.status);
+            // A fresh request is an ordinary undo again.
+            app.do_undo(false);
+            assert_eq!(app.wb.sheet(1).value(4, 9), Value::Empty);
+        } else {
+            assert_eq!(app.undo.depth(), ((prior.0).0, 1), "{}", app.status);
+        }
+    }
+}
+
 #[cfg(test)]
 mod m3x_e_move {
     use super::*;

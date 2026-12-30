@@ -1255,6 +1255,157 @@ fn m309_open_completion_prepending_old_rows_does_not_shift_the_pending_action() 
     assert_eq!(a.wb.sheet(0).value(0, 0), Value::Number(1.));
 }
 
+/// 保存线程停在算审计哈希之前，直到 `release` 发出信号；期间的改动都晚于快照。
+fn save_held(a: &mut SheetApp) -> std::sync::mpsc::Sender<()> {
+    use crate::document_tasks::{set_save_phase_hook, SavePhaseHookPoint};
+    let (start, arrived) = std::sync::mpsc::channel();
+    let (release, rx) = std::sync::mpsc::channel::<()>();
+    let gate = std::sync::Mutex::new(rx);
+    set_save_phase_hook(Some(Arc::new(move |point, _| {
+        if point == SavePhaseHookPoint::BeforeAuditStateHash {
+            let _ = start.send(());
+            let _ = gate.lock().unwrap().recv_timeout(Duration::from_secs(60));
+        }
+    })));
+    a.save(false);
+    arrived.recv_timeout(Duration::from_secs(20)).expect("save reached the worker");
+    set_save_phase_hook(None);
+    release
+}
+
+/// 成员 2 的一格改动，按收到远端操作的真实登记入口写入。
+fn guest_types(a: &mut SheetApp, sheet: usize, row: u32, val: f64) {
+    let before = Some(num(match a.wb.sheets[sheet].value(row, 1) { Value::Number(n) => n, _ => 0. }));
+    let op = sheetcore::sync::Op {
+        sheet, row, col: 1, site: 2, ts: 10 + u64::from(row),
+        value: sheetcore::sync::ValueWire::Number(val), formula: None,
+    };
+    a.wb.sheets[sheet].set(row, 1, num(val));
+    a.record_remote_ops(&[op], vec![before]);
+    a.wb.dirty = true;
+    a.doc_gen = a.doc_gen.wrapping_add(1);
+}
+
+fn with_guest(env: &crate::test_env::TestEnv, name: &str) -> Box<SheetApp> {
+    let mut a = audited(env, name, 3);
+    a.app.autosave = false;
+    a.doc.audit.audit_state.peer_identities.insert(2, sheetcore::audit::AuditAuthor {
+        display_name: "Guest".into(), os_user: "Test".into(), machine: "Fixture".into(),
+        pubkey_hex: "bb".repeat(64),
+    });
+    a
+}
+
+fn author_of(path: &Path, row: u32) -> (String, String) {
+    let wb = sheetcore::xlsx::load(path).unwrap();
+    let who = wb.audit.log.as_ref().unwrap().lookup_blame(&wb.sheets[0].name, row, 1)
+        .map(|b| b.author.display_name.clone()).unwrap_or_default();
+    (wb.display_cell(0, row, 1), who)
+}
+
+fn steps_per_commit(path: &Path) -> Vec<usize> {
+    let wb = sheetcore::xlsx::load(path).unwrap();
+    wb.audit.log.as_ref().unwrap().commits.iter()
+        .map(|c| c.bulk_ops.iter().filter(|b| sheetcore::audit_ops::is_step(&b.range_digest)).count())
+        .collect()
+}
+
+#[test]
+fn m314x_guest_edit_during_a_style_save_keeps_its_own_author() {
+    let env = crate::test_env::TestEnv::new("m314x-author");
+    env.sc("SC_AUTO_SHARE", "0");
+    let _hook = crate::document_tasks::lock_save_phase_hook_for_test();
+    for (name, guest_first, wait_receipt) in
+        [("style", false, false), ("after", false, true), ("two", true, false)]
+    {
+        let mut a = with_guest(&env, &format!("{name}.xlsx"));
+        let path = a.wb.path.clone().unwrap();
+        if guest_first {
+            guest_types(&mut a, 0, 0, 40.);
+        } else {
+            a.sel = (0, 0);
+            a.sel_end = (0, 0);
+            a.apply_style(|s| s.format = "0.00%".into());
+        }
+        let release = save_held(&mut a);
+        if wait_receipt {
+            release.send(()).unwrap();
+            wait(&mut a, "保存", |a| a.has_pending_save(), |a| a.poll_save());
+        }
+        guest_types(&mut a, 0, 2, 42.);
+        let _ = release.send(());
+        wait(&mut a, "保存", |a| a.has_pending_save(), |a| a.poll_save());
+        assert!(a.wb.dirty, "{name}: the later edit still needs saving");
+        save(&mut a);
+        assert_eq!(author_of(&path, 2), ("42".into(), "Guest".into()), "{name}");
+        if guest_first {
+            assert_eq!(author_of(&path, 0), ("40".into(), "Guest".into()), "{name}");
+        }
+    }
+}
+
+#[test]
+fn m314x_steps_after_the_snapshot_are_saved_by_the_next_save() {
+    let env = crate::test_env::TestEnv::new("m314x-steps");
+    env.sc("SC_AUTO_SHARE", "0");
+    let _hook = crate::document_tasks::lock_save_phase_hook_for_test();
+    // Same member typing twice within the merge window, once across the snapshot and once after it.
+    let mut a = with_guest(&env, "merge.xlsx");
+    let path = a.wb.path.clone().unwrap();
+    let base = steps_per_commit(&path).len();
+    guest_types(&mut a, 0, 0, 40.);
+    let release = save_held(&mut a);
+    guest_types(&mut a, 0, 2, 42.);
+    guest_types(&mut a, 0, 3, 43.);
+    release.send(()).unwrap();
+    wait(&mut a, "保存", |a| a.has_pending_save(), |a| a.poll_save());
+    save(&mut a);
+    assert_eq!(steps_per_commit(&path)[base..], [1, 1]);
+    assert_eq!(author_of(&path, 3), ("43".into(), "Guest".into()));
+
+    // Undoing a step that is already inside the snapshot is a new step of its own.
+    let mut a = with_guest(&env, "undo.xlsx");
+    let path = a.wb.path.clone().unwrap();
+    let base = steps_per_commit(&path).len();
+    type_in(&mut a, 0, 0, "7");
+    let release = save_held(&mut a);
+    a.do_undo(false);
+    release.send(()).unwrap();
+    wait(&mut a, "保存", |a| a.has_pending_save(), |a| a.poll_save());
+    assert!(a.wb.dirty, "{}", a.status);
+    save(&mut a);
+    assert_eq!(steps_per_commit(&path)[base..], [1, 1]);
+}
+
+#[test]
+fn m314x_condensing_steps_keeps_the_save_boundary() {
+    let env = crate::test_env::TestEnv::new("m314x-condense");
+    env.sc("SC_AUTO_SHARE", "0");
+    let mut wb = Workbook::new_blank();
+    wb.sheets.push(sheetcore::model::Sheet::new("Two"));
+    for (boundary, total) in [(1_000u32, 4_097u32), (2_047, 4_097), (2_048, 4_097), (2_047, 4_096), (3_000, 4_097)] {
+        let mut st = crate::audit_ui::DocAuditState::default();
+        for i in 1..=total {
+            let step = sheetcore::audit_ops::OpStep {
+                ts_ms: u64::from(i), author: Default::default(), sheet_name: format!("S{}", i % 2),
+                action: "编辑".into(), area: Some((i, 0, i, 0)), cells: 1, detail: String::new(),
+                structural_before: 0, merged: 1,
+            };
+            st.push_step(None, u64::from(i % 2), step, false);
+            if i == boundary {
+                st.steps_handed_out_seq.set(st.pending_steps.last().unwrap().seq);
+            }
+        }
+        let handed = st.steps_handed_out_seq.get();
+        let cells = |later: bool| -> u64 {
+            st.pending_steps.iter().filter(|s| (s.seq > handed) == later).map(|s| s.step.cells).sum()
+        };
+        assert_eq!((cells(false), cells(true)), (u64::from(boundary), u64::from(total - boundary)), "{boundary}/{total}");
+        assert!(st.pending_steps.is_sorted_by_key(|s| s.seq));
+        assert!(st.pending_steps.len() <= 4_096);
+    }
+}
+
 #[cfg(test)]
 mod m3x_h_ledger {
 

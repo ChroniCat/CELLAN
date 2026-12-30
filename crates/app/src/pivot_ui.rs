@@ -561,6 +561,8 @@ struct PivotRefreshBefore {
     captured: bool,
     // Set only when dispatched. A queued request still carries record_undo.
     undoable_definition: bool,
+    /// The running command was asked to add a history step. Set only when dispatched.
+    records: bool,
     changed: std::collections::HashMap<u64, PivotTableModel>,
 }
 
@@ -571,7 +573,7 @@ impl PivotRefreshBefore {
             .filter(|p| current.get(&p.id).is_some_and(|&model| model != p))
             .map(|p| (p.id, p))
             .collect();
-        Self { captured: true, undoable_definition: false, changed }
+        Self { captured: true, undoable_definition: false, records: false, changed }
     }
 
     fn coalesce(&mut self, later: Self) {
@@ -717,6 +719,9 @@ pub(crate) struct WaitingUndo {
     // Only unqualified Undo can refer to a still-uncommitted report change.
     // Release it only on a real history entry for that report.
     definition: Option<DefinitionUndo>,
+    /// The request is aimed at the step an awaited refresh was asked to add. When none of
+    /// them adds one (rejected, unchanged, superseded), older edits are not a substitute.
+    awaits_step: bool,
     /// A save was already waiting for the refresh, so it comes first.
     after_save: bool,
 }
@@ -2363,6 +2368,7 @@ impl SheetApp {
                 .unwrap_or_default();
             before.captured = captured;
             before.undoable_definition = record_undo && captured && !before.changed.is_empty();
+            before.records = record_undo;
             let doc_uid = self.doc_uid;
             let coord_epoch = self.wb.coord_epoch();
             let source_id = self.wb.sheets[src_idx].identity;
@@ -2798,7 +2804,13 @@ impl SheetApp {
         } else {
             None
         };
-        if first && awaiting_definition.is_none() {
+        let awaits_step = !redo && steps.is_none() && {
+            let ui = &self.pivot_ui;
+            ui.running_before.as_ref().is_some_and(|(_, before)| before.records)
+                || ui.queued_refreshes.iter().any(|q| q.document == self.doc_uid && q.record_undo)
+        };
+        let registered = awaiting_definition.is_some() || awaits_step;
+        if first && !registered {
             self.wait_briefly_for_pivot();
             if self.pivot_ui.bg_rx.is_none() {
                 return false;
@@ -2810,9 +2822,10 @@ impl SheetApp {
             asked_at: self.undo.checkpoint(),
             refreshes: Vec::new(),
             definition: awaiting_definition.map(DefinitionUndo::Pending),
+            awaits_step,
             after_save: self.pivot_ui.save_after_refresh.is_some(),
         });
-        if first && awaiting_definition.is_some() {
+        if first && registered {
             // Register a key aimed at a pending edit before polling. Even a
             // rejection in the short wait must not consume the preceding edit.
             self.wait_briefly_for_pivot();
@@ -2848,6 +2861,26 @@ impl SheetApp {
                     continue;
                 }
             }
+            if ask.definition.is_none() && ask.awaits_step && ask.refreshes.is_empty() {
+                // Keep what the refresh reported, usually the reason it was rejected.
+                let kept = crate::i18n::pick(
+                    "没有撤销之前的编辑，如仍需要请再按一次",
+                    "Earlier edits were not undone. Undo again if you still want to",
+                );
+                let waiting = [
+                    "正在刷新透视表，完成后自动撤销",
+                    "Refreshing a PivotTable. Undo will follow",
+                ];
+                self.status = if self.status.is_empty() || waiting.contains(&self.status.as_str()) {
+                    kept.into()
+                } else if self.status.contains(kept) {
+                    continue;
+                } else {
+                    let said = crate::i18n::tr_status(&self.status);
+                    crate::i18n::pick("{0}（{1}）", "{0} ({1})").replace("{0}", &said).replace("{1}", kept)
+                };
+                continue;
+            }
             let newer = |id: &u64| !ask.refreshes.contains(id);
             let edited = self.undo.ids_since(ask.asked_at).iter().any(newer);
             // A newer edit is not what the user wanted to take back. The refresh itself is,
@@ -2871,6 +2904,14 @@ impl SheetApp {
         }
     }
 
+    /// An undo asked for before a save goes first. It cannot run while a newer draft is open, so
+    /// the save stays queued until the draft is finished.
+    pub(crate) fn undo_goes_before_save(&mut self) -> bool {
+        self.run_waiting_undo(true);
+        !self.workspace.polling_parked_collab
+            && self.doc.calc.waiting_undo.first().is_some_and(|u| !u.after_save)
+    }
+
     // Replacing an entire document from a restore point still needs a barrier.
     // Ordinary switches and opens transfer the receiver without waiting.
     pub(crate) fn finish_pivot_refreshes_before_park(&mut self) {
@@ -2887,8 +2928,9 @@ impl SheetApp {
         while self.pivot_ui.bg_rx.is_none() {
             let Some(request) = self.pivot_ui.queued_refreshes.pop_front() else {
                 self.note_refresh_steps(mark);
-                self.run_waiting_undo(true);
+                let undo_first = self.undo_goes_before_save();
                 if self.pivot_ui.bg_rx.is_some() { return; }
+                if undo_first { break; }
                 if let Some((document, dialog, cert)) = self.pivot_ui.save_after_refresh.take()
                     && document == self.doc_uid {
                     crate::doc_io::save::save_committed(self, dialog, cert);

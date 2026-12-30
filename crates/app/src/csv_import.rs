@@ -1416,21 +1416,19 @@ impl SheetApp {
         }
     }
 
-    pub(super) fn csv_job_ui(&mut self, ctx: &egui::Context) {
-        if let Some(hash) = self.tasks.poll_base_hash(&self.wb, &mut self.doc.collab.wb_base_hash) {
-            if let Some(n) = &self.net {
-                if n.hosting && !self.wb.dirty {
-                    n.set_base_hash(hash);
-                }
-            }
-        }
+    /// Receipts of the picture and copy exports of every tab. Also runs while a mandatory update
+    /// hides the rest of the window, because the restart waits for them.
+    pub(super) fn poll_copy_exports(&mut self, ctx: &egui::Context) {
+        let mut failed = false;
         if let Some(res) = self.tasks.poll_png_export(ctx) {
+            failed |= res.is_err();
             Self::apply_png_export_result(&mut self.doc.load, &mut self.status, self.doc_uid, res);
         }
         for tab in &mut self.workspace.tabs {
             if let crate::doc_session::TabSlot::Parked(doc) = tab
                 && let Some(res) = doc.core.tasks.poll_png_export(ctx)
             {
+                failed |= res.is_err();
                 Self::apply_png_export_result(
                     &mut doc.state.load,
                     &mut self.status,
@@ -1439,7 +1437,22 @@ impl SheetApp {
                 );
             }
         }
+        if failed {
+            crate::doc_io::save::keep_window_open_after_failure(self);
+        }
         self.poll_excel_multiselect_copy(ctx);
+        self.poll_bg_svg_export(ctx);
+    }
+
+    pub(super) fn csv_job_ui(&mut self, ctx: &egui::Context) {
+        if let Some(hash) = self.tasks.poll_base_hash(&self.wb, &mut self.doc.collab.wb_base_hash) {
+            if let Some(n) = &self.net {
+                if n.hosting && !self.wb.dirty {
+                    n.set_base_hash(hash);
+                }
+            }
+        }
+        self.poll_copy_exports(ctx);
         if self.app.csv_job.is_none() {
             return;
         }

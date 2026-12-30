@@ -45,6 +45,11 @@ impl OutputJobs {
         self.is_printing() || !self.pdf.is_empty() || !self.clean.is_empty()
     }
 
+    /// Files the user asked for that are not complete yet. A print job writes none.
+    pub(crate) fn writes_files(&self) -> bool {
+        !self.pdf.is_empty() || !self.clean.is_empty()
+    }
+
     fn owner(&mut self, uid: u64, wb: &Workbook) -> Owner {
         self.serial = self.serial.wrapping_add(1);
         Owner {

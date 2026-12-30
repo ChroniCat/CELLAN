@@ -279,12 +279,26 @@ fn save_clean(wb: &Workbook, path: PathBuf) -> Result<Staged, String> {
 
 /// 复制一个文件到模板库，返回最终名称。原文件不受影响。
 pub(crate) fn add_file(dir: &Path, source: &Path) -> Result<String, String> {
+    add_file_with(dir, source, || {})
+}
+
+/// `after_read` 只供测试模拟读取和复制之间的换版。
+fn add_file_with(dir: &Path, source: &Path, after_read: impl FnOnce()) -> Result<String, String> {
     let ext = extension(source).ok_or_else(|| {
         pick("不支持这种文件，请选择 Excel 或 WPS 表格", "Unsupported file. Choose an Excel or WPS workbook").to_owned()
     })?;
     let source_stem = source.file_stem().and_then(|s| s.to_str()).unwrap_or_default();
     let wanted = validate_template_name(source_stem)?;
+    // 预览、是否重写、写出的模板都要来自同一版。读取前后和复制的内容必须一致。
+    let digest = |path: &Path| {
+        sheetcore::xlsx::SaveTarget::capture(path).ok().and_then(|t| t.expected_digest())
+    };
+    let before = digest(source);
     let wb = read(source)?;
+    after_read();
+    let changed = || {
+        pick("文件在添加期间发生变化，请重新添加", "The file changed while it was being added. Add it again").to_owned()
+    };
     ensure_dir(dir)?;
     // 没有修改记录和外部链接时逐字节复制。否则重写一份：去掉记录，并按新位置换算相对链接。
     let rewrite = has_history(&wb) || !wb.links.is_empty();
@@ -303,7 +317,9 @@ pub(crate) fn add_file(dir: &Path, source: &Path) -> Result<String, String> {
             let mut input = std::fs::File::open(source)?;
             std::io::copy(&mut input, file)?;
             Ok(())
-        }).map_err(|e| save_error(e.into()))
+        }).map_err(|e| save_error(e.into())).and_then(|staged| {
+            if before.is_some() && digest(&staged.0) == before { Ok(staged) } else { Err(changed()) }
+        })
     };
     let preview = preview(&wb);
     crate::recalc_sched::drop_large_workbook_and_collect(wb);
@@ -505,8 +521,62 @@ pub(crate) fn preview(wb: &Workbook) -> Option<Preview> {
 
 #[cfg(test)]
 mod staging_tests {
-    use super::{Staged, Workbook, save_clean, staging_path};
+    use super::{Staged, Workbook, add_file, add_file_with, list, load, read, save_clean, staging_path, stem};
     use crate::test_env::TestEnv;
+
+    fn amounts(values: [f64; 2]) -> Workbook {
+        let mut wb = Workbook::new_blank();
+        wb.sheets.push(sheetcore::Sheet::new("Second"));
+        for (sheet, value) in values.into_iter().enumerate() {
+            wb.sheets[sheet].set(0, 0, sheetcore::Cell { value: sheetcore::Value::Number(value), formula: None });
+        }
+        wb
+    }
+
+    fn values(wb: &Workbook) -> [sheetcore::Value; 2] {
+        [wb.sheets[0].value(0, 0), wb.sheets[1].value(0, 0)]
+    }
+
+    #[test]
+    fn m314x_adding_a_file_uses_one_version_for_the_preview_and_the_template() {
+        let env = TestEnv::new("m314x-template-source");
+        let (dir, source, next) = (env.path("lib"), env.path("book.xlsx"), env.path("next.xlsx"));
+        sheetcore::xlsx::save_atomic(&source, &amounts([11.0, 12.0])).unwrap();
+        sheetcore::xlsx::save_atomic(&next, &amounts([22.0, 23.0])).unwrap();
+        let error = add_file_with(&dir, &source, || std::fs::rename(&next, &source).unwrap()).unwrap_err();
+        assert!(error.contains("发生变化"), "{error}");
+        assert!(list(&dir).is_empty());
+        assert!(std::fs::read_dir(&dir).unwrap().next().is_none(), "the stage must be removed");
+        // Added again, the new version is used throughout.
+        add_file(&dir, &source).unwrap();
+        assert_eq!(values(&read(&dir.join("book.xlsx")).unwrap()), [22.0, 23.0].map(sheetcore::Value::Number));
+    }
+
+    #[test]
+    fn m314x_a_template_replaced_while_it_opens_never_mixes_two_versions() {
+        let env = TestEnv::new("m314x-template-open");
+        let (dir, file) = (env.path("lib"), "book.xlsx");
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join(file);
+        // edited: how many of the two sheets are changed before the new book is saved.
+        for edited in 0..=2usize {
+            sheetcore::xlsx::save_atomic(&path, &amounts([123.0, 133.0])).unwrap();
+            let opened = read(&path).unwrap();
+            let next = env.path("next.xlsx");
+            sheetcore::xlsx::save_atomic(&next, &amounts([456.0, 466.0])).unwrap();
+            std::fs::rename(&next, &path).unwrap();
+            assert!(sheetcore::xlsx::detach_as_new_document(opened, &path, stem(file)).is_err());
+            let mut fresh = *load(&dir, file).unwrap();
+            let mut expected = [456.0, 466.0];
+            for sheet in 0..edited {
+                expected[sheet] = 550.0;
+                fresh.sheets[sheet].set(0, 0, sheetcore::Cell { value: sheetcore::Value::Number(550.0), formula: None });
+            }
+            let out = env.path(&format!("new-{edited}.xlsx"));
+            sheetcore::xlsx::save_atomic(&out, &fresh).unwrap();
+            assert_eq!(values(&sheetcore::xlsx::load(&out).unwrap()), expected.map(sheetcore::Value::Number));
+        }
+    }
 
     #[test]
     fn only_an_exclusive_stage_is_owned_on_error_and_after_handoff() {

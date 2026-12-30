@@ -144,7 +144,7 @@ fn unavailable() -> String {
     .into()
 }
 
-fn changed() -> String {
+pub(super) fn changed() -> String {
     pick(
         "文件或打开状态已变化，请重新发起重命名",
         "The file or open tabs changed. Start the rename again.",
@@ -153,7 +153,7 @@ fn changed() -> String {
 }
 
 // 只查询文件标识，不读工作簿内容，也不为脱机云文件触发回拉。
-fn identity(path: &Path) -> std::io::Result<same_file::Handle> {
+pub(super) fn identity(path: &Path) -> std::io::Result<same_file::Handle> {
     use std::os::windows::fs::OpenOptionsExt;
     use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT;
     let file = std::fs::OpenOptions::new()

@@ -5612,14 +5612,19 @@ impl SheetApp {
                             ctx,
                             rename.doc_uid,
                             &rename.draft,
+                            rename.source.clone(),
                         ) {
                             Ok(true) => {
                                 self.status = "正在检查共享文件是否可以重命名…".into();
                                 Ok(())
                             }
-                            Ok(false) => self
-                                .rename_doc_tab_by_uid(rename.doc_uid, &rename.draft)
-                                .map(|_| ()),
+                            Ok(false) => crate::doc_io::tabs::rename_bound_tab(
+                                self,
+                                rename.doc_uid,
+                                &rename.draft,
+                                rename.source.as_ref(),
+                            )
+                            .map(|_| ()),
                             Err(err) => Err(err),
                         };
                         match renamed {
@@ -5708,6 +5713,7 @@ impl SheetApp {
                                 error: None,
                                 request_focus_and_select_all: true,
                                 opened_pass: ctx.cumulative_pass_nr(),
+                                source: crate::doc_io::tabs::RenameSource::bind(self, ctx, uid),
                             });
                         ctx.request_discard("doc_tab_start_rename");
                         ctx.request_repaint();

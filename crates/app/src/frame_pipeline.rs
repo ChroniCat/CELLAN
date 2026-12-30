@@ -976,8 +976,62 @@ struct CollabStatusPillSpec {
     clickable: bool,
 }
 
+/// 断线后顶部按钮的悬停说明。只按是否有未写盘改动描述，没有保存回执就不说已保存。
+fn disconnected_share_hint(
+    status: &crate::collab_session::CollabSaveStatus,
+    wb_dirty: bool,
+) -> &'static str {
+    use crate::collab_session::CollabSaveStatus;
+    let dirty = match status {
+        CollabSaveStatus::GuestDisconnected { dirty } => *dirty,
+        _ => wb_dirty,
+    };
+    if dirty {
+        crate::i18n::pick(
+            "协作连接已断开，当前改动还没有保存到文件。点击打开协作面板重连、接任主持人，或另存本地副本",
+            "Collaboration disconnected; your edits have not been saved to a file yet. Click to reconnect, take over host, or save a local copy.",
+        )
+    } else {
+        crate::i18n::pick(
+            "协作连接已断开，没有未保存的改动。点击打开协作面板重连或接任主持人",
+            "Collaboration disconnected; there are no unsaved edits. Click to reconnect or take over host.",
+        )
+    }
+}
+
+/// 本文档有还没提交的单元格输入（含等待数据验证确认的输入）。这类内容不会随主持人保存写入文件。
+fn has_uncommitted_input(rd: &FramePipelineRef<'_>) -> bool {
+    rd.editor.dv_alert.is_some()
+        || (rd.editing.is_some() && rd.editor.edit_doc_uid.is_none_or(|uid| uid == rd.doc_uid))
+}
+
+/// 来宾输入中途的状态：主持人的保存回执只覆盖已提交的内容。
+fn guest_draft_pill_spec(delegated: bool, pal: theme::ThemePalette) -> CollabStatusPillSpec {
+    CollabStatusPillSpec {
+        text: crate::i18n::pick("编辑中 · 仅保存已提交的内容", "Editing · Only committed edits are saved")
+            .to_string(),
+        tooltip: if delegated {
+            crate::i18n::pick(
+                "正在输入的内容还没有提交，主持人保存时不会写入。按回车提交后再请求保存，或按 Ctrl+S 提交并请求主持人保存",
+                "What you are typing is not committed yet, so a host save will not include it. Press Enter first, or Ctrl+S to commit and request a host save.",
+            )
+        } else {
+            crate::i18n::pick(
+                "正在输入的内容还没有提交，主持人保存时不会写入。按回车提交后再在协作面板请求主持人保存；Ctrl+S 保存的是本地副本",
+                "What you are typing is not committed yet, so a host save will not include it. Press Enter, then request a host save in the Share panel. Ctrl+S saves a local copy.",
+            )
+        }
+        .to_string(),
+        fill: pal.warn_bg,
+        border: pal.warn_border(),
+        fg: pal.warn_fg,
+        clickable: true,
+    }
+}
+
 fn collab_save_status_pill_spec(
     status: &crate::collab_session::CollabSaveStatus,
+    delegated: bool,
     pal: theme::ThemePalette,
 ) -> Option<CollabStatusPillSpec> {
     use crate::collab_session::CollabSaveStatus;
@@ -1128,20 +1182,23 @@ fn collab_save_status_pill_spec(
                 crate::i18n::pick("已同步给主持人 · 待保存", "Synced to host · Save pending")
                     .to_string()
             };
+            let (request_zh, request_en) = if delegated {
+                ("按 Ctrl+S 可立即请求保存", "Press Ctrl+S to request save now.")
+            } else {
+                ("可在协作面板请求主持人保存，Ctrl+S 保存的是本地副本", "Request a host save in the Share panel; Ctrl+S saves a local copy.")
+            };
             let tooltip = match (en, *last_saved_hhmm) {
                 (false, Some((h, m))) => format!(
-                    "修改已同步给主持人，正在等待主持人写入磁盘（上次主机保存 {h:02}:{m:02}）。按 Ctrl+S 可立即请求保存，点击打开协作面板"
+                    "修改已同步给主持人，正在等待主持人写入磁盘（上次主机保存 {h:02}:{m:02}）。{request_zh}，点击打开协作面板"
                 ),
                 (false, None) => {
-                    "修改已同步给主持人，正在等待主持人写入磁盘。按 Ctrl+S 可立即请求保存，点击打开协作面板"
-                        .to_string()
+                    format!("修改已同步给主持人，正在等待主持人写入磁盘。{request_zh}，点击打开协作面板")
                 }
                 (true, Some((h, m))) => format!(
-                    "Your edits are synced to the host and waiting for host disk save (last saved {h:02}:{m:02}). Press Ctrl+S to request save now."
+                    "Your edits are synced to the host and waiting for host disk save (last saved {h:02}:{m:02}). {request_en}"
                 ),
                 (true, None) => {
-                    "Your edits are synced to the host and waiting for host disk save. Press Ctrl+S to request save now."
-                        .to_string()
+                    format!("Your edits are synced to the host and waiting for host disk save. {request_en}")
                 }
             };
             Some(CollabStatusPillSpec {
@@ -4756,9 +4813,9 @@ pub(crate) fn update_phase3_top_chrome_and_formula_bar(
                                     crate::i18n::pick("连接中断", "Reconnecting")
                                 },
                                 ui_kit::TopBarPillStyle::ShareAlert { open: members_open },
-                                crate::i18n::pick(
-                                    "协作连接已断开，当前改动仅在本地保存。点击打开协作面板重连或接任主持人",
-                                    "Collaboration disconnected; edits are saved locally. Click to reconnect or take over host.",
+                                disconnected_share_hint(
+                                    &collab_save_status,
+                                    host.ctx().wb.dirty,
                                 ),
                             )
                             .clicked()
@@ -4838,9 +4895,9 @@ pub(crate) fn update_phase3_top_chrome_and_formula_bar(
                                         "top_share_alert",
                                         crate::i18n::pick("协作已断开", "Disconnected"),
                                         ui_kit::TopBarPillStyle::ShareAlert { open: members_open },
-                                        crate::i18n::pick(
-                                            "协作连接已断开，当前改动仅在本地保存。点击打开协作面板重连或接任主持人",
-                                            "Collaboration disconnected; edits are saved locally. Click to reconnect or take over host.",
+                                        disconnected_share_hint(
+                                            &collab_save_status,
+                                            host.ctx().wb.dirty,
                                         ),
                                     )
                                     .clicked()
@@ -7413,7 +7470,18 @@ pub(crate) fn update_phase4_status_bar_and_sidebars(
                                 rd.tasks,
                                 &rd.doc.collab,
                             );
-                            collab_save_status_pill_spec(&status, status_pal)
+                            let delegated = host.is_delegated_collab_client();
+                            let draft = has_uncommitted_input(&rd)
+                                && matches!(
+                                    status,
+                                    crate::collab_session::CollabSaveStatus::GuestSyncedWaitingHostSave { .. }
+                                        | crate::collab_session::CollabSaveStatus::GuestSyncedHostSaved { .. }
+                                );
+                            if draft {
+                                Some(guest_draft_pill_spec(delegated, status_pal))
+                            } else {
+                                collab_save_status_pill_spec(&status, delegated, status_pal)
+                            }
                         };
                         if let Some(spec) = collab_pill_spec {
                             ui.add_space(4.0);

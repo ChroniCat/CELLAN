@@ -7837,6 +7837,8 @@ pub struct MediaPackages {
     path: Option<PathBuf>,
     base: Option<std::sync::Arc<BasePackage>>,
     password: Option<String>,
+    /// The version of `path` this workbook was read from.
+    opened: Option<PackageSource>,
 }
 
 /// Tells whether two [`MediaPackages`] name the same files, without keeping temporary ones alive.
@@ -7847,12 +7849,14 @@ pub struct MediaPackagesId {
     path: Option<PathBuf>,
     base: std::sync::Weak<BasePackage>,
     password: Option<String>,
+    opened: std::sync::Weak<BasePackage>,
 }
 
 impl PartialEq for MediaPackagesId {
     fn eq(&self, other: &Self) -> bool {
         self.office.ptr_eq(&other.office)
             && self.base.ptr_eq(&other.base)
+            && self.opened.ptr_eq(&other.opened)
             && self.decrypted == other.decrypted
             && self.path == other.path
             && self.password == other.password
@@ -7867,6 +7871,7 @@ impl MediaPackages {
             path: self.path.clone(),
             base: self.base.as_ref().map(std::sync::Arc::downgrade).unwrap_or_default(),
             password: self.password.clone(),
+            opened: self.opened.as_ref().map(|s| std::sync::Arc::downgrade(&s.preserved)).unwrap_or_default(),
         }
     }
 
@@ -7882,10 +7887,22 @@ impl MediaPackages {
     /// that is still being written.
     pub fn open(&self) -> Option<crate::pic::MediaZipSource> {
         use crate::pic::MediaZipSource;
+        // Part names only mean something in the version they were read from. Another program may
+        // have replaced the file at `path` since, reusing the same names for other pictures.
+        let opened = self.opened.as_ref().map(|source| {
+            source.preserved.ready_path().or_else(|| {
+                let now = crate::xlsx::SaveTarget::capture(&source.path).ok()?.expected_digest();
+                (now.is_some() && now == source.wait_digest()).then(|| source.path.clone())
+            })
+        });
+        let path = match &opened {
+            Some(version) => version.as_deref(),
+            None => self.path.as_deref(),
+        };
         let plain = [
             self.office.as_ref().and_then(|s| s.normalized_path()),
             self.decrypted.as_deref(),
-            self.path.as_deref(),
+            path,
         ];
         if let Some(src) = plain.into_iter().flatten().find_map(MediaZipSource::open_file) {
             return Some(src);
@@ -7896,7 +7913,7 @@ impl MediaPackages {
         {
             return Some(src);
         }
-        MediaZipSource::open_encrypted_ole(self.path.as_deref()?, password?)
+        MediaZipSource::open_encrypted_ole(path?, password?)
     }
 
     /// Look for `parts` in the package. The drawings are read only for names it does not contain.
@@ -7963,6 +7980,14 @@ pub struct WorkbookMediaRefs {
 }
 
 impl Workbook {
+    /// The package version at `path` that unloaded parts refer to. A room save made elsewhere
+    /// moves the file on without this workbook's own copy, so the path stays in charge there.
+    fn opened_package(&self) -> Option<&PackageSource> {
+        self.package_revision
+            .template(Some(self.path.as_deref()?))
+            .filter(|source| source.delegated.is_none())
+    }
+
     /// Resolve the on-disk OOXML archive backing lazy media parts in save-precedence order:
     /// `office_source.normalized_path` → `decrypted` → `path` → `base_package`.
     ///
@@ -7992,8 +8017,9 @@ impl Workbook {
             .or(self.encryption.as_ref())
             .map(|e| e.password.clone());
         if let Some(path) = self.path.as_ref() {
+            let opened = self.opened_package().filter(|s| s.preserved.is_ready_nonblocking());
             return Some(MediaPackageSource {
-                path: path.clone(),
+                path: opened.map_or_else(|| path.clone(), |s| s.preserved.path.clone()),
                 enc_password,
             });
         }
@@ -8019,6 +8045,7 @@ impl Workbook {
             decrypted: self.decrypted.clone(),
             path: self.path.clone(),
             base: self.base_package.clone(),
+            opened: self.opened_package().cloned(),
             password: self
                 .source_encryption
                 .as_ref()
