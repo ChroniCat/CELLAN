@@ -153,3 +153,36 @@ fn m5p2c_646_host_and_guest_resolve_only_the_requested_duplicate() {
         (h.undo.depth(), g.undo.depth(), h.wb.dirty, g.wb.dirty)
     );
 }
+
+#[test]
+fn m5p2c_646_guest_requests_use_the_same_unicode_bound_as_the_host() {
+    use crate::data_reorder::{sort_apps_with_baseline, until};
+    use sheetcore::protection::{ProtectedRange, SheetProtection};
+    let env = crate::test_env::TestEnv::new("m5p2c-unicode-grant");
+    env.sc("SC_HOST_ADDR", "127.0.0.1");
+    let ranges: Vec<_> = ["批".repeat(86), "额".repeat(255), "🍵".repeat(255)]
+        .into_iter()
+        .enumerate()
+        .map(|(i, name)| ProtectedRange::new(name, vec![(0, i as u32, 0, i as u32)], ""))
+        .collect();
+    let (mut h, mut g) = sort_apps_with_baseline(&env, |w| {
+        let sh = w.fixture_sheet_mut(0);
+        sh.protection = Some(SheetProtection { sheet: true, ..Default::default() });
+        sh.protected_ranges = ranges.clone();
+    });
+    let recipient = (2, h.wb.sheet(0).identity);
+    let before = (h.undo.depth(), g.undo.depth(), h.wb.dirty, g.wb.dirty);
+    for (i, range) in ranges.iter().enumerate() {
+        let sh = g.wb.sheet(0);
+        let key = range.unlock_key(&sh.protected_ranges, &sh.name);
+        assert_eq!(key, range.title);
+        assert_eq!(g.request_protected_range_unlock(0, &key, ""), Ok(false));
+        until(&mut h, &mut g, |a, b| {
+            a.doc.collab.peer_range_grants.get(&recipient).is_some_and(|r| r.len() == i + 1)
+                && b.doc.analysis.range_grants.len() == i + 1
+        });
+        assert_eq!(h.doc.collab.peer_range_grants[&recipient], ranges[..=i]);
+        assert_eq!(g.doc.analysis.range_grants[i], (g.doc_uid, g.wb.sheet(0).identity, range.clone()));
+    }
+    assert_eq!(before, (h.undo.depth(), g.undo.depth(), h.wb.dirty, g.wb.dirty));
+}

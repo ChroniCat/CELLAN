@@ -134,3 +134,92 @@ fn m5p2d_1454_header_escaped_ampersands_survive_ok_cancel_and_footer_only_save()
         }
     }
 }
+
+use crate::test_env::FixtureSheets;
+
+#[test]
+fn m5p2c_header_dialog_merges_only_edited_zones_and_undo_keeps_newer_page_settings() {
+    let env = TestEnv::new("m5p2c-hf-merge");
+    env.sc("SC_AUTO_SHARE", "0");
+    let ctx = egui::Context::default();
+    let mut a = SheetApp::new_with_context(&ctx, None);
+    a.print_studio.printers_requested = true;
+    a.wb.fixture_sheet_mut(0).page.header = "&L  Old  &RRef".into();
+    a.dialogs.page_setup.hf_dlg = true;
+    let _ = frame(&ctx, &mut a, vec![]);
+    let d = a.print_studio.hf_draft.as_mut().unwrap();
+    d.header[2] = "Invoice".into();
+    d.footer[1] = "&P".into();
+    let peer = &mut a.wb.fixture_sheet_mut(0).page;
+    peer.header = "&L  New &&Co.  &RRef".into();
+    peer.even_footer = "&RPeer".into();
+    peer.different_odd_even = true;
+    peer.landscape = true;
+    let concurrent = peer.clone();
+    let depth = a.undo.depth();
+    assert!(press(&ctx, &mut a, crate::i18n::pick("确定", "OK")));
+    let mut merged = concurrent.clone();
+    merged.header = "&L  New &&Co.  &RInvoice".into();
+    merged.footer = "&C&P".into();
+    assert_eq!(a.wb.sheet(0).page.header, merged.header);
+    assert_eq!(a.wb.sheet(0).page, merged);
+    assert!(!a.dialogs.page_setup.hf_dlg);
+    assert_eq!(a.undo.depth(), (depth.0 + 1, 0));
+    assert!(a.apply_undo(false));
+    assert_eq!(a.wb.sheet(0).page, concurrent);
+    assert!(a.apply_undo(true));
+    assert_eq!(a.wb.sheet(0).page, merged);
+    let file = env.path("header-merge.xlsx");
+    sheetcore::xlsx::save_atomic(&file, &a.wb).unwrap();
+    let loaded = sheetcore::xlsx::load(&file).unwrap();
+    assert_eq!(loaded.sheet(0).page.header, merged.header);
+    assert_eq!(loaded.sheet(0).page.even_footer, merged.even_footer);
+}
+
+#[test]
+fn m5p2c_header_dialog_conflicting_zone_preserves_the_draft_and_the_whole_page() {
+    let env = TestEnv::new("m5p2c-hf-conflict");
+    env.sc("SC_AUTO_SHARE", "0");
+    let ctx = egui::Context::default();
+    let mut a = SheetApp::new_with_context(&ctx, None);
+    a.print_studio.printers_requested = true;
+    a.dialogs.page_setup.hf_dlg = true;
+    let _ = frame(&ctx, &mut a, vec![]);
+    let d = a.print_studio.hf_draft.as_mut().unwrap();
+    d.different_first = true;
+    d.footer[1] = "Mine".into();
+    d.first_header[0] = "Invoice".into();
+    a.wb.fixture_sheet_mut(0).page.first_header = "&LPeer".into();
+    let newer = a.wb.sheet(0).page.clone();
+    let state = (a.undo.depth(), a.wb.dirty);
+    assert!(press(&ctx, &mut a, crate::i18n::pick("确定", "OK")));
+    assert_eq!(a.wb.sheet(0).page.first_header, newer.first_header);
+    assert_eq!(a.wb.sheet(0).page, newer);
+    assert_eq!((a.undo.depth(), a.wb.dirty), state);
+    assert!(a.dialogs.page_setup.hf_dlg);
+    assert_eq!(a.print_studio.hf_draft.as_ref().unwrap().footer[1], "Mine");
+    assert!(press(&ctx, &mut a, crate::i18n::pick("取消", "Cancel")));
+    assert_eq!(a.wb.sheet(0).page, newer);
+}
+
+#[test]
+fn m5p2c_header_dialog_matching_and_untouched_fields_do_not_create_history() {
+    let env = TestEnv::new("m5p2c-hf-noop");
+    env.sc("SC_AUTO_SHARE", "0");
+    let ctx = egui::Context::default();
+    let mut a = SheetApp::new_with_context(&ctx, None);
+    a.print_studio.printers_requested = true;
+    a.dialogs.page_setup.hf_dlg = true;
+    let _ = frame(&ctx, &mut a, vec![]);
+    a.print_studio.hf_draft.as_mut().unwrap().header[1] = "Invoice".into();
+    let page = &mut a.wb.fixture_sheet_mut(0).page;
+    page.header = "Invoice".into();
+    page.footer = "&R  Peer  ".into();
+    page.different_first_page = true;
+    let newer = page.clone();
+    let state = (a.undo.depth(), a.wb.dirty);
+    assert!(press(&ctx, &mut a, crate::i18n::pick("确定", "OK")));
+    assert!(!a.dialogs.page_setup.hf_dlg);
+    assert_eq!(a.wb.sheet(0).page, newer);
+    assert_eq!((a.undo.depth(), a.wb.dirty), state);
+}

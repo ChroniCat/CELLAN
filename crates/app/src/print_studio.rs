@@ -39,9 +39,52 @@ pub(crate) struct HfDraft {
     pub first_footer: [String; 3],
     pub even_header: [String; 3],
     pub even_footer: [String; 3],
+    // Snapshot just the editable fields. Avoid retaining page breaks or print areas.
+    opened: [String; 6],
+    opened_flags: (bool, bool),
+    conflict: bool,
 }
 
 impl HfDraft {
+    /// Overlay the user's edits on a preview or a private commit candidate.
+    /// A conflicting preview remains editable but cannot be committed.
+    fn overlay(&self, page: &mut PageSetup) -> bool {
+        let mut compatible = true;
+        let sections = [
+            (&mut page.header, &self.header),
+            (&mut page.footer, &self.footer),
+            (&mut page.first_header, &self.first_header),
+            (&mut page.first_footer, &self.first_footer),
+            (&mut page.even_header, &self.even_header),
+            (&mut page.even_footer, &self.even_footer),
+        ];
+        for ((current, draft), opened) in sections.into_iter().zip(&self.opened) {
+            let original = split_hf_zones(opened);
+            if draft == &original {
+                continue;
+            }
+            let mut zones = split_hf_zones(current);
+            let mut changed = false;
+            for i in 0..3 {
+                if draft[i] != original[i] && draft[i] != zones[i] {
+                    compatible &= zones[i] == original[i];
+                    zones[i].clone_from(&draft[i]);
+                    changed = true;
+                }
+            }
+            if changed {
+                *current = compose_hf_zones(&zones);
+            }
+        }
+        if self.different_first != self.opened_flags.0 {
+            page.different_first_page = self.different_first;
+        }
+        if self.different_odd_even != self.opened_flags.1 {
+            page.different_odd_even = self.different_odd_even;
+        }
+        compatible
+    }
+
     #[inline]
     pub(crate) fn matches_key(&self, key: (u64, u64, u64)) -> bool {
         (self.doc_uid, self.wb_epoch, self.sheet_id) == key
@@ -313,9 +356,9 @@ pub(crate) fn split_hf_zones(raw: &str) -> [String; 3] {
 
 /// 将 `(左区, 中区, 右区)` 拼回标准 OOXML `&L...&C...&R...` 字符串
 pub(crate) fn compose_hf_zones(zones: &[String; 3]) -> String {
-    let l = zones[0].trim();
-    let c = zones[1].trim();
-    let r = zones[2].trim();
+    let l = zones[0].as_str();
+    let c = zones[1].as_str();
+    let r = zones[2].as_str();
     if l.is_empty() && c.is_empty() && r.is_empty() {
         return String::new();
     }
@@ -1162,14 +1205,7 @@ impl SheetApp {
             && let Some(hf) = self.print_studio.hf_draft.as_ref()
             && hf.matches_key(draft_key)
         {
-            base_setup.different_first_page = hf.different_first;
-            base_setup.different_odd_even = hf.different_odd_even;
-            base_setup.header = compose_hf_zones(&hf.header);
-            base_setup.footer = compose_hf_zones(&hf.footer);
-            base_setup.first_header = compose_hf_zones(&hf.first_header);
-            base_setup.first_footer = compose_hf_zones(&hf.first_footer);
-            base_setup.even_header = compose_hf_zones(&hf.even_header);
-            base_setup.even_footer = compose_hf_zones(&hf.even_footer);
+            hf.overlay(&mut base_setup);
         }
         let mut eff_setup = effective_setup_for_scope(
             sheet,
@@ -4332,6 +4368,13 @@ impl SheetApp {
                 first_footer: split_hf_zones(&p.first_footer),
                 even_header: split_hf_zones(&p.even_header),
                 even_footer: split_hf_zones(&p.even_footer),
+                opened: [
+                    p.header.clone(), p.footer.clone(),
+                    p.first_header.clone(), p.first_footer.clone(),
+                    p.even_header.clone(), p.even_footer.clone(),
+                ],
+                opened_flags: (p.different_first_page, p.different_odd_even),
+                conflict: false,
             }));
         }
         let hctx = make_header_ctx(&self.wb, self.sheet_idx);
@@ -4575,6 +4618,12 @@ impl SheetApp {
                     });
                 });
 
+                if draft.conflict {
+                    ui.label(tr(
+                        "同一区域已有新内容，尚未保存。请复制草稿后取消，重新打开查看最新内容。",
+                        "This section changed while you were editing. Copy your draft, cancel and reopen to see the latest text.",
+                    ));
+                }
                 let (ok_clicked, cancel_clicked) = ui_kit::footer_ok_cancel(
                     ui,
                     tr("确定", "OK"),
@@ -4593,25 +4642,14 @@ impl SheetApp {
             let si = self.sheet_idx;
             if let Some(before) = self.wb.capture_page_setup(si) {
                 let mut after = before.clone();
-                after.different_first_page = draft.different_first;
-                after.different_odd_even = draft.different_odd_even;
-                if split_hf_zones(&before.header) != draft.header {
-                    after.header = compose_hf_zones(&draft.header);
+                if !draft.overlay(&mut after) {
+                    draft.conflict = true;
+                    self.print_studio.hf_draft = Some(draft);
+                    return;
                 }
-                if split_hf_zones(&before.footer) != draft.footer {
-                    after.footer = compose_hf_zones(&draft.footer);
-                }
-                if split_hf_zones(&before.first_header) != draft.first_header {
-                    after.first_header = compose_hf_zones(&draft.first_header);
-                }
-                if split_hf_zones(&before.first_footer) != draft.first_footer {
-                    after.first_footer = compose_hf_zones(&draft.first_footer);
-                }
-                if split_hf_zones(&before.even_header) != draft.even_header {
-                    after.even_header = compose_hf_zones(&draft.even_header);
-                }
-                if split_hf_zones(&before.even_footer) != draft.even_footer {
-                    after.even_footer = compose_hf_zones(&draft.even_footer);
+                if before == after {
+                    self.dialogs.page_setup.hf_dlg = false;
+                    return;
                 }
                 if self
                     .commit_peer_eq_meta(

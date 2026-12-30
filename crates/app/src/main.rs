@@ -5341,7 +5341,7 @@ impl SheetApp {
             .map_err(|e| e.to_owned())?;
         let label = pr.title.clone();
         if self.is_collab_guest() {
-            if title.len() > sheetcore::sync::MAX_SHORT_TEXT {
+            if !sheetcore::sync::valid_range_title(title) {
                 return Err("区域标识过长，请先为该区域设置唯一短名称".into());
             }
             let Some(net) = self.net.as_ref() else {

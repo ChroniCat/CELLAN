@@ -44,3 +44,5 @@ app-bin wps_data_tools::merge::m5p2c_o_identity::m5p2c_1617_folder_merge_preserv
 app-bin wps_data_tools::merge::m5p2c_o_identity::m5p2c_1617_lookup_disambiguates_disk_and_unsaved_unicode_sources
 app-bin wps_data_tools::merge::m5p2c_o_identity::m5p2c_1617_merge_and_reload_preserve_two_unicode_files_and_generations
 core-lib xlsx::m5p2c_o_save_cleanup::unowned_ancient_files_and_directories_are_never_save_debris
+app-bin my_templates::store::m5p2c_o_convert_identity::converting_xls_preserves_unicode_neighbors_and_their_pins
+app-bin my_templates::store::m5p2c_o_convert_identity::recent_copy_checks_the_parent_and_requires_a_complete_directory_listing

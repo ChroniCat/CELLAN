@@ -625,6 +625,56 @@ fn xlsx_copy_allowed(wb: &Workbook) -> Result<(), String> {
     Ok(())
 }
 
+/// 首页最近列表按 NFC 合并，磁盘却可以同时存在两种拼写。后台只枚举一次，
+/// 不逐个打开文件，只记录当前名称及其带序号副本占用的编号。
+fn recent_xlsx_name(dir: &Path, stem: &str) -> Result<String, String> {
+    use crate::recent::normalize_path_for_compare;
+
+    let plain = normalize_path_for_compare(Path::new(&format!("{stem}.xlsx")));
+    let prefix = normalize_path_for_compare(Path::new(&format!("{stem} (")));
+    let mut occupied = std::collections::HashSet::new();
+    let mut reserve = |file: &Path| {
+        if !file.extension().is_some_and(|e| e.eq_ignore_ascii_case("xlsx")) {
+            return;
+        }
+        let key = normalize_path_for_compare(file);
+        if key == plain {
+            occupied.insert(1u32);
+        } else if let Some(digits) = key.strip_prefix(&prefix).and_then(|s| s.strip_suffix(").xlsx"))
+            && let Ok(n) = digits.parse::<u32>()
+            && n >= 2 && n.to_string() == digits
+        {
+            occupied.insert(n);
+        }
+    };
+    let failed = |e: std::io::Error| {
+        format!("{} {e}", pick("无法核对副本名称。", "Could not check the copy name."))
+    };
+    let folder = if dir.as_os_str().is_empty() { Path::new(".") } else { dir };
+    for entry in std::fs::read_dir(folder).map_err(failed)? {
+        reserve(Path::new(&entry.map_err(failed)?.file_name()));
+    }
+    // 父目录也可能只有组合拼写不同。核对最近记录时不访问其他目录。
+    for row in crate::recent::load_entries() {
+        if row.path.parent().is_some_and(|p| crate::recent::same(p, dir))
+            && let Some(file) = row.path.file_name()
+        {
+            reserve(Path::new(file));
+        }
+    }
+    for n in 1..=u32::MAX {
+        if occupied.contains(&n) {
+            continue;
+        }
+        let name = if n == 1 { stem.to_owned() } else { format!("{stem} ({n})") };
+        // 保留文件系统对别名和刚出现的同名文件的检查。
+        if !dir.join(format!("{name}.xlsx")).try_exists().map_err(failed)? {
+            return Ok(name);
+        }
+    }
+    Err(pick("没有可用的副本名称", "No available name for the copy").into())
+}
+
 /// 只使用磁盘上已保存的版本。模板还要核对用户选中时的身份，转换不改动原件。
 pub(crate) fn convert_xls(path: &Path, version: Option<&TemplateVersion>) -> Result<PathBuf, String> {
     let changed = || pick("源文件已更改，请刷新后重试", "Source changed. Refresh and try again.").to_string();
@@ -653,13 +703,7 @@ pub(crate) fn convert_xls(path: &Path, version: Option<&TemplateVersion>) -> Res
     let name = if version.is_some() {
         free_name(dir, &format!("{stem} (XLSX)"))
     } else {
-        let mut name = stem.to_owned();
-        let mut index = 1u32;
-        while dir.join(format!("{name}.xlsx")).try_exists().map_err(|e| e.to_string())? {
-            index += 1;
-            name = format!("{stem} ({index})");
-        }
-        name
+        recent_xlsx_name(dir, stem)?
     };
     let file = format!("{name}.xlsx");
     let destination = dir.join(&file);
@@ -675,3 +719,6 @@ pub(crate) fn convert_xls(path: &Path, version: Option<&TemplateVersion>) -> Res
 
 #[cfg(test)]
 mod m5p2c_o_convert;
+
+#[cfg(test)]
+mod m5p2c_o_convert_identity;
