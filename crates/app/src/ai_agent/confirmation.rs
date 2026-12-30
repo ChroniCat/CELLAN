@@ -155,6 +155,7 @@ fn describe_style_change(
 }
 
 fn reorder_preview(
+    book: Option<&sheetcore::Workbook>,
     sheet: &sheetcore::model::Sheet,
     styles: &sheetcore::style::StyleTable,
     idx: usize,
@@ -180,7 +181,8 @@ fn reorder_preview(
         cells.push((delta.row, delta.col, old, new));
     };
     if op == "deduplicate" {
-        let plan = data_tools::plan_remove_duplicates(sheet, idx, rect, &[], header);
+        let pictures = book.map(|b| data_tools::RowPictures::read(b, idx, rect, &[])).unwrap_or_default();
+        let plan = data_tools::plan_remove_duplicates_with_pictures(sheet, idx, rect, &[], header, &pictures);
         plan.deltas.iter().take(DIFF_SAMPLE).for_each(&mut append);
     } else {
         let region = (r1 + u32::from(header), c1, r2, c2);
@@ -420,6 +422,8 @@ impl SheetApp {
         }
         let key = ai_sort_key(args, rect.1, rect.3).ok()?;
         let snapshot = sheet.reorder_snapshot();
+        let book = (op == "deduplicate" && sheetcore::data_tools::RowPictures::possible(&self.wb, idx))
+            .then(|| self.wb.clone());
         let styles = self.wb.styles.clone();
         let op = op.to_owned();
         let wake = ctx.clone();
@@ -428,7 +432,7 @@ impl SheetApp {
         if let Err(error) = std::thread::Builder::new()
             .name("ai-reorder-preview".into())
             .spawn(move || {
-                let _ = tx.send(reorder_preview(&snapshot, &styles, idx, rect, &op, key));
+                let _ = tx.send(reorder_preview(book.as_ref(), &snapshot, &styles, idx, rect, &op, key));
                 wake.request_repaint();
             })
         {
@@ -892,6 +896,7 @@ impl SheetApp {
                     }
                     "sort_asc" | "sort_desc" | "deduplicate" => {
                         return reorder_preview(
+                            Some(&self.wb),
                             sheet,
                             &self.wb.styles,
                             idx,

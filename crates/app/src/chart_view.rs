@@ -5359,26 +5359,38 @@ fn paint_radar(
             });
             let ser_name = series_label_name(s, si);
             let val_fmt = chart_value_label_fmt(chart, s, &raw_y1_fmt);
-            let mut pts = Vec::with_capacity(draw_n);
+            let outline = sheetcore::chart_engine::RadarOutline::new(
+                (0..draw_n).map(|k| {
+                    if decimated {
+                        radar_peak(s, n, k).map_or(f64::NAN, |(_, v)| v)
+                    } else {
+                        s.vals.get(k).copied().unwrap_or(f64::NAN)
+                    }
+                }),
+                draw_n,
+                chart,
+            );
+            let pts: Vec<Option<Pos2>> = outline
+                .points
+                .iter()
+                .enumerate()
+                .map(|(k, v)| {
+                    let r = radius * (v.as_ref()? / max_v).clamp(0.0, 1.0) as f32;
+                    let a = -std::f32::consts::FRAC_PI_2
+                        + std::f32::consts::TAU * k as f32 / draw_n as f32;
+                    Some(Pos2::new(center.x + r * a.cos(), center.y + r * a.sin()))
+                })
+                .collect();
             if decimated {
                 let lbl_step = (draw_n / 24).max(1);
                 for b in 0..draw_n {
-                    let peak = radar_peak(s, n, b);
-                    let found = peak.is_some();
-                    let (best_k, best_v) = peak.unwrap_or_default();
-                    let frac = if found {
-                        (best_v / max_v).clamp(0.0, 1.0) as f32
-                    } else {
-                        0.0
-                    };
                     let a = -std::f32::consts::FRAC_PI_2
                         + std::f32::consts::TAU * b as f32 / draw_n as f32;
-                    let p = Pos2::new(
-                        center.x + radius * frac * a.cos(),
-                        center.y + radius * frac * a.sin(),
-                    );
-                    pts.push(p);
-                    if has_data_labels && found && !plot_only && b % lbl_step == 0 {
+                    if has_data_labels
+                        && !plot_only
+                        && b % lbl_step == 0
+                        && let (Some(p), Some((best_k, best_v))) = (pts[b], radar_peak(s, n, b))
+                    {
                         let cat_s = s.cats
                             .get(best_k)
                             .filter(|c| !c.is_empty())
@@ -5409,19 +5421,12 @@ fn paint_radar(
                 }
             } else {
                 for k in 0..n {
-                    let v = s.vals.get(k).copied().unwrap_or(0.0);
-                    let frac = if v.is_finite() {
-                        (v / max_v).clamp(0.0, 1.0) as f32
-                    } else {
-                        0.0
-                    };
                     let a = -std::f32::consts::FRAC_PI_2 + std::f32::consts::TAU * k as f32 / n as f32;
-                    let p = Pos2::new(
-                        center.x + radius * frac * a.cos(),
-                        center.y + radius * frac * a.sin(),
-                    );
-                    pts.push(p);
-                    if has_data_labels && v.is_finite() && !plot_only {
+                    if has_data_labels
+                        && !plot_only
+                        && let Some(p) = pts[k]
+                        && let Some(v) = s.vals.get(k).copied().filter(|v| v.is_finite())
+                    {
                         let cat_s = cats
                             .get(k)
                             .filter(|c| !c.is_empty())
@@ -5452,36 +5457,43 @@ fn paint_radar(
                 }
             }
             let alpha = if chart.radar_style == "filled" { 90 } else { 28 };
-            if pts.len() >= 3 {
+            let present: Vec<Pos2> = pts.iter().flatten().copied().collect();
+            let mut edges = outline.edges;
+            let closed = edges.len() == present.len();
+            if closed && present.len() >= 3 {
                 let fill = col.gamma_multiply(alpha as f32 / 255.0);
                 let mut mesh = egui::Mesh::default();
                 let uv = egui::epaint::WHITE_UV;
                 mesh.vertices.push(egui::epaint::Vertex { pos: center, uv, color: fill });
-                for &p in &pts {
+                for &p in &present {
                     mesh.vertices.push(egui::epaint::Vertex { pos: p, uv, color: fill });
                 }
-                for k in 0..pts.len() {
+                for k in 0..present.len() {
                     mesh.indices.extend_from_slice(&[
                         0,
                         (k + 1) as u32,
-                        ((k + 1) % pts.len() + 1) as u32,
+                        ((k + 1) % present.len() + 1) as u32,
                     ]);
                 }
                 cv.add(egui::Shape::mesh(mesh));
             }
-            if pts.len() >= 2 {
-                let mut closed = pts.clone();
-                closed.push(pts[0]);
+            if !edges.is_empty() {
                 let lw = if is_focused {
                     2.0 + 0.65 * focus.map_or(0.0, |f| f.t)
                 } else {
                     2.0
                 };
-                cv.add(egui::Shape::line(closed, Stroke::new(lw, col)));
+                // Start behind a gap, so that the run across the first spoke stays in one piece.
+                let start = (1..edges.len()).find(|&i| edges[i - 1].1 != edges[i].0).unwrap_or(0);
+                edges.rotate_left(start);
+                for run in edges.chunk_by(|a, b| a.1 == b.0) {
+                    let line = std::iter::once(run[0].0).chain(run.iter().map(|e| e.1));
+                    cv.add(egui::Shape::line(line.filter_map(|k| pts[k]).collect(), Stroke::new(lw, col)));
+                }
             }
             if !decimated && chart.radar_style != "filled" {
                 let mrad = if is_focused { 3.3 } else { 2.8 };
-                for &p in &pts {
+                for &p in &present {
                     cv.marker(p, mrad, MarkerStyle::Circle, col, rgb(th.bg));
                 }
             }

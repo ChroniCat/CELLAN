@@ -251,9 +251,12 @@ pub(crate) fn classify_pre_modal(
         m.shift && !KeyFrameSnapshot::has_ctrl(m) && !m.alt
     });
 
-    let action = if snap.key_pressed(Key::F4) && ctx.editing {
+    // Ctrl+F4, Alt+F4 and Shift+F4 are other commands and must not repeat an edit.
+    let bare_f4 = snap.press(Key::F4).is_some_and(|m| m.is_none());
+
+    let action = if bare_f4 && ctx.editing {
         PreModalAction::EditF4
-    } else if snap.key_pressed(Key::F4)
+    } else if bare_f4
         && !ctx.editing
         && !ctx.dialog_modal
         && !ctx.wants_keyboard_input

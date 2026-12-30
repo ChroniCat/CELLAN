@@ -201,7 +201,13 @@ pub(super) fn take_drop(
         }
         let (c, _) = host.io_mut();
         if !dropped_images.is_empty() {
-            if let Some(target) = place.image_target.filter(|target| target.is_current(&c)) {
+            if place.read_only {
+                *c.status = crate::i18n::pick(
+                    "比较窗格只读，图片没有插入，请拖到左侧表格",
+                    "The comparison pane is read-only. Drop the pictures on the left sheet.",
+                )
+                .into();
+            } else if let Some(target) = place.image_target.filter(|target| target.is_current(&c)) {
                 c.workspace.dropped_images.push_back(PendingImageDrop {
                     paths: dropped_images,
                     target,
@@ -1371,6 +1377,8 @@ pub(crate) fn poll_open<H: DocIoHost>(host: &mut H) {
                     c.doc.load.load_diag = if diag.is_complete() { None } else { Some(*diag) };
                     let old_wb = std::mem::replace(c.wb, *wb);
                     drop_large_workbook_and_collect(old_wb);
+                    // Steps recorded before belong to the sheets that were just replaced.
+                    c.undo.clear();
                     c.tasks.open_recalc_revs =
                         c.wb.sheets.iter().map(|s| s.cell_revision()).collect();
                     c.tasks.open_tracked_revs = c.tasks.open_recalc_revs.clone();
@@ -2238,7 +2246,6 @@ pub(crate) fn poll_parked_open_tabs<H: DocIoHost>(host: &mut H) {
                             // This slot keeps its uid and edit counter. Invalidate
                             // old callbacks with the new instance, never by reusing
                             // an edit generation from an earlier incarnation.
-                            doc.core.undo.clear();
                             doc.state.bump_instance_epoch();
                             doc.state.audit.rev.clear();
                             doc.state.calc.pending_dep_updates.clear();
@@ -2270,6 +2277,7 @@ pub(crate) fn poll_parked_open_tabs<H: DocIoHost>(host: &mut H) {
                         doc.state.analysis.view_active = None;
                         let old_wb = std::mem::replace(&mut doc.core.wb, *wb);
                         drop_large_workbook_and_collect(old_wb);
+                        doc.core.undo.clear();
                         loaded_parked_uids.push(doc.core.doc_uid);
                         let local_pos = doc
                             .core

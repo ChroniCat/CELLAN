@@ -1408,6 +1408,53 @@ impl TextBox {
             false
         }
     }
+
+    /// 形状此刻应显示的文字：链接到本工作簿单元格时取该格的当前显示值，与 Excel 相同；
+    /// 没有链接，或链接指向外部工作簿、已删除的单元格时，用随形状保存的文字。
+    pub fn shown_text<'a>(
+        &'a self,
+        wb: &crate::model::Workbook,
+        sheet_idx: usize,
+    ) -> std::borrow::Cow<'a, str> {
+        match linked_cell(wb, sheet_idx, &self.textlink) {
+            Some((si, r, c)) => wb.display_cell(si, r, c).into(),
+            None => self.text.as_str().into(),
+        }
+    }
+}
+
+/// 形状链接（`Sheet1!$A$1`、`='表 1'!B2`、`$A$1` 或指向单元格的名称）所指的单元格。
+fn linked_cell(wb: &crate::model::Workbook, sheet_idx: usize, link: &str) -> Option<(usize, u32, u32)> {
+    let link = link.trim().trim_start_matches('=');
+    if link.is_empty() || link.contains(['[', ']']) {
+        return None;
+    }
+    let sheet_named = |name: &str| {
+        let name = name.to_lowercase();
+        wb.sheets.iter().position(|sh| sh.name.to_lowercase() == name)
+    };
+    let direct = |link: &str, scope: usize| {
+        let (sheet, (r, c, last_r, last_c)) = crate::sparkline::parse_ref(link.trim().trim_start_matches('='))?;
+        let si = match sheet {
+            Some(name) => sheet_named(&name)?,
+            None => scope,
+        };
+        (r == last_r && c == last_c).then_some((si, r, c))
+    };
+    direct(link, sheet_idx).or_else(|| {
+        let (scope, name) = if let Some((sheet, name)) = link.rsplit_once('!') {
+            let sheet = sheet.trim();
+            let sheet = sheet.strip_prefix("'").and_then(|s| s.strip_suffix("'")).unwrap_or(sheet);
+            (sheet_named(&sheet.replace("''", "'"))?, name)
+        } else {
+            (sheet_idx, link)
+        };
+        let name = name.to_lowercase();
+        let of = |scope| {
+            wb.names.iter().find(|(n, local, _)| *local == scope && n.to_lowercase() == name)
+        };
+        direct(&of(Some(scope)).or_else(|| of(None))?.2, scope)
+    })
 }
 
 /// OOXML `twoCellAnchor/@editAs` 行为（行/列增删时对象的跟随模式）。
@@ -3990,12 +4037,81 @@ fn read_theme_palette(path: &Path) -> Vec<[u8; 3]> {
     crate::style_theme::DEFAULT_THEME_PALETTE.to_vec()
 }
 
-/// 保存收尾：把文本框及外来绘图锚点位移动作写回各表（只处理 dirty 的表）
+pub(crate) fn has_linked_text(sheet: &crate::model::Sheet) -> bool {
+    sheet.textboxes.iter().any(|shape| !shape.textlink.is_empty())
+}
+
+/// Some readers use the last text stored in the drawing even after a full calculation.
+/// Compare with the outgoing XML, not the live shape: after save and undo, that shape
+/// can already have the old text while the last saved package still has the newer one.
+fn refresh_linked_text(
+    drawing: &str,
+    wb: &crate::model::Workbook,
+    sheet_idx: usize,
+    palette: &[[u8; 3]],
+) -> Option<String> {
+    let mut out = String::new();
+    let mut last = 0;
+    visit_textboxes(drawing, |range, points| {
+        let block = &drawing[range.clone()];
+        if !block.contains("textlink") {
+            return;
+        }
+        let mut tb = parse_textbox_anchor(block, palette, points);
+        let Some((si, r, c)) = linked_cell(wb, sheet_idx, &tb.textlink) else { return };
+        let text = wb.display_cell(si, r, c);
+        if text == tb.text {
+            return;
+        }
+        // Keep the existing run, font, fields, anchor and extension XML byte-for-byte
+        // when only the text of a single run changes.
+        let replace_run = || {
+            let body = find_block(block, "xdr:txBody").or_else(|| find_block(block, "txBody"))?;
+            if text.contains('\n') || tb.text.contains('\n') || body.is_empty() {
+                return None;
+            }
+            let token = find_tag_pos(&body, "a:t")?;
+            let start = token + body[token..].find('>')? + 1;
+            if body[token..start].ends_with("/>") {
+                return None;
+            }
+            let end = start + body[start..].find("</a:t>")?;
+            if find_tag_pos(&body[end..], "a:t").is_some() || body[start..end].contains('<') {
+                return None;
+            }
+            let offset = block.find(&body)?;
+            let (start, end) = (offset + start, offset + end);
+            let mut result = block.to_owned();
+            result.replace_range(start..end, &crate::xml_text::text(&text));
+            Some(result)
+        };
+        let changed = replace_run().or_else(|| {
+            // Only rebuild supported DrawingML paragraphs, never an unrecognised shape.
+            if !has_tag(block, "a:p") {
+                return None;
+            }
+            tb.text = text;
+            rebuild_tx_body_paragraphs(block, &tb, false)
+        });
+        if let Some(changed) = changed {
+            out.push_str(&drawing[last..range.start]);
+            out.push_str(&changed);
+            last = range.end;
+        }
+    });
+    if last == 0 {
+        return None;
+    }
+    out.push_str(&drawing[last..]);
+    Some(out)
+}
+
+/// 保存收尾：写回文本框和外来绘图锚点，并同步可解析的本地单元格链接。
 pub fn apply(path: &Path, wb: &crate::model::Workbook) -> anyhow::Result<()> {
     if !wb
         .sheets
         .iter()
-        .any(|s| s.textboxes_dirty || s.foreign_anchors_dirty)
+        .any(|s| s.textboxes_dirty || s.foreign_anchors_dirty || has_linked_text(s))
     {
         return Ok(());
     }
@@ -4007,8 +4123,9 @@ pub fn apply(path: &Path, wb: &crate::model::Workbook) -> anyhow::Result<()> {
     let mut patch_sheet: Vec<(String, String)> = Vec::new();
     let mut ct_parts: Vec<String> = Vec::new();
     let mut next = next_drawing_no(path)?;
-    for sheet in &wb.sheets {
-        if !sheet.textboxes_dirty && !sheet.foreign_anchors_dirty {
+    for (si, sheet) in wb.sheets.iter().enumerate() {
+        let linked = has_linked_text(sheet);
+        if !sheet.textboxes_dirty && !sheet.foreign_anchors_dirty && !linked {
             continue;
         }
         let Some(sheet_part) = targets.get(&sheet.name) else {
@@ -4016,7 +4133,7 @@ pub fn apply(path: &Path, wb: &crate::model::Workbook) -> anyhow::Result<()> {
         };
         let sheet_bytes = crate::patch::stage_read_part(path,sheet_part).ok_or_else(|| anyhow::anyhow!("缺少工作表 {sheet_part}"))?;
         let sheet_xml = crate::xlsx::patch_xml_text(&sheet_bytes,sheet_part)?;
-        if !sheet.textboxes_dirty && sheet.foreign_anchors_dirty {
+        if !sheet.textboxes_dirty {
             let slot = drawing_slot(&sheet_xml)?;
             if slot.strict {
                 continue;
@@ -4029,8 +4146,10 @@ pub fn apply(path: &Path, wb: &crate::model::Workbook) -> anyhow::Result<()> {
                 continue;
             };
             let orig = crate::xlsx::patch_xml_text(&bytes, &draw_part)?;
-            let updated = patch_foreign_anchors(&orig, &sheet.foreign_anchors);
-            if updated != orig.as_ref() {
+            let shifted = sheet.foreign_anchors_dirty.then(|| patch_foreign_anchors(&orig, &sheet.foreign_anchors));
+            let body = shifted.as_deref().unwrap_or(&orig);
+            let refreshed = linked.then(|| refresh_linked_text(body, wb, si, &palette)).flatten();
+            if let Some(updated) = refreshed.or(shifted).filter(|s| s != orig.as_ref()) {
                 patch_sheet_drawing(&mut patch_sheet, &draw_part, updated);
             }
             continue;
@@ -4050,6 +4169,7 @@ pub fn apply(path: &Path, wb: &crate::model::Workbook) -> anyhow::Result<()> {
         } else {
             new_drawing_xml(&sheet.textboxes)
         };
+        let body = if linked { refresh_linked_text(&body, wb, si, &palette).unwrap_or(body) } else { body };
         if has_part(path, &draw_part) {
             patch_sheet_drawing(&mut patch_sheet, &draw_part, body);
         } else {

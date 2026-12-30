@@ -302,6 +302,18 @@ pub(crate) fn copy_fill_metadata(
     }
 }
 
+/// A filled formula starts out with the result its source shows. A target whose formula stays
+/// the same keeps its own result, and one that no calculation follows shows its formula, as a
+/// typed one does.
+pub(crate) fn settle_fill(before: Option<&Cell>, after: &mut Cell, manual: bool) {
+    let Some(formula) = &after.formula else { return };
+    if let Some(cell) = before.filter(|cell| cell.formula.as_ref() == Some(formula)) {
+        after.value = cell.value.clone();
+    } else if manual {
+        after.value = sheetcore::Value::Text(formula.clone().into());
+    }
+}
+
 fn make_fill_action(
     label: &str,
     deltas: Vec<sheetcore::undo::CellDelta>,
@@ -1169,7 +1181,10 @@ pub(crate) fn fill_cmd(host: &mut impl FillOpHost, down: bool) {
     let (r1, c1, r2, c2) = host.sel_rect();
     let label = if down { "向下填充" } else { "向右填充" };
     let policy = CellTransferPolicy::for_op(TransferOpKind::Fill);
-    let si = host.ctx_mut().sheet_idx;
+    let (si, manual) = {
+        let ctx = host.ctx_mut();
+        (ctx.sheet_idx, ctx.manual_calc || ctx.wb.calc_manual)
+    };
     // 单行 Ctrl+D（复制上一可见行）或单列 Ctrl+R（复制左侧一列）
     if (down && r2 == r1) || (!down && c2 == c1) {
         if down {
@@ -1272,11 +1287,12 @@ pub(crate) fn fill_cmd(host: &mut impl FillOpHost, down: bool) {
                     if policy.writes_cells() {
                         match src {
                             Some(cell) => {
-                                let after = policy
+                                let mut after = policy
                                     .transform_cell(&cell, |f| {
                                         formulas.translate(f, i64::from(r1 - src_row), 0)
                                     })
                                     .unwrap_or_default();
+                                settle_fill(sh.authored_input(r1, col).as_deref(), &mut after, manual);
                                 if after.is_blank() {
                                     if !sh.input_state(r1, col).is_spill_tail() {
                                         sh.remove(r1, col);
@@ -1481,7 +1497,7 @@ pub(crate) fn fill_cmd(host: &mut impl FillOpHost, down: bool) {
                                 .authored_input(row, src_col)
                                 .map(|c| c.into_owned());
                             let src_sid = before_sheet.style_of(row, src_col);
-                            let after = match src_opt {
+                            let mut after = match src_opt {
                                 Some(source) => {
                                     has_formula |= source.formula.is_some();
                                     policy
@@ -1493,6 +1509,7 @@ pub(crate) fn fill_cmd(host: &mut impl FillOpHost, down: bool) {
                             let before_state = before_sheet.input_state(row, c1);
                             let before_is_spill = before_state.is_spill_tail();
                             let before_cell = before_state.input.map(|c| c.into_owned());
+                            settle_fill(before_cell.as_ref(), &mut after, manual);
                             let before_style = before_sheet.style_of(row, c1);
                             let src_sid = if protected {
                                 styles.protected_format_id(before_style, src_sid, &mut prot_cache)
@@ -1686,9 +1703,10 @@ pub(crate) fn fill_cmd(host: &mut impl FillOpHost, down: bool) {
                     if policy.writes_cells() {
                         match src {
                             Some(cell) => {
-                                let after = policy
+                                let mut after = policy
                                     .transform_cell(&cell, |f| formulas.translate(f, 0, 1))
                                     .unwrap_or_default();
+                                settle_fill(sh.authored_input(row, c1).as_deref(), &mut after, manual);
                                 if after.is_blank() {
                                     if !sh.input_state(row, c1).is_spill_tail() {
                                         sh.remove(row, c1);
@@ -2074,7 +2092,7 @@ pub(crate) fn fill_cmd(host: &mut impl FillOpHost, down: bool) {
                             }
                             for row in vr1..=vr2 {
                                 if has_merges && !fill_anchor(sh, row, col) { continue; }
-                                let after = Cell {
+                                let mut after = Cell {
                                     value: source.value.clone(),
                                     formula: source.formula.as_deref().map(|f| {
                                         formulas.translate(f, i64::from(row - src_row), 0).into()
@@ -2083,6 +2101,7 @@ pub(crate) fn fill_cmd(host: &mut impl FillOpHost, down: bool) {
                                 let before_state = sh.input_state(row, col);
                                 let before_is_spill = before_state.is_spill_tail();
                                 let before_cell = before_state.input.map(|c| c.into_owned());
+                                settle_fill(before_cell.as_ref(), &mut after, manual);
                                 let before_style = sh.style_of(row, col);
                                 let src_sid = if protected {
                                     styles.protected_format_id(before_style, src_sid, &mut prot_cache)
@@ -2171,7 +2190,7 @@ pub(crate) fn fill_cmd(host: &mut impl FillOpHost, down: bool) {
                         }
                         for col in (c1 + 1)..=c2 {
                             if has_merges && !fill_anchor(sh, row, col) { continue; }
-                            let after = Cell {
+                            let mut after = Cell {
                                 value: source.value.clone(),
                                 formula: source.formula.as_deref().map(|f| {
                                     formulas.translate(f, 0, i64::from(col - c1)).into()
@@ -2180,6 +2199,7 @@ pub(crate) fn fill_cmd(host: &mut impl FillOpHost, down: bool) {
                             let before_state = sh.input_state(row, col);
                             let before_is_spill = before_state.is_spill_tail();
                             let before_cell = before_state.input.map(|c| c.into_owned());
+                            settle_fill(before_cell.as_ref(), &mut after, manual);
                             let before_style = sh.style_of(row, col);
                             let src_sid = if protected {
                                 styles.protected_format_id(before_style, src_sid, &mut prot_cache)
@@ -2434,7 +2454,7 @@ pub(crate) fn fill_cmd(host: &mut impl FillOpHost, down: bool) {
                 let before = before_state.input.map(|c| c.into_owned()).unwrap_or_default();
                 let was_dynamic = sh.is_declared_dynamic_formula(row, col);
                 let declared = sh.is_declared_dynamic_formula(sr, sc);
-                let after = match src_opt {
+                let mut after = match src_opt {
                     Some(source) => policy
                         .transform_cell(&source, |f| {
                             formulas.translate(f, i64::from(row - sr), i64::from(col - sc))
@@ -2442,6 +2462,7 @@ pub(crate) fn fill_cmd(host: &mut impl FillOpHost, down: bool) {
                         .unwrap_or_default(),
                     None => Cell::default(),
                 };
+                settle_fill(Some(&before), &mut after, manual);
                 let src_sid = if policy.writes_styles() && protected {
                     styles.protected_format_id(before_style, src_sid, &mut prot_cache)
                 } else {
@@ -4043,6 +4064,7 @@ pub(crate) fn fill_down(host: &mut impl FillOpHost) {
         let before_dv = carry_dv.then(|| ctx.wb.sheet(si).dv.clone());
         let before_rich = capture_rich_before_coords(ctx.wb.sheet(si), &keys);
         let txn = capture_sheet_txn(ctx.wb, si, &keys);
+        let manual = ctx.manual_calc || ctx.wb.calc_manual;
         let mut formulas = sheetcore::refs::FillFormulas::default();
         let protected = ctx.wb.sheet(si).protection.as_ref().is_some_and(|p| p.sheet);
         let mut prot_cache: HashMap<(bool, bool, u16), u16> = HashMap::new();
@@ -4061,11 +4083,12 @@ pub(crate) fn fill_down(host: &mut impl FillOpHost) {
                 if policy.writes_cells() {
                     match &src {
                         Some(cell) => {
-                            let next_cell = policy
+                            let mut next_cell = policy
                                 .transform_cell(cell, |f| {
                                     formulas.translate(f, i64::from(rr - src_row), 0)
                                 })
                                 .unwrap_or_default();
+                            settle_fill(sh.authored_input(rr, cc).as_deref(), &mut next_cell, manual);
                             if next_cell.is_blank() {
                                 if !sh.input_state(rr, cc).is_spill_tail() {
                                     sh.remove(rr, cc);

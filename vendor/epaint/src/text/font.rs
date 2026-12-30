@@ -334,6 +334,7 @@ impl FontImpl {
         width: usize,
         height: usize,
         offset_px: Vec2,
+        shrink: f32,
         write: impl FnOnce(&mut crate::FontImage, (usize, usize)),
     ) -> UvRect {
         if width == 0 || height == 0 {
@@ -341,7 +342,7 @@ impl FontImpl {
         }
         let mut atlas = self.atlas.lock();
         let spread = if self.synthetic_bold {
-            (self.em_size_dips * self.pixels_per_point / 24.0)
+            (self.em_size_dips * self.pixels_per_point * shrink / 24.0)
                 .min(atlas.image().width().saturating_sub(width) as f32)
         } else {
             0.0
@@ -352,9 +353,10 @@ impl FontImpl {
         if pad > 0 {
             image.embolden_glyph(pos, width, height, spread);
         }
+        let mask_pixels_per_point = self.pixels_per_point * shrink;
         UvRect {
-            offset: offset_px / self.pixels_per_point + self.y_offset_in_points * Vec2::Y,
-            size: vec2((width + pad) as f32, height as f32) / self.pixels_per_point,
+            offset: offset_px / mask_pixels_per_point + self.y_offset_in_points * Vec2::Y,
+            size: vec2((width + pad) as f32, height as f32) / mask_pixels_per_point,
             min: [pos.0 as u16, pos.1 as u16],
             max: [(pos.0 + width + pad) as u16, (pos.1 + height) as u16],
         }
@@ -374,7 +376,7 @@ impl FontImpl {
                     want_subpixel,
                 ) {
                     let uv_rect = rast.pixels.map(|pixels| self.cache_glyph_mask(
-                        rast.width, rast.height, vec2(rast.left as f32, rast.top as f32),
+                        rast.width, rast.height, vec2(rast.left as f32, rast.top as f32), 1.0,
                         |image, glyph_pos| {
                             match pixels {
                                 GlyphPixels::SubpixelRgb(rgb) => {
@@ -413,17 +415,29 @@ impl FontImpl {
 
         use ab_glyph::{Font as _, ScaleFont};
 
-        let glyph = glyph_id.with_scale_and_position(
-            self.scale_in_pixels as f32,
-            ab_glyph::Point { x: 0.0, y: 0.0 },
-        );
+        let outline = |scale: f32| {
+            let origin = ab_glyph::Point { x: 0.0, y: 0.0 };
+            self.ab_glyph_font.outline_glyph(glyph_id.with_scale_and_position(scale, origin))
+        };
+        let scale = self.scale_in_pixels as f32;
 
-        let uv_rect = self.ab_glyph_font.outline_glyph(glyph).map(|glyph| {
+        let uv_rect = outline(scale).map(|mut glyph| {
+            // Large text on a dense screen can need a mask wider than the atlas, and a few such
+            // masks fill it. Store a smaller one and let the quad enlarge it.
+            let limit = self.atlas.lock().image().width() as f32 / 4.0;
+            let bb = glyph.px_bounds();
+            let mut shrink = (limit / bb.width().max(bb.height())).min(1.0);
+            if shrink < 1.0 {
+                match outline(scale * shrink) {
+                    Some(small) => glyph = small,
+                    None => shrink = 1.0,
+                }
+            }
             let bb = glyph.px_bounds();
             let glyph_width = bb.width() as usize;
             let glyph_height = bb.height() as usize;
             self.cache_glyph_mask(
-                glyph_width, glyph_height, vec2(bb.min.x, bb.min.y),
+                glyph_width, glyph_height, vec2(bb.min.x, bb.min.y), shrink,
                 |image, glyph_pos| {
                     glyph.draw(|x, y, v| {
                         if 0.0 < v {

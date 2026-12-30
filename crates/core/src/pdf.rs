@@ -1,6 +1,6 @@
 //! 出版级矢量 PDF 1.7 生成器：
 //! - TrueType 单体字体 + **纯 Rust `.ttc` TrueType Collection 无损拆包器**（直接支持 Windows 微软雅黑 / 宋体 / Cambria 等系统字体集合）；
-//! - **多字体 Unicode 回退链**（`/F1` 常规、`/F2` 真粗体、`/F3` 系统 CJK 常规回退、`/F4` 系统 CJK 粗体回退）：
+//! - **多字体 Unicode 回退链**（`/F1` 常规、`/F2` 真粗体、`/F3` 系统 CJK 常规回退、`/F4` 系统 CJK 粗体回退、`/F5` 系统符号回退）：
 //!   生僻汉字、繁日韩、财务与统计符号自动无缝路由到系统全字库并按实有字形精准裁剪，彻底消除豆腐块；
 //! - 完整矢量路径原语：裁剪区（`W n`）、13 种 Excel 边框虚实线型（`d`）、半透明填充与水印（`ExtGState`）、
 //!   描边/填充多边形、斜体/旋转文本、PDF 文档元信息（`/Info`）与多工作表侧边栏书签目录（`/Outlines`）。
@@ -39,6 +39,7 @@ struct FontInner {
 #[derive(Clone)]
 pub struct Font {
     inner: Arc<FontInner>,
+    symbol_fallback: Option<Arc<Font>>,
     pub units_per_em: u16,
 }
 
@@ -259,6 +260,7 @@ impl Font {
 
         let cmap = parse_cmap(&data, cmap_off);
         Ok(Font {
+            symbol_fallback: None,
             inner: Arc::new(FontInner {
                 data,
                 cmap,
@@ -269,6 +271,16 @@ impl Font {
             }),
             units_per_em,
         })
+    }
+
+    /// 用作 PDF 主字体时，为所有常规和粗体字库都没有的货币符号提供后备。
+    /// 只关联当前副本，不改变缓存中的字体。
+    pub fn with_symbol_fallback(mut self, fallback: Option<Font>) -> Self {
+        self.symbol_fallback = fallback.map(|mut font| {
+            font.symbol_fallback = None;
+            Arc::new(font)
+        });
+        self
     }
 
     pub fn em_metrics(&self) -> (f32, f32) {
@@ -448,6 +460,7 @@ pub struct Page {
     used_bold: HashSet<u16>,
     used_fb: HashSet<u16>,
     used_fb_bold: HashSet<u16>,
+    used_symbols: HashSet<u16>,
     /// 本页使用的透明度状态（百分比 1..=99 -> 资源名 `/GSaXX`）
     alphas: BTreeMap<u8, f32>,
 }
@@ -613,6 +626,11 @@ fn pdf_utf16be_hex(s: &str) -> String {
     out
 }
 
+/// 内容流里出现 NaN 或 inf，阅读器会丢掉其后的整页内容。
+fn finite(coordinates: &[f32]) -> bool {
+    coordinates.iter().all(|v| v.is_finite())
+}
+
 impl Page {
     pub fn new(width: f32, height: f32) -> Self {
         Self {
@@ -624,6 +642,7 @@ impl Page {
             used_bold: HashSet::new(),
             used_fb: HashSet::new(),
             used_fb_bold: HashSet::new(),
+            used_symbols: HashSet::new(),
             alphas: BTreeMap::new(),
         }
     }
@@ -650,6 +669,7 @@ impl Page {
             "F2" => &mut self.used_bold,
             "F3" => &mut self.used_fb,
             "F4" => &mut self.used_fb_bold,
+            "F5" => &mut self.used_symbols,
             _ => &mut self.used,
         };
         note_glyphs(hex, set);
@@ -666,6 +686,8 @@ impl Page {
     }
 
     pub fn push_clip(&mut self, x: f32, y: f32, w: f32, h: f32) {
+        // 裁剪区必须成对出现，坐标无效时裁成空区域。
+        let [x, y, w, h] = if finite(&[x, y, w, h]) { [x, y, w, h] } else { [0.0; 4] };
         let _ = writeln!(self.ops, "q {x:.2} {y:.2} {w:.2} {h:.2} re W n");
     }
 
@@ -674,6 +696,9 @@ impl Page {
     }
 
     pub fn rect_fill(&mut self, x: f32, y: f32, w: f32, h: f32, rgb: [u8; 3]) {
+        if !finite(&[x, y, w, h]) {
+            return;
+        }
         let _ = writeln!(
             self.ops,
             "{:.3} {:.3} {:.3} rg {x:.2} {y:.2} {w:.2} {h:.2} re f",
@@ -684,6 +709,9 @@ impl Page {
     }
 
     pub fn rect_fill_alpha(&mut self, x: f32, y: f32, w: f32, h: f32, rgb: [u8; 3], alpha: f32) {
+        if !finite(&[x, y, w, h]) {
+            return;
+        }
         if let Some(k) = self.alpha_state(alpha) {
             let _ = writeln!(
                 self.ops,
@@ -698,6 +726,9 @@ impl Page {
     }
 
     pub fn line(&mut self, x1: f32, y1: f32, x2: f32, y2: f32, w: f32, rgb: [u8; 3]) {
+        if !finite(&[x1, y1, x2, y2, w]) {
+            return;
+        }
         let _ = writeln!(
             self.ops,
             "{:.3} {:.3} {:.3} RG {w:.2} w {x1:.2} {y1:.2} m {x2:.2} {y2:.2} l S",
@@ -718,7 +749,7 @@ impl Page {
         rgb: [u8; 3],
         dash: &[f32],
     ) {
-        if dash.is_empty() {
+        if dash.is_empty() || !finite(&[x1, y1, x2, y2, w]) {
             self.line(x1, y1, x2, y2, w, rgb);
             return;
         }
@@ -885,10 +916,14 @@ impl Page {
         rotation: f32,
         alpha: f32,
     ) {
+        if !finite(&[x, baseline, size, horizontal_scale, rotation]) {
+            return;
+        }
         let (face, set) = match slot {
             1 => ("F2", &mut self.used_bold),
             2 => ("F3", &mut self.used_fb),
             3 => ("F4", &mut self.used_fb_bold),
+            4 => ("F5", &mut self.used_symbols),
             _ => ("F1", &mut self.used),
         };
         for &g in gids {
@@ -946,6 +981,9 @@ impl Page {
     }
 
     pub fn image(&mut self, name: &str, x: f32, y: f32, w: f32, h: f32) {
+        if !finite(&[x, y, w, h]) {
+            return;
+        }
         let _ = writeln!(self.ops, "q {w:.2} 0 0 {h:.2} {x:.2} {y:.2} cm /{name} Do Q");
     }
 
@@ -981,6 +1019,9 @@ impl Page {
         flip_v: bool,
         orientation: u8,
     ) {
+        if !finite(&[x, y, w, h, rot_deg]) {
+            return;
+        }
         // Maps the unit square of the stored pixels onto that of the upright photo.
         let upright = match orientation {
             2 => "-1 0 0 1 1 0 cm ",
@@ -1060,7 +1101,7 @@ impl Page {
         fill: bool,
         alpha: f32,
     ) {
-        if pts.len() < 2 {
+        if pts.len() < 2 || !finite(&[lw]) || !pts.iter().all(|p| finite(&[p.0, p.1])) {
             return;
         }
         let gs = self.alpha_state(alpha);
@@ -1142,6 +1183,7 @@ pub struct Doc {
     bold: Option<Font>,
     fallback: Option<Font>,
     fallback_bold: Option<Font>,
+    symbols: Option<Font>,
     pub images: Vec<PdfImage>,
     image_baked_crop: HashMap<String, bool>,
     /// EXIF orientation of the photos that are stored turned.
@@ -1156,6 +1198,7 @@ pub struct Doc {
     finished_used_bold: HashSet<u16>,
     finished_used_fb: HashSet<u16>,
     finished_used_fb_bold: HashSet<u16>,
+    finished_used_symbols: HashSet<u16>,
     finished_alphas: BTreeMap<u8, f32>,
 }
 
@@ -1170,13 +1213,15 @@ pub struct PdfImage {
 }
 
 impl Doc {
-    pub fn new(font: Font) -> Self {
+    pub fn new(mut font: Font) -> Self {
+        let symbols = font.symbol_fallback.take().map(Arc::unwrap_or_clone);
         Self {
             pages: Vec::new(),
             font,
             bold: None,
             fallback: None,
             fallback_bold: None,
+            symbols,
             images: Vec::new(),
             image_baked_crop: HashMap::new(),
             image_orientations: HashMap::new(),
@@ -1190,6 +1235,7 @@ impl Doc {
             finished_used_bold: HashSet::new(),
             finished_used_fb: HashSet::new(),
             finished_used_fb_bold: HashSet::new(),
+            finished_used_symbols: HashSet::new(),
             finished_alphas: BTreeMap::new(),
         }
     }
@@ -1204,6 +1250,18 @@ impl Doc {
 
     pub fn set_fallback_bold_font(&mut self, font: Font) {
         self.fallback_bold = Some(font);
+    }
+
+    /// 所有字库都画不出的货币符号对应的 ISO 代码，以它代替，纸面上的金额才不会只剩数字。
+    /// 返回的函数不借用文档，排版可据此按代码的宽度计算。
+    pub(crate) fn missing_currency_code(
+        &self,
+    ) -> impl Fn(char) -> Option<&'static str> + Send + Sync + 'static {
+        let faces = [Some(self.font.clone()), self.fallback.clone(), self.symbols.clone()];
+        move |ch| {
+            crate::currency::unique_unicode_currency_char(ch)
+                .filter(|_| !faces.iter().flatten().any(|f| f.has_char(ch)))
+        }
     }
 
     pub fn set_metadata(
@@ -1270,12 +1328,26 @@ impl Doc {
         if text.is_empty() {
             return;
         }
+        let mut spelled = String::new();
+        let text = if text.is_ascii() {
+            text
+        } else {
+            let missing = self.missing_currency_code();
+            for ch in text.chars() {
+                match missing(ch) {
+                    Some(code) => spelled.push_str(code),
+                    None => spelled.push(ch),
+                }
+            }
+            &spelled
+        };
         let rad = rotation.to_radians();
         let (dx_u, dy_u) = (rad.cos(), rad.sin());
         let font = &self.font;
         let bold_f = self.bold.as_ref();
         let fb_f = self.fallback.as_ref();
         let fb_bold_f = self.fallback_bold.as_ref();
+        let symbols_f = self.symbols.as_ref();
         let page = self.pages.last_mut().expect("先 add_page");
         let run_gids = &mut self.run_gids;
         run_gids.clear();
@@ -1295,6 +1367,11 @@ impl Doc {
                 let (fg, fw) = fb.gid_and_width(ch, size);
                 if fg != 0 {
                     return Some((2u8, true, fg, fw));
+                }
+            }
+            for (slot, face) in [(4u8, symbols_f), (0u8, Some(font))] {
+                if let Some((g, w)) = face.map(|f| f.gid_and_width(ch, size)).filter(|h| h.0 != 0) {
+                    return Some((slot, true, g, w));
                 }
             }
             None
@@ -1325,15 +1402,15 @@ impl Doc {
                 let (g, w) = font.gid_and_width(ch, size);
                 if g != 0 {
                     (0u8, false, g, w)
-                } else if let Some(fb) = fb_f {
-                    let (fg, fw) = fb.gid_and_width(ch, size);
-                    if fg != 0 {
-                        (2u8, false, fg, fw)
-                    } else {
-                        (0u8, false, g, w)
-                    }
                 } else {
-                    (0u8, false, g, w)
+                    [(2u8, fb_f), (4u8, symbols_f)]
+                        .into_iter()
+                        .filter_map(|(slot, face)| {
+                            let (g, w) = face?.gid_and_width(ch, size);
+                            (g != 0).then_some((slot, false, g, w))
+                        })
+                        .next()
+                        .unwrap_or((0u8, false, g, w))
                 }
             }
         };
@@ -1460,6 +1537,8 @@ impl Doc {
             p.used_fb.shrink_to_fit();
             self.finished_used_fb_bold.extend(p.used_fb_bold.drain());
             p.used_fb_bold.shrink_to_fit();
+            self.finished_used_symbols.extend(p.used_symbols.drain());
+            p.used_symbols.shrink_to_fit();
             if !p.alphas.is_empty() {
                 for (k, v) in std::mem::take(&mut p.alphas) {
                     self.finished_alphas.insert(k, v);
@@ -1476,12 +1555,14 @@ impl Doc {
         let mut used_bold: HashSet<u16> = self.finished_used_bold.clone();
         let mut used_fb: HashSet<u16> = self.finished_used_fb.clone();
         let mut used_fb_bold: HashSet<u16> = self.finished_used_fb_bold.clone();
+        let mut used_symbols: HashSet<u16> = self.finished_used_symbols.clone();
         let mut all_alphas: BTreeMap<u8, f32> = self.finished_alphas.clone();
         for p in &self.pages {
             used.extend(p.used.iter().copied());
             used_bold.extend(p.used_bold.iter().copied());
             used_fb.extend(p.used_fb.iter().copied());
             used_fb_bold.extend(p.used_fb_bold.iter().copied());
+            used_symbols.extend(p.used_symbols.iter().copied());
             for (&k, &v) in &p.alphas {
                 all_alphas.insert(k, v);
             }
@@ -1496,6 +1577,7 @@ impl Doc {
         let emit_bold = self.bold.is_some() && !used_bold.is_empty();
         let emit_fb = self.fallback.is_some() && !used_fb.is_empty();
         let emit_fb_bold = self.fallback_bold.is_some() && !used_fb_bold.is_empty();
+        let emit_symbols = self.symbols.is_some() && !used_symbols.is_empty();
 
         let file = std::fs::File::create(path)?;
         let mut w = CountingWriter::new(std::io::BufWriter::with_capacity(256 * 1024, file));
@@ -1540,6 +1622,7 @@ impl Doc {
         // bold_base.. F2 (5 objs if emit_bold),
         // fb_base.. F3 (5 objs if emit_fb),
         // fb_bold_base.. F4 (5 objs if emit_fb_bold),
+        // symbols_base.. F5 (5 objs if emit_symbols),
         // gs_base.. ExtGState (1 per alpha key),
         // outlines_base.. Outlines (1 root + N items if bookmarks non-empty),
         // info_id Info dict
@@ -1558,7 +1641,8 @@ impl Doc {
         let bold_base = image_base + self.images.len();
         let fb_base = bold_base + if emit_bold { 5 } else { 0 };
         let fb_bold_base = fb_base + if emit_fb { 5 } else { 0 };
-        let gs_base = fb_bold_base + if emit_fb_bold { 5 } else { 0 };
+        let symbols_base = fb_bold_base + if emit_fb_bold { 5 } else { 0 };
+        let gs_base = symbols_base + if emit_symbols { 5 } else { 0 };
         let gs_keys: Vec<u8> = all_alphas.keys().copied().collect();
         let outlines_base = gs_base + gs_keys.len();
         let valid_bms: Vec<&Bookmark> = self
@@ -1700,6 +1784,9 @@ impl Doc {
         }
         if emit_fb_bold {
             let _ = write!(fonts_res, " /F4 {fb_bold_base} 0 R");
+        }
+        if emit_symbols {
+            let _ = write!(fonts_res, " /F5 {symbols_base} 0 R");
         }
         fonts_res.push_str(" >>");
 
@@ -1856,6 +1943,23 @@ impl Doc {
                 fbb,
                 &used_fb_bold,
                 fbb_slice,
+            )?;
+        }
+
+        // F5 Symbols
+        if emit_symbols && let Some(sym) = &self.symbols {
+            let bytes: &[u8] = &sym.inner.data;
+            let sub = crate::font_subset::subset(bytes, &used_symbols)
+                .filter(|v| v.len() < bytes.len());
+            emit_font_objs(
+                &mut w,
+                &mut offsets,
+                symbols_base,
+                "EmbeddedSymbols",
+                80,
+                sym,
+                &used_symbols,
+                sub.as_deref().unwrap_or(bytes),
             )?;
         }
 

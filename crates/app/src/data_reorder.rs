@@ -1033,13 +1033,22 @@ impl Operation {
         }
     }
 
+    #[cfg(test)]
     fn plan(
         &self,
         sheet: &Sheet,
         index: usize,
         rect: Rect,
     ) -> Result<data_tools::RowChanges, String> {
-        self.plan_data(sheet, index, self.row_data_rect(sheet, rect, false))
+        self.plan_data(sheet, index, self.row_data_rect(sheet, rect, false), &Default::default())
+    }
+
+    /// Pictures are part of what makes two rows equal.
+    fn compared_pictures(&self, book: &sheetcore::Workbook, index: usize, rect: Rect) -> data_tools::RowPictures {
+        match self {
+            Self::Dedup { cols, .. } => data_tools::RowPictures::read(book, index, rect, cols),
+            _ => Default::default(),
+        }
     }
 
     fn plan_data(
@@ -1047,6 +1056,7 @@ impl Operation {
         sheet: &Sheet,
         index: usize,
         rect: Rect,
+        pictures: &data_tools::RowPictures,
     ) -> Result<data_tools::RowChanges, String> {
         let (r1, c1, r2, c2) = rect;
         match self {
@@ -1081,8 +1091,8 @@ impl Operation {
             }
             Self::Dedup { cols, header, .. } => {
                 sort_filter::validate_sort_region(sheet, rect)?;
-                Ok(data_tools::plan_remove_duplicates(
-                    sheet, index, rect, cols, *header,
+                Ok(data_tools::plan_remove_duplicates_with_pictures(
+                    sheet, index, rect, cols, *header, pictures,
                 ))
             }
         }
@@ -1642,7 +1652,9 @@ impl SheetApp {
         }
         let area = u64::from(rect.2 - rect.0 + 1) * u64::from(rect.3 - rect.1 + 1);
         if area <= ASYNC_REORDER_CELLS {
-            let changes = operation.plan(sheet, self.sheet_idx, rect);
+            let data_rect = operation.row_data_rect(sheet, rect, false);
+            let pictures = operation.compared_pictures(&self.wb, self.sheet_idx, rect);
+            let changes = operation.plan_data(sheet, self.sheet_idx, data_rect, &pictures);
             if shared {
                 let changes = match changes {
                     Ok(changes) => changes,
@@ -1685,11 +1697,17 @@ impl SheetApp {
         let worker_op = op.clone();
         let room_stamp = shared.then(|| self.room_reorder_stamp());
         let room_base = shared.then(|| self.wb.clone());
+        let picture_book = (matches!(*op, Operation::Dedup { .. })
+            && data_tools::RowPictures::possible(&self.wb, index))
+        .then(|| self.wb.clone());
         crate::bg_gate::spawn_named("cellan-data-reorder", move || {
             let selected = rect;
             let result = (|| {
                 let mut prepared = snapshot.clone();
                 let rect = worker_op.row_data_rect(&snapshot, rect, declared_header);
+                let pictures = picture_book
+                    .map(|book| worker_op.compared_pictures(&book, index, rect))
+                    .unwrap_or_default();
                 let sort = match worker_op.as_ref() {
                     Operation::Rows { col, asc, .. } => {
                         data_tools::CompactSort::plan(&snapshot, index, rect, *col, *asc, false)?
@@ -1722,12 +1740,13 @@ impl SheetApp {
                     Operation::Dedup { cols, header, .. } => {
                         sort_filter::validate_sort_region(&snapshot, rect)?;
                         if shared {
-                            let rep = data_tools::remove_duplicates_with_sample(
+                            let rep = data_tools::remove_duplicates_with_pictures(
                                 &mut prepared,
                                 index,
                                 rect,
                                 cols,
                                 *header,
+                                &pictures,
                                 0,
                             );
                             return Ok((
@@ -1739,12 +1758,13 @@ impl SheetApp {
                                 },
                             ));
                         }
-                        let rep = data_tools::remove_duplicates_with_sample(
+                        let rep = data_tools::remove_duplicates_with_pictures(
                             &mut prepared,
                             index,
                             rect,
                             cols,
                             *header,
+                            &pictures,
                             sheetcore::revision::MAX_CELLS,
                         );
                         let batch = (rep.changed_cells > 0 || rep.notes_changed)
@@ -1809,7 +1829,7 @@ impl SheetApp {
                         },
                     ));
                 }
-                let changes = worker_op.plan_data(&snapshot, index, rect)?;
+                let changes = worker_op.plan_data(&snapshot, index, rect, &pictures)?;
                 changes.apply(&mut prepared);
                 Ok((snapshot, prepared, PreparedChanges::Cells(changes)))
             })();

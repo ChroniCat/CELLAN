@@ -279,7 +279,17 @@ impl ObjectDraft<sheetcore::textbox::TextBox> {
                 })+
             };
         }
-        fields!(text, size, bold, italic, underline, wrap, align, v_align, fill, line);
+        // Typed text takes the place of the link that supplied the text.
+        if draft.text != base.text && (live.textlink != base.textlink || !live.textlink.is_empty()) {
+            if live.textlink != base.textlink {
+                return None;
+            }
+            next.text = draft.text.clone();
+            next.textlink.clear();
+        } else if live.textlink.is_empty() {
+            fields!(text);
+        }
+        fields!(size, bold, italic, underline, wrap, align, v_align, fill, line);
         if base.kind != draft.kind {
             fields!(kind, adj1, adj2, head_arrow, tail_arrow, rot_deg, imported_guides);
         }
@@ -648,8 +658,12 @@ impl SheetApp {
             });
             if let Some(ni) = survived {
                 if let Some((edit_idx, _, before_snap)) = self.interaction.tb_inline_edit.as_mut() {
+                    let opened = before_snap.get(*edit_idx).map(|t| t.text.clone());
                     *edit_idx = ni;
                     *before_snap = self.wb.sheet(si).textboxes.clone();
+                    if let (Some(text), Some(t)) = (opened, before_snap.get_mut(ni)) {
+                        t.text = text;
+                    }
                 }
             } else {
                 self.interaction.tb_inline_edit = None;
@@ -1114,11 +1128,8 @@ impl SheetApp {
             self.status = "无法解析图片尺寸".into();
             return;
         };
-        let (ar, ac) = {
-            let sh = self.wb.sheet(self.sheet_idx);
-            let (r1, c1, _, _) = pic.bounding_cells_on_sheet(sh);
-            (r1, c1)
-        };
+        // The cell the turned picture is seen in, as for embedding.
+        let (ar, ac, _, _) = pic.shown_cells(self.wb.sheet(self.sheet_idx));
         let slot = self.merge_rect_at(ar, ac).unwrap_or((ar, ac, ar, ac));
         let fitted = {
             let sh = self.wb.sheet(self.sheet_idx);
@@ -1131,9 +1142,24 @@ impl SheetApp {
             let slot_y0 = rows.pos(slot.0);
             let slot_x1 = cols.pos(slot.3) + cols.size(slot.3).max(1.0);
             let slot_y1 = rows.pos(slot.2) + rows.size(slot.2).max(1.0);
-            let (x0, y0, x1, y1) = contain_box_in_slot(slot_x0, slot_y0, slot_x1, slot_y1, w, h);
+            let [left, top, right, bottom] = pic.crop;
+            let w = (w as f32 * (1.0 - left - right)).max(1.0);
+            let h = (h as f32 * (1.0 - top - bottom)).max(1.0);
+            let (sin, cos) = pic.rot_deg.to_radians().sin_cos();
+            let (sin, cos) = (sin.abs(), cos.abs());
+            // The turned box has to fit, while the stored frame is the box before the turn.
+            let (turned_w, turned_h) = (w * cos + h * sin, w * sin + h * cos);
+            let (x0, y0, x1, y1) = contain_box_in_slot(
+                slot_x0, slot_y0, slot_x1, slot_y1,
+                turned_w.round() as u32, turned_h.round() as u32,
+            );
+            let (cx, cy) = ((x0 + x1) * 0.5, (y0 + y1) * 0.5);
+            // No frame starts before the first row or column. Moving it there would take the
+            // picture out of its cell, so it gets smaller instead.
+            let scale = ((x1 - x0) / turned_w).min(2.0 * cx / w).min(2.0 * cy / h);
+            let (half_w, half_h) = (w * scale * 0.5, h * scale * 0.5);
             let mut next = pic.clone();
-            next.set_bounds_px(&cols, &rows, x0, y0, x1, y1);
+            next.set_bounds_px(&cols, &rows, cx - half_w, cy - half_h, cx + half_w, cy + half_h);
             next
         };
         let before = self.wb.sheet(self.sheet_idx).pictures.clone();
@@ -1436,10 +1462,8 @@ impl SheetApp {
                 let _ = cb.set_image(img);
             }
         }
+        self.start_canvas_object_clip();
         self.clipboard.pic_clip_obj = Some(pic);
-        self.clipboard.tb_clip_objs.clear();
-        self.clipboard.chart_clip_obj = None;
-        self.clear_internal_clip();
         self.status = "已复制图片（Ctrl+V 可粘贴到当前单元格）".into();
         true
     }
@@ -2188,27 +2212,36 @@ impl SheetApp {
         if !self.object_edit_allowed("编辑形状文字") {
             return;
         }
-        let tbs = self.wb.sheet(self.sheet_idx).textboxes.clone();
-        let Some(tb) = tbs.get(idx) else {
+        let mut tbs = self.wb.sheet(self.sheet_idx).textboxes.clone();
+        let Some(tb) = tbs.get_mut(idx) else {
             return;
         };
         if !tb.capabilities().supports_text {
             self.status = "线条对象不支持文字，可点击「设置格式」调整线型与箭头".into();
             return;
         }
+        // A linked shape is edited from what it shows. The snapshot keeps that text, so the
+        // commit can tell whether anything was typed.
+        tb.text = tb.shown_text(&self.wb, self.sheet_idx).into_owned();
+        let text = tb.text.clone();
         self.tb_select_single(Some(idx));
-        self.interaction.tb_inline_edit = Some((idx, tb.text.clone(), tbs));
+        self.interaction.tb_inline_edit = Some((idx, text, tbs));
     }
 
     /// 提交原地文字编辑并入撤销栈。
     pub(crate) fn tb_commit_inline_edit(&mut self) {
+        let typed = self.has_shape_text_draft();
         let Some((idx, draft, _)) = self.interaction.tb_inline_edit.take() else {
             return;
         };
         let before = self.wb.sheet(self.sheet_idx).textboxes.clone();
         let mut after = before.clone();
         if let Some(tb) = after.get_mut(idx) {
+            if !typed && !tb.textlink.is_empty() {
+                return;
+            }
             tb.text = draft;
+            tb.textlink.clear();
         }
         self.tb_commit_shapes_vec("编辑形状文字", before, after, Some("已更新形状文字".into()));
     }
@@ -2216,12 +2249,11 @@ impl SheetApp {
     /// Shape text typed on the canvas but not applied yet. The workbook, its dirty flag and
     /// its version do not show it, so anything that would drop the editor must ask here.
     pub(crate) fn has_shape_text_draft(&self) -> bool {
-        self.interaction.tb_inline_edit.as_ref().is_some_and(|(idx, draft, _)| {
-            self.wb
-                .sheet(self.sheet_idx)
-                .textboxes
-                .get(*idx)
-                .is_none_or(|tb| tb.text != *draft)
+        self.interaction.tb_inline_edit.as_ref().is_some_and(|(idx, draft, opened)| {
+            let live = self.wb.sheet(self.sheet_idx).textboxes.get(*idx);
+            let linked = live.is_some_and(|tb| !tb.textlink.is_empty());
+            let base = if linked { opened.get(*idx) } else { live };
+            base.is_none_or(|tb| tb.text != *draft)
         })
     }
 
@@ -2238,7 +2270,9 @@ impl SheetApp {
         if let Some(tb) = self.wb.sheet(self.sheet_idx).textboxes.get(idx)
             && tb.capabilities().supports_text
         {
-            self.dialogs.collab_chart_app.tb_dlg = Some(ObjectDraft::new(idx, tb.clone()));
+            let mut draft = tb.clone();
+            draft.text = tb.shown_text(&self.wb, self.sheet_idx).into_owned();
+            self.dialogs.collab_chart_app.tb_dlg = Some(ObjectDraft::new(idx, draft));
         }
     }
 
@@ -2809,16 +2843,76 @@ impl SheetApp {
         if cut && !self.tb_delete_selected() {
             return false;
         }
+        self.start_canvas_object_clip();
         self.clipboard.tb_clip_objs = objs;
-        self.clipboard.pic_clip_obj = None;
-        self.clipboard.chart_clip_obj = None;
-        self.clear_internal_clip();
         if cut {
             if self.net.is_none() {
                 self.status = crate::i18n::pick("已剪切形状（Ctrl+V 可粘贴到任意工作表）", "Shape cut. Paste with Ctrl+V.").into();
             }
         } else {
             self.status = "已复制形状（Ctrl+V 可粘贴到任意工作表）".into();
+        }
+        true
+    }
+
+    /// A copied picture, shape or chart replaces whatever was copied inside the app before.
+    pub(crate) fn start_canvas_object_clip(&mut self) {
+        self.clipboard.pic_clip_obj = None;
+        self.clipboard.tb_clip_objs.clear();
+        self.clipboard.chart_clip_obj = None;
+        self.clipboard.clip_pic = None;
+        self.clear_internal_clip();
+        self.clipboard.clip_seq = crate::current_os_clipboard_seq();
+        self.clipboard.clip_seq_pending_sync = false;
+    }
+
+    /// Whether the last thing copied is a picture, shape or chart of this app. Shapes and charts
+    /// are not on the system clipboard, which may still hold the text of an earlier copy.
+    pub(crate) fn has_canvas_object_clip(&self) -> bool {
+        // Handing out cells copied earlier moves the sequence number as well.
+        let still_owner = self.clipboard.clipboard_owner.as_ref().is_some_and(|owner| owner.is_current());
+        self.clipboard.clip.is_none()
+            && (self.clipboard.chart_clip_obj.is_some()
+                || !self.clipboard.tb_clip_objs.is_empty()
+                || self.clipboard.pic_clip_obj.is_some())
+            && (still_owner || !self.clipboard_seq_changed_now(crate::current_os_clipboard_seq()))
+    }
+
+    /// The paste command of every key, menu and button.
+    pub(crate) fn paste_clipboard(&mut self, values_only: bool, text: Option<String>) {
+        if !self.finish_edit_for_selection_command() {
+            return;
+        }
+        if values_only || !self.has_canvas_object_clip() || !self.paste_canvas_object() {
+            self.clip_paste(values_only, text);
+        }
+    }
+
+    fn paste_canvas_object(&mut self) -> bool {
+        if self.paste_chart_clipboard() || self.tb_paste_clipboard() {
+            return true;
+        }
+        let Some(mut pic) = self.clipboard.pic_clip_obj.clone() else {
+            return false;
+        };
+        if self.object_edit_allowed("粘贴图片") {
+            let dr = pic.rect.2.saturating_sub(pic.rect.0).max(2);
+            let dc = pic.rect.3.saturating_sub(pic.rect.1).max(2);
+            let (r, c) = self.sel;
+            pic.rect = (r, c, r.saturating_add(dr), c.saturating_add(dc));
+            let before = self.wb.sheet(self.sheet_idx).pictures.clone();
+            pic.name = format!("图片 {}", before.len() + 1);
+            let mut after = before.clone();
+            after.push(pic);
+            if self.net.is_some() {
+                self.submit_pictures_patch_in_room("粘贴图片", after, Vec::new());
+                return true;
+            }
+            let new_idx = after.len() - 1;
+            self.wb.preview_sheet_pictures(self.sheet_idx, after);
+            self.set_canvas_focus(crate::app_state::CanvasFocus::Picture(new_idx));
+            self.pic_commit("粘贴图片", before);
+            self.status = "已粘贴图片（可撤销）".into();
         }
         true
     }
@@ -3156,6 +3250,8 @@ impl SheetApp {
             (w, h)
         };
         let multi_count = self.tb_selected_indices().len();
+        let shown = tb_draft.shown_text(&self.wb, self.sheet_idx).into_owned();
+        let stored = std::mem::replace(&mut tb_draft.text, shown.clone());
         let out = crate::shape_ui::draw_shape_studio_panel(
             ctx,
             &mut tb_draft,
@@ -3163,6 +3259,11 @@ impl SheetApp {
             &mut self.dialogs.collab_chart_app.shape_studio_tab,
             multi_count,
         );
+        if tb_draft.text == shown {
+            tb_draft.text = stored;
+        } else {
+            tb_draft.textlink.clear();
+        }
         if out.close_requested {
             self.close_non_ai_sidebar(RightSidebarSlot::ShapeStudio, CloseReason::UserDismiss);
             return;

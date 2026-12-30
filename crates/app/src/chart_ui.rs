@@ -2392,10 +2392,9 @@ impl SheetApp {
         }
         let src_sheet_name = sh.name.clone();
         ch.qualify_unqualified_refs_with_sheet(&src_sheet_name);
-        self.clipboard.chart_clip_obj = Some(Box::new((self.doc_uid, sh.identity(), src_sheet_name, ch, cut)));
-        self.clipboard.pic_clip_obj = None;
-        self.clipboard.tb_clip_objs.clear();
-        self.clear_internal_clip();
+        let sheet = sh.identity();
+        self.start_canvas_object_clip();
+        self.clipboard.chart_clip_obj = Some(Box::new((self.doc_uid, sheet, src_sheet_name, ch, cut)));
         self.status = if cut {
             pick("已选中待移动图表，请在本工作簿内粘贴。原图保留到移动成功",
                 "Paste in this workbook to move the chart. The original stays until then.")

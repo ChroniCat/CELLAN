@@ -223,7 +223,13 @@ impl PictureOrigin {
             u32::try_from(w).unwrap_or(u32::MAX),
             u32::try_from(h).unwrap_or(u32::MAX),
         );
-        let scale = f64::from(x1 - x0) * EMU_PER_PX / w.max(1) as f64;
+        // The frame before the turn may be larger than the cell, but cannot start before the sheet.
+        let room = |start: f64, a: f32, b: f32, side: i64| {
+            2.0 * (start + f64::from(a + b) / 2.0) * EMU_PER_PX / side.max(1) as f64
+        };
+        let scale = (f64::from(x1 - x0) * EMU_PER_PX / w.max(1) as f64)
+            .min(room(sheet.cols.start_position(c1), x0, x1, self.width_emu))
+            .min(room(sheet.rows.start_position(r1), y0, y1, self.height_emu));
         let side = |v: i64| ((v as f64 * scale).round() as i64).max(MIN_PICTURE_EMU);
         let (width_emu, height_emu) = (side(self.width_emu), side(self.height_emu));
         Self {

@@ -13,6 +13,8 @@ mod move_refs;
 #[path = "undo_room_links.rs"]
 mod room_links;
 pub use room_links::CarriedRoomStep;
+#[path = "undo_room_runs.rs"]
+mod room_runs;
 pub use move_refs::{MoveReferences, PasteResults, ReportMove, has_row_gaps};
 #[path = "undo_structural_history.rs"]
 pub(crate) mod structural_history;

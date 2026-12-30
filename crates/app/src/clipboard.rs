@@ -68,24 +68,45 @@ pub(crate) struct CopyOutline {
     pub(super) native: Option<Box<sheetcore::transfer::CopiedNative>>,
 }
 
-/// The eager cell matrix has the values and style IDs but no geometry.
-/// Keep only the geometry visible in a picture (at most 60 by 30), and
-/// share the original format table until either side changes.
+/// The eager matrix holds cell values and style IDs but no geometry. Store visible
+/// matrix indices and sizes plus one extra entry so a too-large picture can be refused.
 pub(super) struct PictureLayout {
-    pub(super) rows: Vec<(f32, bool)>,
-    pub(super) cols: Vec<(f32, bool)>,
+    pub(super) rows: Vec<(u32, f32)>,
+    pub(super) cols: Vec<(u32, f32)>,
     pub(super) styles: sheetcore::style::StyleTable,
     pub(super) dates: sheetcore::model::DateSystem,
 }
 
+pub(super) fn picture_lines(
+    selected: Option<&[u32]>,
+    all: std::ops::RangeInclusive<u32>,
+) -> Box<dyn Iterator<Item = u32> + '_> {
+    match selected {
+        Some(lines) => Box::new(lines.iter().copied()),
+        None => Box::new(all),
+    }
+}
+
 impl PictureLayout {
-    fn capture(wb: &Workbook, si: usize, (r1,c1,r2,c2): (u32,u32,u32,u32)) -> Self {
+    fn capture(
+        wb: &Workbook,
+        si: usize,
+        (r1, c1, r2, c2): (u32, u32, u32, u32),
+        rows: Option<&[u32]>,
+        cols: Option<&[u32]>,
+    ) -> Self {
+        use crate::wps_menus::{PICTURE_COLS, PICTURE_ROWS};
         let sh = wb.sheet(si);
         Self {
-            rows: (r1..=r2).take(60).map(|r| (
-                sh.rows.size(r), sh.hidden_rows.contains(&r) || sh.hidden_rows_user.contains(&r),
-            )).collect(),
-            cols: (c1..=c2).take(30).map(|c| (sh.cols.size(c), sh.hidden_cols.contains(&c))).collect(),
+            rows: picture_lines(rows, r1..=r2).enumerate().filter_map(|(i, r)| {
+                let height = sh.rows.size(r);
+                (height > 0.5 && !sh.hidden_rows.contains(&r) && !sh.hidden_rows_user.contains(&r))
+                    .then_some((i as u32, height))
+            }).take(PICTURE_ROWS + 1).collect(),
+            cols: picture_lines(cols, c1..=c2).enumerate().filter_map(|(i, c)| {
+                let width = sh.cols.size(c);
+                (width > 0.5 && !sh.hidden_cols.contains(&c)).then_some((i as u32, width))
+            }).take(PICTURE_COLS + 1).collect(),
             styles: wb.styles.clone(),
             dates: wb.date_system,
         }
@@ -1422,6 +1443,10 @@ impl SheetApp {
     }
 
     pub(crate) fn has_pasteable_clip(&self) -> bool {
+        self.has_canvas_object_clip() || self.has_pasteable_cells()
+    }
+
+    pub(crate) fn has_pasteable_cells(&self) -> bool {
         self.clipboard.clip.is_some()
             || self.clipboard.clip_pic.is_some()
             || crate::office_clipboard::has_pasteable()

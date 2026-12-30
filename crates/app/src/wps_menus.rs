@@ -1675,30 +1675,36 @@ fn selection_image_limit_message() -> String {
     ).into()
 }
 
-fn render_sheet_rect_to_rgba(wb: &Workbook, si: usize, rect: (u32, u32, u32, u32)) -> Option<(u32, u32, Vec<u8>)> {
-    let (r1, c1, mut r2, mut c2) = (
-        rect.0.min(rect.2),
-        rect.1.min(rect.3),
-        rect.0.max(rect.2),
-        rect.1.max(rect.3),
-    );
-    // 避免超大图导致 OOM：最多截取 60 行 × 30 列
-    r2 = r2.min(r1 + 59);
-    c2 = c2.min(c1 + 29);
-    render_sheet_lines_to_rgba(wb, si, (r1..=r2).collect(), (c1..=c2).collect())
+/// A selection picture holds this many visible rows and columns. A larger one is refused, as a
+/// picture without its last rows would pass for the whole selection.
+pub(super) const PICTURE_ROWS: usize = 60;
+pub(super) const PICTURE_COLS: usize = 30;
+
+type SelectionImage = Result<(u32, u32, Vec<u8>), String>;
+
+fn render_sheet_rect_to_rgba(wb: &Workbook, si: usize, rect: (u32, u32, u32, u32)) -> SelectionImage {
+    render_sheet_lines_to_rgba(
+        wb,
+        si,
+        rect.0.min(rect.2)..=rect.0.max(rect.2),
+        rect.1.min(rect.3)..=rect.1.max(rect.3),
+    )
 }
 
 /// `rows` and `cols` are absolute and may have gaps (several copied areas).
 fn render_sheet_lines_to_rgba(
-    wb: &Workbook, si: usize, rows: Vec<u32>, cols: Vec<u32>,
-) -> Option<(u32, u32, Vec<u8>)> {
+    wb: &Workbook,
+    si: usize,
+    rows: impl IntoIterator<Item = u32>,
+    cols: impl IntoIterator<Item = u32>,
+) -> SelectionImage {
     let sh = wb.sheet(si);
-    let rows = picture_axis(rows.into_iter().take(60), 12., |r| {
+    let rows = picture_axis(rows, PICTURE_ROWS, 12., |r| {
         (sh.rows.size(r), sh.hidden_rows.contains(&r) || sh.hidden_rows_user.contains(&r))
-    });
-    let cols = picture_axis(cols.into_iter().take(30), 16., |c| {
+    })?;
+    let cols = picture_axis(cols, PICTURE_COLS, 16., |c| {
         (sh.cols.size(c), sh.hidden_cols.contains(&c))
-    });
+    })?;
     render_picture_grid(
         rows, cols, &wb.styles, wb.date_system, &sh.merges,
         |r, c| sh.get(r, c), |r, c| sh.style_of(r, c),
@@ -1712,26 +1718,57 @@ struct PictureAxis {
 }
 
 fn picture_axis(
-    indices: impl Iterator<Item = u32>,
+    indices: impl IntoIterator<Item = u32>,
+    most: usize,
     minimum: f32,
     layout: impl Fn(u32) -> (f32, bool),
-) -> PictureAxis {
-    let mut indices = indices.peekable();
+) -> Result<PictureAxis, String> {
+    let mut indices = indices.into_iter().peekable();
     let first = indices.peek().copied().unwrap_or(0);
-    let (mut visible, mut sizes): (Vec<_>, Vec<_>) = indices.filter_map(|i| {
+    let visible = indices.filter_map(|i| {
         let (size, hidden) = layout(i);
-        (!hidden && size > 0.5).then(|| (i, size.max(minimum)))
-    }).unzip();
+        (!hidden && size > 0.5).then_some((i, size))
+    });
+    visible_picture_axis(first, visible, most, minimum)
+}
+
+fn visible_picture_axis(
+    first: u32,
+    lines: impl Iterator<Item = (u32, f32)>,
+    most: usize,
+    minimum: f32,
+) -> Result<PictureAxis, String> {
+    let (visible, sizes): (Vec<_>, Vec<_>) = lines.take(most + 1)
+        .map(|(i, size)| (i, size.max(minimum))).unzip();
     if visible.is_empty() {
-        visible.push(first);
-        sizes.push(layout(first).0.max(minimum));
+        return Err(crate::i18n::pick("选区内没有可见单元格", "The selection has no visible cells").into());
     }
-    PictureAxis { first, visible, sizes }
+    if visible.len() > most {
+        return Err(if crate::i18n::is_en() {
+            format!("A picture holds up to {PICTURE_ROWS} visible rows and {PICTURE_COLS} visible columns. Select a smaller range.")
+        } else {
+            format!("一张图片最多放 {PICTURE_ROWS} 行、{PICTURE_COLS} 列可见单元格，请缩小选区")
+        });
+    }
+    Ok(PictureAxis { first, visible, sizes })
 }
 
 // Read the original sheet or the copied cell matrix directly. Neither
 // rendering path constructs a second workbook or writes cells.
 fn render_picture_grid<'a>(
+    rows: PictureAxis,
+    cols: PictureAxis,
+    styles: &sheetcore::style::StyleTable,
+    dates: sheetcore::model::DateSystem,
+    merges: &[(u32, u32, u32, u32)],
+    cell_at: impl Fn(u32, u32) -> Option<std::borrow::Cow<'a, Cell>>,
+    style_at: impl Fn(u32, u32) -> u16,
+) -> SelectionImage {
+    draw_picture_grid(rows, cols, styles, dates, merges, cell_at, style_at)
+        .ok_or_else(selection_image_limit_message)
+}
+
+fn draw_picture_grid<'a>(
     rows: PictureAxis,
     cols: PictureAxis,
     styles: &sheetcore::style::StyleTable,
@@ -1787,8 +1824,13 @@ fn render_picture_grid<'a>(
         ys.push(cur_y);
     }
 
-    let col_pos = |c: u32| -> Option<usize> { cols.binary_search(&c).ok() };
-    let row_pos = |r: u32| -> Option<usize> { rows.binary_search(&r).ok() };
+    // The first visible line at or after `line`.
+    let position = |list: &[u32], line: u32| {
+        let i = list.partition_point(|&visible| visible < line);
+        (i < list.len()).then_some(i)
+    };
+    let col_pos = |c: u32| position(&cols, c);
+    let row_pos = |r: u32| position(&rows, r);
 
     // 1. 浅灰网格线（底图）
     let grid_col = [226u8, 232, 240];
@@ -1814,8 +1856,8 @@ fn render_picture_grid<'a>(
     }
     for &(mr1, mc1, mr2, mc2) in merges {
         let (Some(ri1), Some(ci1)) = (row_pos(mr1.max(r1)), col_pos(mc1.max(c1))) else { continue };
-        let ri2 = rows.iter().rposition(|&r| r <= mr2).unwrap_or(ri1);
-        let ci2 = cols.iter().rposition(|&c| c <= mc2).unwrap_or(ci1);
+        let Some(ri2) = rows.iter().rposition(|&r| r <= mr2) else { continue };
+        let Some(ci2) = cols.iter().rposition(|&c| c <= mc2) else { continue };
         if ri2 < ri1 || ci2 < ci1 {
             continue;
         }
@@ -1840,7 +1882,10 @@ fn render_picture_grid<'a>(
     for (ri, &r) in rows.iter().enumerate() {
         for (ci, &c) in cols.iter().enumerate() {
             let (box_x0, box_y0, box_x1, box_y1, src_r, src_c) = if let Some((mr1, mc1, mr2, mc2)) = merge_of(r, c) {
-                if r != mr1 || c != mc1 {
+                // The text sits on the first visible part, as on the sheet, when a filter or the
+                // selection leaves out the first row.
+                let covered = |list: &[u32], i: usize, first: u32| i > 0 && list[i - 1] >= first;
+                if covered(&rows, ri, mr1) || covered(&cols, ci, mc1) {
                     continue;
                 }
                 let ri2 = rows.iter().rposition(|&rr| rr <= mr2).unwrap_or(ri);
@@ -1892,7 +1937,7 @@ fn render_picture_grid<'a>(
                 box_x1 - 1.0,
                 box_y1 - 1.0,
             ];
-            let rgb = st.color;
+            let rgb = sheetcore::style::format_color(&cell.value, &st.format).unwrap_or(st.color);
             for ch in text.chars() {
                 let (face, gid) = pick_face(ch, st.bold, &sans, &sans_b, &latin, &latin_b);
                 let px_scale = font_px / face.units_per_em().max(1) as f32;
@@ -1973,22 +2018,25 @@ fn cf_time_period_label(p: sheetcore::cf::TimePeriod) -> &'static str {
 }
 
 impl SheetApp {
-    pub(crate) fn render_range_to_rgba(&self, si: usize, rect: (u32, u32, u32, u32)) -> Option<(u32, u32, Vec<u8>)> {
+    pub(crate) fn render_range_to_rgba(&self, si: usize, rect: (u32, u32, u32, u32)) -> SelectionImage {
         render_sheet_rect_to_rgba(&self.wb, si, rect)
     }
 
-    fn render_matrix_to_rgba(&self, matrix: &[Vec<(Cell, u16)>], clip: Option<&Clip>) -> Option<(u32, u32, Vec<u8>)> {
-        let h = matrix.len().clamp(1, 60) as u32;
-        let w = matrix.iter().take(h as usize).map(Vec::len).max().unwrap_or(1).clamp(1, 30) as u32;
+    fn render_matrix_to_rgba(&self, matrix: &[Vec<(Cell, u16)>], clip: Option<&Clip>) -> SelectionImage {
+        let h = matrix.len().max(1) as u32;
+        let w = matrix.iter().map(Vec::len).max().unwrap_or(1).max(1) as u32;
         let layout = clip.and(self.clipboard.clip_outline.picture.as_ref());
-        let rows = picture_axis(0..h, 12., |r| {
-            layout.and_then(|l| l.rows.get(r as usize)).copied()
-                .unwrap_or((sheetcore::layout::DEFAULT_ROW_H, false))
-        });
-        let cols = picture_axis(0..w, 16., |c| {
-            layout.and_then(|l| l.cols.get(c as usize)).copied()
-                .unwrap_or((sheetcore::layout::DEFAULT_COL_W, false))
-        });
+        let (rows, cols) = if let Some(layout) = layout {
+            (
+                visible_picture_axis(0, layout.rows.iter().copied(), PICTURE_ROWS, 12.)?,
+                visible_picture_axis(0, layout.cols.iter().copied(), PICTURE_COLS, 16.)?,
+            )
+        } else {
+            (
+                picture_axis(0..h, PICTURE_ROWS, 12., |_| (sheetcore::layout::DEFAULT_ROW_H, false))?,
+                picture_axis(0..w, PICTURE_COLS, 16., |_| (sheetcore::layout::DEFAULT_COL_W, false))?,
+            )
+        };
         let mut merges = Vec::new();
         if let Some(clip) = clip && layout.is_some() {
             let (top, left, ..) = clip.rect;
@@ -2014,11 +2062,11 @@ impl SheetApp {
             return render_sheet_lines_to_rgba(
                 range.book(),
                 0,
-                clip.source_rows.as_ref().map_or_else(|| (r1..=r2).take(60).collect(), |rows| rows.iter().copied().take(60).collect()),
-                clip.source_cols.as_ref().map_or_else(|| (c1..=c2).take(30).collect(), |cols| cols.iter().copied().take(30).collect()),
-            );
+                crate::clipboard::picture_lines(clip.source_rows.as_deref(), r1..=r2),
+                crate::clipboard::picture_lines(clip.source_cols.as_deref(), c1..=c2),
+            ).ok();
         }
-        self.render_matrix_to_rgba(clip.cells(), Some(clip))
+        self.render_matrix_to_rgba(clip.cells(), Some(clip)).ok()
     }
 
     pub(crate) fn copy_selection_as_picture(&mut self, _ctx: &egui::Context) {
@@ -2030,9 +2078,12 @@ impl SheetApp {
             return;
         }
         let rect = self.sel_rect();
-        let Some((w, h, rgba)) = self.render_range_to_rgba(self.sheet_idx, rect) else {
-            self.status = selection_image_limit_message();
-            return;
+        let (w, h, rgba) = match self.render_range_to_rgba(self.sheet_idx, rect) {
+            Ok(image) => image,
+            Err(message) => {
+                self.status = message;
+                return;
+            }
         };
         let png = encode_rgba_png(w, h, &rgba);
         if png.is_empty() {
@@ -2221,7 +2272,11 @@ impl SheetApp {
                 return;
             }
             let Some((w, h, rgba)) = self.render_clip_cells_to_rgba(clip) else {
-                self.status = selection_image_limit_message();
+                self.status = if crate::i18n::is_en() {
+                    format!("Cannot paste as a picture. Copy up to {PICTURE_ROWS} visible rows and {PICTURE_COLS} visible columns, or reduce their height and width.")
+                } else {
+                    format!("无法粘贴为图片，请复制可见单元格（最多 {PICTURE_ROWS} 行、{PICTURE_COLS} 列），或缩小行高列宽")
+                };
                 return;
             };
             let png = encode_rgba_png(w, h, &rgba);
@@ -2235,9 +2290,12 @@ impl SheetApp {
             if !ext.trim().is_empty() {
                 let mat = Self::parse_clip_text(&ext, self.wb.date_system).into_source_text();
                 if !mat.is_empty() {
-                    let Some((w, h, rgba)) = self.render_matrix_to_rgba(&mat, None) else {
-                        self.status = selection_image_limit_message();
-                        return;
+                    let (w, h, rgba) = match self.render_matrix_to_rgba(&mat, None) {
+                        Ok(image) => image,
+                        Err(message) => {
+                            self.status = message;
+                            return;
+                        }
                     };
                     let png = encode_rgba_png(w, h, &rgba);
                     decoded = Some((w, h, png));
@@ -2312,7 +2370,7 @@ impl SheetApp {
             return;
         }
         match mode {
-            PasteMode::All => self.clip_paste(false, None),
+            PasteMode::All => self.paste_clipboard(false, None),
             PasteMode::Values => self.apply_wps_paste_variant(ctx, PasteMode::Values),
             PasteMode::ValuesVisible => self.paste_values_visible(ctx),
             PasteMode::ValuesNumFmt => self.apply_wps_paste_variant(ctx, PasteMode::ValuesNumFmt),
@@ -3412,6 +3470,7 @@ impl SheetApp {
             self.status = "请选中两行以上再向上填充".into();
             return;
         }
+        let manual = self.doc.calc.manual_calc || self.wb.calc_manual;
         let area = (r2 - r1 + 1) as u64 * (c2 - c1 + 1) as u64;
         let max_area = if self.net.is_none() {
             sheetcore::undo::MAX_DENSE_RECT_KEYS as u64
@@ -3490,12 +3549,13 @@ impl SheetApp {
                         has_formula |= source.formula.is_some();
                         for &(vr1, vr2) in &vis_rows {
                             for r in vr1..=vr2 {
-                                let after = Cell {
+                                let mut after = Cell {
                                     value: source.value.clone(),
                                     formula: source.formula.as_deref().map(|f| {
                                         formulas.translate(f, r as i64 - src_row as i64, 0).into()
                                     }),
                                 };
+                                crate::fill_ops::settle_fill(sh.authored_input(r, c).as_deref(), &mut after, manual);
                                 if sample.len() < sheetcore::revision::MAX_CELLS {
                                     let before = sh.authored_input(r, c).map(|x| x.into_owned()).unwrap_or_default();
                                     let before_style = sh.style_of(r, c);
@@ -3625,6 +3685,7 @@ impl SheetApp {
                     let mut cell = s.clone();
                     if let Some(ref f) = s.formula {
                         cell.formula = Some(formulas.translate(f, r as i64 - src_row as i64, 0).into());
+                        crate::fill_ops::settle_fill(sh.authored_input(r, c).as_deref(), &mut cell, manual);
                     }
                     sh.set(r, c, cell);
                 } else if sh.authored_input(r, c).is_some() {
@@ -3689,6 +3750,7 @@ impl SheetApp {
             self.status = "请选中两列以上再向左填充".into();
             return;
         }
+        let manual = self.doc.calc.manual_calc || self.wb.calc_manual;
         let area = (r2 - r1 + 1) as u64 * (c2 - c1 + 1) as u64;
         let max_area = if self.net.is_none() {
             sheetcore::undo::MAX_DENSE_RECT_KEYS as u64
@@ -3754,12 +3816,13 @@ impl SheetApp {
                         if let Some(source) = src {
                             has_formula |= source.formula.is_some();
                             for c in c1..c2 {
-                                let after = Cell {
+                                let mut after = Cell {
                                     value: source.value.clone(),
                                     formula: source.formula.as_deref().map(|f| {
                                         formulas.translate(f, 0, c as i64 - c2 as i64).into()
                                     }),
                                 };
+                                crate::fill_ops::settle_fill(sh.authored_input(r, c).as_deref(), &mut after, manual);
                                 if sample.len() < sheetcore::revision::MAX_CELLS {
                                     let before = sh.authored_input(r, c).map(|x| x.into_owned()).unwrap_or_default();
                                     let before_style = sh.style_of(r, c);
@@ -3885,6 +3948,7 @@ impl SheetApp {
                     let mut cell = s.clone();
                     if let Some(ref f) = s.formula {
                         cell.formula = Some(formulas.translate(f, 0, c as i64 - c2 as i64).into());
+                        crate::fill_ops::settle_fill(sh.authored_input(r, c).as_deref(), &mut cell, manual);
                     }
                     sh.set(r, c, cell);
                 } else if sh.authored_input(r, c).is_some() {

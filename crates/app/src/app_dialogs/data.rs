@@ -412,18 +412,28 @@ impl SheetApp {
             let header = dlg.header;
             let area = u64::from(rect.2 - rect.0 + 1) * u64::from(rect.3 - rect.1 + 1);
             if area > 100_000 {
-                let snapshot = sheet.search_snapshot();
+                let snapshot = sheet.reorder_snapshot();
+                let index = self.sheet_idx;
+                let book = sheetcore::data_tools::RowPictures::possible(&self.wb, index).then(|| self.wb.clone());
                 let columns = chosen.clone();
                 let (tx, rx) = std::sync::mpsc::channel();
                 let repaint = ctx.clone();
                 crate::bg_gate::spawn_named("cellan-app-dialogs-data", move || {
-                    let count = sheetcore::data_tools::count_duplicates(&snapshot, rect, &columns, header);
+                    let pictures = book
+                        .map(|book| sheetcore::data_tools::RowPictures::read(&book, index, rect, &columns))
+                        .unwrap_or_default();
+                    let count = sheetcore::data_tools::count_duplicates_with_pictures(
+                        &snapshot, rect, &columns, header, &pictures,
+                    );
                     let _ = tx.send((config, count));
                     repaint.request_repaint();
                 });
                 dlg.preview = Some(rx);
             } else {
-                let count = sheetcore::data_tools::count_duplicates(sheet, rect, &chosen, header);
+                let pictures = sheetcore::data_tools::RowPictures::read(&self.wb, self.sheet_idx, rect, &chosen);
+                let count = sheetcore::data_tools::count_duplicates_with_pictures(
+                    sheet, rect, &chosen, header, &pictures,
+                );
                 dlg.cached_dup = Some((config, count));
                 dup = Some(count);
             }
@@ -526,6 +536,12 @@ impl SheetApp {
                                     .size(ui_kit::T_SMALL)
                                     .color(preview_col),
                             );
+                            if !sheet.rich_vm.is_empty() || !self.wb.cell_images.is_empty() {
+                                ui.small(tr(
+                                    "嵌入图片还会比较图片内容，同名的不同图片会保留。",
+                                    "Embedded pictures are also compared by content. Different pictures with the same name are kept.",
+                                ));
+                            }
                         });
                 });
                 let (ok_clicked, cancel_clicked) = ui_kit::footer_ok_cancel(
