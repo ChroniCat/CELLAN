@@ -12804,24 +12804,27 @@ impl Net {
         }
     }
 
-    /// Reject an oversized protected-sheet guest axis-span update by publishing the host's
-    /// authoritative axis spans and notifying the sender without expanding 1M rows on host UI.
-    pub(super) fn reject_protected_axis_spans(
+    /// Publish authoritative axes and the rejection under the same room lock.
+    /// A protected-axis limit and full style palette have different remedies.
+    pub(super) fn reject_axis_styles(
         &self,
         sheet: usize,
-        authoritative_spans: AxisStyleSpanPatch,
+        authoritative_spans: impl IntoIterator<Item = AxisStyleSpanPatch>,
         rejected_site: u32,
+        reason: &'static str,
     ) {
         if !self.hosting {
             return;
         }
         let _order = self.room_order.as_ref().map(|m| m.lock().unwrap_or_else(|e| e.into_inner()));
-        if !authoritative_spans.is_empty() {
-            self.send_axis_style_spans_under_order(sheet, authoritative_spans, None);
+        for spans in authoritative_spans {
+            if !spans.is_empty() {
+                self.send_axis_style_spans_under_order(sheet, spans, None);
+            }
         }
         let msg = Msg::WriteDeny {
             holder: 0,
-            holder_name: crate::protected_axis::LIMIT_MESSAGE.into(),
+            holder_name: reason.into(),
             sheet,
             row: 0,
             col: 0,

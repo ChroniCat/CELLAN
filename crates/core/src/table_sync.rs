@@ -1151,6 +1151,9 @@ impl TablePatch {
             TableIntent::ApplyRoomPatch { .. } => unreachable!(),
         };
 
+        if draft.styles.allocation_failures() != wb.styles.allocation_failures() {
+            return Err(TablePatchError::InvalidTable("样式数量已达上限，表格未更改"));
+        }
         let patch = Self::between(
             wb,
             &draft,
@@ -2127,6 +2130,30 @@ impl TablePatch {
         if !self.can_install(wb) {
             return None;
         }
+        // At most one allocation per affected cell. For a near-full table
+        // replay on a draft first, including reverse and inline-style patches.
+        let remaining = (u16::MAX as usize).saturating_sub(wb.styles.len());
+        if self.cells.len() > remaining
+            && self.cells.iter().filter(|c| c.changes_style_with_palette(&self.style_palette))
+                .nth(remaining).is_some()
+        {
+            let mut draft = wb.clone();
+            let deltas = self.apply_validated_table(&mut draft, forward, collect_deltas)?;
+            if draft.styles.allocation_failures() != wb.styles.allocation_failures() {
+                return None;
+            }
+            *wb = draft;
+            return Some(deltas);
+        }
+        self.apply_validated_table(wb, forward, collect_deltas)
+    }
+
+    fn apply_validated_table(
+        &self,
+        wb: &mut Workbook,
+        forward: bool,
+        collect_deltas: bool,
+    ) -> Option<Vec<CellDelta>> {
         let mut deltas = if collect_deltas {
             Vec::with_capacity(self.cells.len())
         } else {

@@ -2933,6 +2933,13 @@ impl SheetApp {
                 styles,
                 changed,
             } => {
+                if styles.allocation_failures() != self.wb.styles.allocation_failures() {
+                    crate::recalc_sched::dispose_large_value((sheet, styles));
+                    return (
+                        format!("设置样式 {span} 未执行"),
+                        json!({"ok": false, "error": "样式数量已达上限，区域未更改"}),
+                    );
+                }
                 if !changed {
                     let ok = {
                         let scoped = AiSelectionScope::enter(self, si, r1, c1, r2, c2);
@@ -3017,8 +3024,11 @@ impl SheetApp {
                 }
                 let mut style_map: std::collections::HashMap<(u16, u8), u16> =
                     std::collections::HashMap::with_capacity(unique_keys.len());
+                // Intern all variants privately so an exact hit followed by a
+                // failed allocation cannot produce a partial batch.
+                let mut candidate = self.wb.styles.clone();
                 for (old_sid, mask) in unique_keys {
-                    let mut st = self.wb.styles.get(old_sid).clone();
+                    let mut st = candidate.get(old_sid).clone();
                     if prepared.style.is_edge_dependent() {
                         let edges = [
                             (mask & 1) != 0,
@@ -3030,7 +3040,12 @@ impl SheetApp {
                     } else {
                         prepared.style.apply_uniform(&mut st);
                     }
-                    let new_sid = self.wb.styles.intern_derived(old_sid, st);
+                    let Some(new_sid) = candidate.try_intern_derived(old_sid, st) else {
+                        return (
+                            format!("设置样式 {span} 未执行"),
+                            json!({"ok": false, "error": "样式数量已达上限，区域未更改"}),
+                        );
+                    };
                     style_map.insert((old_sid, mask), new_sid);
                 }
                 let mut writes = Vec::new();
@@ -3048,13 +3063,18 @@ impl SheetApp {
                     );
                 }
                 let intent = sheetcore::tx::CellBatchIntent { sheet: si, writes };
-                match self.execute_cell_batch_tx_detailed(
+                let original = std::mem::replace(&mut self.wb.styles, candidate);
+                let result = self.execute_cell_batch_tx_detailed(
                     intent,
                     Some("AI 设置样式".into()),
                     (si, r1, c1),
                     false,
                     true,
-                ) {
+                );
+                if result.is_err() {
+                    self.wb.styles = original;
+                }
+                match result {
                     Ok(_) => (format!("设置样式 {span}"), json!({"ok": true, "range": span})),
                     Err(
                         sheetcore::tx::TxError::CollabRejected
@@ -13459,3 +13479,6 @@ mod m5p2a_r;
 
 #[cfg(test)]
 mod m5p2b_jobs;
+
+#[cfg(test)]
+mod m5p2d_style_limit;
