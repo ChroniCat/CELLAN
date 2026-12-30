@@ -7990,6 +7990,8 @@ fn try_save_encrypted_delta_in_memory(
                 && !s.ignored_errors_dirty
                 && !s.sparklines_dirty
                 && !s.textboxes_dirty
+                // A changed source cell also changes the text cached in its linked shape.
+                && !crate::textbox::has_linked_text(s)
                 && !s.foreign_anchors_dirty
                 && !s.pictures_dirty
                 && !s.hyperlinks_dirty

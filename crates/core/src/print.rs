@@ -6303,8 +6303,6 @@ pub struct PdfFontPack {
     pub bold: Option<Font>,
     pub fallback: Option<Font>,
     pub fallback_bold: Option<Font>,
-    /// 前几种字库缺字时补用的符号字库（如 Segoe UI 的泰铢、卢比、卢布）。
-    pub symbols: Option<Font>,
 }
 
 type TextMetric = std::sync::Arc<dyn Fn(char, f32) -> f32 + Send + Sync>;
@@ -6320,9 +6318,6 @@ fn open_doc(pack: PdfFontPack) -> (Doc, TextMetric) {
     }
     if let Some(fbb) = pack.fallback_bold {
         doc.set_fallback_bold_font(fbb);
-    }
-    if let Some(symbols) = pack.symbols {
-        doc.set_symbol_font(symbols);
     }
     let missing = doc.missing_currency_code();
     let metric = std::sync::Arc::new(move |ch: char, size: f32| {
@@ -6372,7 +6367,6 @@ pub fn export_pdf_pages_with_fonts(
         bold,
         fallback: None,
         fallback_bold: None,
-        symbols: None,
     };
     let list = pages.map(|(a, b)| (a..=b).collect::<Vec<_>>());
     export_pdf_sheet_with_pack(wb, sheet_idx, path, pack, source, list.as_deref())

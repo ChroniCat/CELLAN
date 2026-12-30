@@ -696,7 +696,6 @@ fn pdf_images(wb: &Workbook, path: PathBuf, whole_book: bool) -> usize {
             bold: None,
             fallback: None,
             fallback_bold: None,
-            symbols: None,
         };
         sheetcore::print::export_workbook_pdf_with_pack(wb, &path, pack, None).unwrap();
     } else {

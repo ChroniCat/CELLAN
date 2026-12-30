@@ -162,7 +162,6 @@ fn clone_pdf_font_pack(pack: &PdfFontPack) -> PdfFontPack {
         bold: pack.bold.clone(),
         fallback: pack.fallback.clone(),
         fallback_bold: pack.fallback_bold.clone(),
-        symbols: pack.symbols.clone(),
     }
 }
 

@@ -2433,7 +2433,6 @@ mod tests {
                 bold: None,
                 fallback: None,
                 fallback_bold: None,
-                symbols: None,
             };
             render_workbook_pdf_with_pack(book, source, scope, dest, pack)
         };

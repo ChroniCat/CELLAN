@@ -511,7 +511,14 @@ fn m5p1_1306_linked_shapes_print_the_current_amount_of_their_cell() {
     num(w.sheet_mut(0), 0, 0, -840.);
     num(w.sheet_mut(1), 1, 1, 9310.);
     w.dirty = true;
-    for w in [w.clone(), reopen(&w)] {
+    let saved = reopen(&w);
+    let boxes = &saved.sheet(0).textboxes;
+    assert_eq!(boxes[0].text, "-¥840.00");
+    assert_eq!(boxes[1].text, "9310");
+    assert_eq!(boxes[2].text, "620 static");
+    assert_eq!(boxes[3].text, "620 other file");
+    assert_eq!(boxes[4].text, "620 lost");
+    for w in [w.clone(), saved] {
         let t = texts(&w);
         assert_eq!(t.iter().filter(|t| *t == "-¥840.00").count(), 2, "{t:?}");
         assert!(!t.iter().any(|t| t == "¥620.00" || t == "620"), "{t:?}");
@@ -521,5 +528,23 @@ fn m5p1_1306_linked_shapes_print_the_current_amount_of_their_cell() {
             assert!(t.iter().any(|t| t == keep), "{keep}: {t:?}");
         }
         assert_eq!(w.sheet(0).textboxes[0].textlink, "Sheet1!$A$1");
+    }
+}
+
+#[test]
+fn m5p1_1306_link_names_stay_in_their_own_sheet_and_workbook() {
+    let mut w = linked_book();
+    w.names.push(("Amount".into(), None, "Sheet1!$A$1".into()));
+    w.names.push(("Amount".into(), Some(1), "$B$2".into()));
+    num(w.sheet_mut(1), 1, 1, 9310.);
+    let shown = |link: &str| {
+        TextBox { textlink: link.into(), text: "saved".into(), ..Default::default() }
+            .shown_text(&w, 0)
+            .into_owned()
+    };
+    assert_eq!(shown("=Amount"), "¥620.00");
+    assert_eq!(shown("='明细 (2)'!Amount"), "9310");
+    for link in ["[1]Sheet1!Amount", "Deleted!Amount", "Sheet1!A1:B3"] {
+        assert_eq!(shown(link), "saved", "{link}");
     }
 }

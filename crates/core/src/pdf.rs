@@ -39,6 +39,7 @@ struct FontInner {
 #[derive(Clone)]
 pub struct Font {
     inner: Arc<FontInner>,
+    symbol_fallback: Option<Arc<Font>>,
     pub units_per_em: u16,
 }
 
@@ -259,6 +260,7 @@ impl Font {
 
         let cmap = parse_cmap(&data, cmap_off);
         Ok(Font {
+            symbol_fallback: None,
             inner: Arc::new(FontInner {
                 data,
                 cmap,
@@ -269,6 +271,16 @@ impl Font {
             }),
             units_per_em,
         })
+    }
+
+    /// 用作 PDF 主字体时，为所有常规和粗体字库都没有的货币符号提供后备。
+    /// 只关联当前副本，不改变缓存中的字体。
+    pub fn with_symbol_fallback(mut self, fallback: Option<Font>) -> Self {
+        self.symbol_fallback = fallback.map(|mut font| {
+            font.symbol_fallback = None;
+            Arc::new(font)
+        });
+        self
     }
 
     pub fn em_metrics(&self) -> (f32, f32) {
@@ -1201,14 +1213,15 @@ pub struct PdfImage {
 }
 
 impl Doc {
-    pub fn new(font: Font) -> Self {
+    pub fn new(mut font: Font) -> Self {
+        let symbols = font.symbol_fallback.take().map(Arc::unwrap_or_clone);
         Self {
             pages: Vec::new(),
             font,
             bold: None,
             fallback: None,
             fallback_bold: None,
-            symbols: None,
+            symbols,
             images: Vec::new(),
             image_baked_crop: HashMap::new(),
             image_orientations: HashMap::new(),
@@ -1237,11 +1250,6 @@ impl Doc {
 
     pub fn set_fallback_bold_font(&mut self, font: Font) {
         self.fallback_bold = Some(font);
-    }
-
-    /// 前几种字库都没有的字形（泰铢、卢比等货币符号）从这里取。
-    pub fn set_symbol_font(&mut self, font: Font) {
-        self.symbols = Some(font);
     }
 
     /// 所有字库都画不出的货币符号对应的 ISO 代码，以它代替，纸面上的金额才不会只剩数字。

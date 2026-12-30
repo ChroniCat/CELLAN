@@ -29272,7 +29272,6 @@ mod output_receipts {
             bold: None,
             fallback: None,
             fallback_bold: None,
-            symbols: None,
         }
     }
 

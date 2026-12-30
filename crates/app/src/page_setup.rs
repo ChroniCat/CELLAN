@@ -21,6 +21,23 @@ const MARGIN_PRESET_COMPACT: [f32; 6] = [
     5.0 / 25.4,
 ];
 
+impl crate::app_state::PageSetupDialogState {
+    /// The pages the current range picks out of `total`. `None` when it picks all of them.
+    fn printed_pages_label(&self, total: u32) -> Option<String> {
+        let page = |n: u32| n.clamp(1, total.max(1));
+        let (from, to) = match self.print_range {
+            1 => (page(self.preview_page as u32 + 1), page(self.preview_page as u32 + 1)),
+            2 => (page(self.print_from.min(self.print_to)), page(self.print_from.max(self.print_to))),
+            _ => return None,
+        };
+        Some(if from == to {
+            crate::i18n::format_ui!("只打印第 {} 页", "Prints page {} only", from)
+        } else {
+            crate::i18n::format_ui!("只打印第 {}–{} 页", "Prints pages {}–{} only", from, to)
+        })
+    }
+}
+
 fn header_presets(en: bool) -> &'static [(&'static str, &'static str)] {
     if en {
         &[
@@ -819,6 +836,10 @@ impl SheetApp {
                                     .font(ui_kit::medium_in(ui.ctx(), ui_kit::T_SMALL))
                                     .color(pal.accent),
                                 );
+                                // The range is chosen on the last tab and kept from the preview.
+                                if let Some(range) = (!in_preview).then(|| ps.printed_pages_label(total_pages)).flatten() {
+                                    ui.label(egui::RichText::new(range).size(11.0).color(pal.warn_fg));
+                                }
                                 if layout.scale < 0.65 {
                                     ui.label(
                                         egui::RichText::new(tr("字号偏小", "Small text"))
@@ -1025,7 +1046,11 @@ impl SheetApp {
                 }
             }
             if do_print {
-                self.print_to_printer();
+                if in_preview {
+                    self.print_to_printer();
+                } else {
+                    self.print_sheet_native();
+                }
             }
         } else if cancel || !open {
             ctx.data_mut(|d| d.remove::<u8>(tab_id));

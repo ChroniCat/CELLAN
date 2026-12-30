@@ -372,7 +372,6 @@ fn c2_parse_page_ranges_returns_empty_when_all_custom_pages_invalid() {
             bold: None,
             fallback: None,
             fallback_bold: None,
-            symbols: None,
         };
         let res = export_pdf_sheet_with_pack(&wb, 0, &pdf_path, pack, None, Some(&[]));
         assert!(res.is_err(), "传入空页码列表时应报错拒绝导出");

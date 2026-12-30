@@ -2944,7 +2944,6 @@ mod owner_receipts {
             bold: Some(sheetcore::pdf::Font::parse_static(crate::FONT_SANS_BOLD).unwrap()),
             fallback: None,
             fallback_bold: None,
-            symbols: None,
         };
         let count = sheetcore::print::export_pdf_sheet_with_pack(
             book,

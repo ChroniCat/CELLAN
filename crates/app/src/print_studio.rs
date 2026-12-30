@@ -379,11 +379,10 @@ pub(crate) fn build_pdf_font_pack() -> anyhow::Result<PdfFontPack> {
         None => (None, None),
     };
     Ok(PdfFontPack {
-        regular,
+        regular: regular.with_symbol_fallback(cached_symbol_font()),
         bold,
         fallback,
         fallback_bold,
-        symbols: cached_symbol_font(),
     })
 }
 
@@ -1291,14 +1290,14 @@ impl SheetApp {
         ))
     }
 
-    fn printer_options(&self) -> native_print::NativePrintOptions {
+    fn printer_options(&self, scope: u8) -> native_print::NativePrintOptions {
         native_print::NativePrintOptions {
             printer: self.dialogs.page_setup.page_setup_printer.clone(),
             copies: self.dialogs.page_setup.print_copies.clamp(1, 999) as u16,
             duplex: self.print_studio.duplex,
             collate: self.print_studio.collate,
             // 整本作业由各表的页面渲染器分别处理黑白，保留彩色工作表。
-            color: self.print_studio.scope == 1 || !self.wb.sheet(self.sheet_idx).page.black_and_white,
+            color: scope == 1 || !self.wb.sheet(self.sheet_idx).page.black_and_white,
             devmode_override: self.print_studio.devmode_override.as_ref()
                 .filter(|d| d.printer == self.dialogs.page_setup.page_setup_printer).cloned(),
         }
@@ -1335,7 +1334,7 @@ impl SheetApp {
             doc_uid: self.doc_uid,
             sheet: sheet.identity,
             media: (sheet.page.paper, sheet.page.landscape),
-            options: self.printer_options(),
+            options: self.printer_options(self.print_studio.scope),
         }
     }
 
@@ -1414,6 +1413,17 @@ impl SheetApp {
 
     /// 原生 Windows GDI 硬件矢量打印（支持当前工作表 / 整个工作簿 / 选区 + 非连续页码 + 双面/逐份/黑白）
     pub(crate) fn print_to_printer_native(&mut self) {
+        let range_text = self.print_studio.page_range_text.clone();
+        self.print_pages_native(self.print_studio.scope, self.print_regions(), range_text);
+    }
+
+    /// Print from the Page Setup window, which shows neither the scope nor the page list of the
+    /// print preview.
+    pub(crate) fn print_sheet_native(&mut self) {
+        self.print_pages_native(0, Vec::new(), String::new());
+    }
+
+    fn print_pages_native(&mut self, scope: u8, regions: Vec<sheetcore::print::PrintRect>, range_text: String) {
         #[cfg(test)]
         if let Some(calls) = &mut self.print_studio.preview_test_print_calls {
             *calls += 1;
@@ -1423,14 +1433,11 @@ impl SheetApp {
             return;
         }
         let en = crate::i18n::is_en();
-        let opts = self.printer_options();
-        let scope = self.print_studio.scope;
-        let regions = self.print_regions();
+        let opts = self.printer_options(scope);
         let print_range = self.dialogs.page_setup.print_range;
         let preview_page = self.dialogs.page_setup.preview_page;
         let print_from = self.dialogs.page_setup.print_from;
         let print_to = self.dialogs.page_setup.print_to;
-        let range_text = self.print_studio.page_range_text.clone();
         let wb_snap = self.wb.clone();
         let si = self.sheet_idx;
         let doc_title = wb_snap.title();
