@@ -31,3 +31,6 @@ core-lib m5p2a_l::semantics::m5p2a_l_444_nonfinite_spellings_compare_as_text_not
 core-lib m5p2a_l::semantics::m5p2a_l_463_replacements_span_complete_original_characters
 core-lib m5p2a_l::semantics::m5p2a_l_481_wildcard_question_mark_counts_source_characters
 core-lib m5p2a_l::semantics::m5p2a_l_56_missing_year_uses_the_same_local_day_as_today
+core-lib m5p2a_l::styles::m5p2a_l_13_diagonal_borders_use_the_same_palette_and_theme_as_other_edges
+core-lib m5p2a_l::styles::m5p2a_l_165_ordinary_borders_use_the_workbook_palette
+core-lib m5p2a_l::styles::m5p2a_l_198_builtin_currency_ids_honor_decimals_and_custom_overrides

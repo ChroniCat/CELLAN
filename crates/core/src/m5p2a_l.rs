@@ -24,3 +24,4 @@ fn sample(name: &str, path: &std::path::Path) {
 }
 
 mod semantics;
+mod styles;

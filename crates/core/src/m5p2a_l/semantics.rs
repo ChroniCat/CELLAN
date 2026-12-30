@@ -3,7 +3,7 @@ use crate::{
     data_tools::{SortKey, SortMode, sort_multi},
     formula::{self, FValue, functions::*},
     model::DateSystem,
-    sort_filter::{*,wildcard_match_ci},
+    sort_filter::{wildcard_match_ci, *},
     style::CellStyle,
 };
 
@@ -124,8 +124,18 @@ fn m5p2a_l_161_stroke_order_is_transitive_with_zero_ideograph() {
         expected.push(s);
     }
     expected.sort_by(|a, b| crate::collate::cmp_stroke(a, b));
-    let key = SortKey { col: 0, asc: true, ignore_case: true, mode: SortMode::Stroke };
-    sort_multi(w.sheet_mut(0), (0, 0, expected.len() as u32 - 1, 0), &[key], false);
+    let key = SortKey {
+        col: 0,
+        asc: true,
+        ignore_case: true,
+        mode: SortMode::Stroke,
+    };
+    sort_multi(
+        w.sheet_mut(0),
+        (0, 0, expected.len() as u32 - 1, 0),
+        &[key],
+        false,
+    );
     for (r, s) in expected.into_iter().enumerate() {
         assert_eq!(w.sheet(0).value(r as u32, 0), Value::text(s));
     }
@@ -183,13 +193,26 @@ fn m5p2a_l_433_weeks_change_on_sunday_in_both_date_systems() {
             w.date_system = sys;
             let mut f = Filter::new(0, 0, 23, 0);
             for r in 1..=23 {
-                put(&mut w, r, 0, Value::Number((today + i64::from(r) - 9) as f64 + 0.75));
+                put(
+                    &mut w,
+                    r,
+                    0,
+                    Value::Number((today + i64::from(r) - 9) as f64 + 0.75),
+                );
             }
-            for (mode, first) in [(DynamicFilter::LastWeek, 2), (DynamicFilter::ThisWeek, 9), (DynamicFilter::NextWeek, 16)] {
+            for (mode, first) in [
+                (DynamicFilter::LastWeek, 2),
+                (DynamicFilter::ThisWeek, 9),
+                (DynamicFilter::NextWeek, 16),
+            ] {
                 f.dynamic_filters.insert(0, mode);
                 let hidden = f.hidden_row_intervals_in_workbook(&w, 0);
                 for r in 1..=23 {
-                    assert_eq!(hidden.contains(&r), !(first..first + 7).contains(&r), "{sys:?} {mode:?} {r}");
+                    assert_eq!(
+                        hidden.contains(&r),
+                        !(first..first + 7).contains(&r),
+                        "{sys:?} {mode:?} {r}"
+                    );
                 }
             }
         });
