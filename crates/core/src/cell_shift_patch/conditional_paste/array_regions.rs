@@ -32,7 +32,14 @@ impl ArrayRegions {
             canonical_legacy_arrays(&after.arrays),
         );
         let missing = |from: &[Region], other: &[Region]| {
-            from.iter().filter(|r| !other.contains(r)).copied().collect::<Vec<_>>()
+            from.iter().filter(|r| {
+                #[cfg(test)]
+                if crate::capacity::expansion_cost::limit("array.trace", 1) == 0 {
+                    let inspected = other.iter().position(|item| item == *r).map_or(other.len(), |i| i + 1);
+                    crate::capacity::expansion_cost::add("array.difference", inspected);
+                }
+                !other.contains(r)
+            }).copied().collect::<Vec<_>>()
         };
         let out = Self { removed: missing(&old, &new), added: missing(&new, &old) };
         (!out.removed.is_empty() || !out.added.is_empty()).then_some(out)

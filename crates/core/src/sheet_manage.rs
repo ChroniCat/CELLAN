@@ -523,6 +523,8 @@ fn compile_rename_ops(wb: &Workbook, targets: &[(usize, String)]) -> Result<Vec<
     while !pending.is_empty() {
         // 寻找任意一个目标名不与其他现有表冲突（大小写不敏感）的待重命名项。
         let ready = ordered_keys.iter().copied().find(|&idx| {
+            #[cfg(test)]
+            crate::capacity::expansion_cost::add("rename.candidates", 1);
             let Some(dst) = pending.get(&idx) else {
                 return false;
             };

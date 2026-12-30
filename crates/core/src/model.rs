@@ -868,6 +868,8 @@ fn coalesce_journal_rects(rects: &mut Vec<(u32, u32, u32, u32)>) {
         let mut merged = false;
         'outer: for i in 0..rects.len() {
             for j in (i + 1)..rects.len() {
+                #[cfg(test)]
+                crate::capacity::expansion_cost::add("style.neighbors", 1);
                 let (ar1, ac1, ar2, ac2) = rects[i];
                 let (br1, bc1, br2, bc2) = rects[j];
                 if ar1 == br1

@@ -1592,6 +1592,8 @@ pub fn expanded_ordinary_autofilter_range(
         loop {
             let mut extended = candidate_end;
             for &(mr1, mc1, mr2, mc2) in &sheet.merges {
+                #[cfg(test)]
+                crate::capacity::expansion_cost::add("filter.merge", 1);
                 if mr1 <= candidate_end && mr2 > extended && mc1 <= c2 && mc2 >= c1 {
                     extended = mr2;
                 }
@@ -7242,6 +7244,8 @@ pub fn find_advanced_filter_matches(
             let mut and_terms: Vec<(u32, CompiledCriterion)> = Vec::new();
             for (idx, c) in (cc1..=cc2).enumerate() {
                 let criterion = CompiledCriterion::advanced(&sheet.value_ref(r, c));
+                #[cfg(test)]
+                crate::capacity::expansion_cost::add("advanced.terms", 1);
                 let target_col = match &crit_cols[idx] {
                     Ok(col) => *col,
                     // 留空的列不限制匹配。忽略有输入的列会放宽整条分支，甚至把全部记录复制到目标区。

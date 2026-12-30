@@ -68,6 +68,8 @@ struct PrecomputedSortCol {
 
 impl PrecomputedSortCol {
     fn build<'a>(len: usize, desc: bool, mut at: impl FnMut(usize) -> &'a FValue) -> Self {
+        #[cfg(test)]
+        crate::capacity::expansion_cost::add("sort.elements", len);
         let mut elems = Vec::with_capacity(len);
         let mut arena = Vec::new();
         // Pointer-dedup cache for repeated `Arc<str>` values (e.g. DictText / category columns).

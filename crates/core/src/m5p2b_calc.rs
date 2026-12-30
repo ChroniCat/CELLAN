@@ -1,0 +1,426 @@
+#![cfg(test)]
+use crate::{Cell, CellRef, Sheet, Value, Workbook, capacity::expansion_cost::observe};
+use std::sync::atomic::AtomicBool;
+
+fn number(n: f64) -> Cell {
+    Cell {
+        value: Value::Number(n),
+        formula: None,
+    }
+}
+fn label(s: &str) -> Cell {
+    Cell {
+        value: Value::text(s),
+        formula: None,
+    }
+}
+
+#[test]
+fn m5p2b_48_alternating_visible_rows_do_not_rescan_all_style_pairs() {
+    for n in [64u32, 128, 256] {
+        for (width, step) in [(64u32, 2u32), (65, 1), (65, 2)] {
+            let mut w = Workbook::new_blank();
+            let mut fill = w.styles.get(0).clone();
+            fill.fill = Some([23, 57, 91]);
+            let id = w.styles.intern(fill);
+            let s = w.sheet_mut(0);
+            let (_, work) = observe(None, || {
+                for i in 0..n {
+                    let r = i * step;
+                    s.set_style_rect(r, 0, r, width - 1, id);
+                }
+            });
+            assert_eq!(s.style_edits.len(), (n * width) as usize);
+            for r in 0..n * step {
+                for c in [0, width - 1] {
+                    assert_eq!(s.style_of(r, c), if r % step == 0 { id } else { 0 });
+                    assert_eq!(s.style_edits.contains(&CellRef::new(r, c)), r % step == 0);
+                }
+            }
+            if width == 65 && step == 1 {
+                assert_eq!(s.style_edits.rects().len(), 1);
+            }
+            let checks = work.get("style.neighbors");
+            assert!(
+                checks <= 2 * (n * n) as usize,
+                "width={width}, step={step}, n={n}, candidates={checks}"
+            );
+        }
+    }
+}
+
+#[test]
+fn m5p2b_393_sparse_criteria_skip_blank_spans_and_respect_cancellation() {
+    use crate::sort_filter::find_advanced_filter_matches;
+    let mut s = Sheet::new("S");
+    s.set(0, 0, label("ID"));
+    s.set(1, 0, number(1.));
+    s.set(2, 0, number(2.));
+    for c in 3..54 {
+        s.set(0, c, label("ID"));
+    }
+    let stop = AtomicBool::new(true);
+    let never = AtomicBool::new(false);
+    let list = (0, 0, 2, 0);
+    let criteria = Some((0, 3, 2048, 53));
+    let (out, work) = observe(None, || {
+        find_advanced_filter_matches(&s, list, criteria, false, &stop).unwrap()
+    });
+    assert!(out.is_none());
+    assert_eq!(
+        work.get("advanced.terms"),
+        0,
+        "cancelled before reading criteria"
+    );
+    for expected in [vec![1, 2], vec![2], vec![1, 2]] {
+        let (out, work) = observe(None, || {
+            find_advanced_filter_matches(&s, list, criteria, false, &never)
+                .unwrap()
+                .unwrap()
+        });
+        assert_eq!(out.rows, expected);
+        let terms = work.get("advanced.terms");
+        assert!(terms <= 512, "inspected {terms} terms");
+        if s.value(2048, 53) == Value::Empty {
+            s.set(2048, 53, number(2.));
+        } else {
+            s.set(10, 3, number(1.));
+        }
+    }
+}
+
+#[test]
+fn m5p2b_396_single_array_difference_and_replay_preserve_unrelated_arrays() {
+    use crate::cell_shift_patch::ConditionalPastePatch;
+    for n in [128u32, 512] {
+        let mut old = Workbook::new_blank();
+        let s = old.sheet_mut(0);
+        for r in (0..2 * n).step_by(2) {
+            s.set(
+                r,
+                0,
+                Cell {
+                    value: Value::Empty,
+                    formula: Some("=SEQUENCE(2)".into()),
+                },
+            );
+            s.arrays.push((CellRef::new(r, 0), (r, 0, r + 1, 0)));
+        }
+        let mut next = old.clone();
+        next.sheet_mut(0).arrays.remove(0);
+        next.sheet_mut(0).set(0, 0, label("x"));
+        next.sheet_mut(0).set(1, 0, label("y"));
+        let (patch, work) = observe(Some(("array.trace", 0)), || {
+            ConditionalPastePatch::between(&old, &next, 0, false, false).unwrap()
+        });
+        assert!(patch.wire_valid() && patch.matches(&old, true));
+        let mut host = old.clone();
+        assert!(patch.apply(&mut host, true));
+        assert_eq!(host.sheet(0).arrays, next.sheet(0).arrays);
+        assert!(patch.apply(&mut host, false));
+        assert_eq!(host.sheet(0).arrays, old.sheet(0).arrays);
+        assert!(patch.apply(&mut host, true));
+        assert_eq!(host.sheet(0).arrays, next.sheet(0).arrays);
+        let comparisons = work.get("array.difference");
+        assert!(
+            (1..=8 * n as usize).contains(&comparisons),
+            "n={n} comparisons={comparisons}"
+        );
+    }
+}
+
+#[test]
+fn m5p2b_410_grouped_preview_shares_the_third_level_per_common_parent() {
+    use crate::cascade_dv::{GroupedSourceSpec, build_tree_from_grouped};
+    for parents in [1u32, 20, 200] {
+        let mut w = Workbook::new_blank();
+        let s = w.sheet_mut(0);
+        for c in 0..parents {
+            s.set(0, c, label(&format!("cat{c}")));
+            s.set(1, c, label("shared"));
+        }
+        s.set(0, 250, label("shared"));
+        for r in 1..=1000 {
+            s.set(r, 250, label(&format!("opt{r}")));
+        }
+        let tree = build_tree_from_grouped(
+            &w,
+            &GroupedSourceSpec {
+                sheet: 0,
+                rect_l12: (0, 0, 1, parents - 1),
+                rect_l23: Some((0, (0, 250, 1000, 250))),
+            },
+        )
+        .unwrap();
+        assert_eq!(tree.level1_count(), parents as usize);
+        assert_eq!(tree.level3_count(), parents as usize * 1000);
+        let first = tree.level3_for(0, 0);
+        assert_eq!(first[0], "opt1");
+        assert_eq!(first[999], "opt1000");
+        for i in 0..parents as usize {
+            let current = tree.level3_for(i, 0);
+            assert_eq!(current.len(), 1000);
+            assert!(
+                std::ptr::eq(first, current),
+                "parent {i} duplicated the option list"
+            );
+        }
+        let snapshot = tree.clone();
+        assert!(std::ptr::eq(first, snapshot.level3_for(0, 0)));
+    }
+}
+
+#[test]
+fn m5p2b_435_filter_extension_skips_unrelated_merges_and_stops_at_pivots() {
+    use crate::sort_filter::expanded_ordinary_autofilter_range as expand;
+    for n in [256u32, 1024] {
+        let mut s = Sheet::new("S");
+        for i in 0..n {
+            s.set(i, 0, number(i as f64));
+        }
+        let base = (0, 0, 1, 1);
+        assert_eq!(expand(&s, base, &[]), (0, 0, n - 1, 1));
+        for i in 0..n / 2 {
+            s.merges.push((i * 2, 3, i * 2 + 1, 3));
+        }
+        let (rect, work) = observe(None, || expand(&s, base, &[]));
+        assert_eq!(rect, (0, 0, n - 1, 1));
+        let checks = work.get("filter.merge");
+        assert!(checks <= 4 * n as usize, "rows={n} checks={checks}");
+        s.merges.push((n - 1, 0, n + 3, 0));
+        assert_eq!(expand(&s, base, &[]), (0, 0, n + 3, 1));
+        assert_eq!(expand(&s, base, &[(n + 2, 0, n + 2, 0)]), (0, 0, n - 2, 1));
+    }
+}
+
+#[test]
+fn m5p2b_439_styled_blank_search_preserves_the_first_hits_in_query_order() {
+    use crate::search::{
+        CompiledSearch, MAX_STYLED_BLANK_SEARCH_HITS as CAP, SearchOpts, SearchOrder,
+    };
+    let mut w = Workbook::new_blank();
+    let color = [0x33, 0x55, 0x11];
+    let mut st = w.styles.get(0).clone();
+    st.fill = Some(color);
+    let id = w.styles.intern(st);
+    w.sheet_mut(0).set_style_rect(0, 0, 39999, 1, id);
+    let opts = SearchOpts {
+        match_fill: Some(Some(color)),
+        ..Default::default()
+    };
+    let query = CompiledSearch::new(&w, Some(0), &[], "", &opts);
+    assert_eq!(CAP, 50_000);
+    assert!(query.matches_cell(&w, 0, 39999, 1));
+    for order in [SearchOrder::RowMajor, SearchOrder::ColumnMajor] {
+        for _ in 0..3 {
+            let hits = query.all_hits(&w, order);
+            assert_eq!(hits.len(), CAP);
+            for (i, h) in hits.iter().enumerate() {
+                let i = i as u32;
+                let (r, c) = match order {
+                    SearchOrder::RowMajor => (i / 2, i % 2),
+                    SearchOrder::ColumnMajor => (i % 40000, i / 40000),
+                };
+                assert_eq!(
+                    (h.sheet, h.row, h.col),
+                    (0, r, c),
+                    "{order:?}, position {i}"
+                );
+            }
+        }
+        assert!(
+            query
+                .scoped_hits(&w, order, &AtomicBool::new(true))
+                .is_empty()
+        );
+    }
+}
+
+#[test]
+fn m5p2b_460_sequential_sheet_moves_are_bounded_and_reject_an_oversized_chain_early() {
+    use crate::{
+        room_tx::{MAX_SHEET_TAB_OPS, SheetTabOp},
+        sheet_manage::{RenameMode, plan_rename},
+    };
+    for n in [MAX_SHEET_TAB_OPS + 1, 64, MAX_SHEET_TAB_OPS] {
+        let mut w = Workbook::new_blank();
+        w.sheets.clear();
+        for i in 1..=n {
+            w.sheets.push(Sheet::new(&format!("台账{i:04}")));
+        }
+        let ids = w.sheets.iter().map(|s| s.identity).collect::<Vec<_>>();
+        let mode = RenameMode::Numbered {
+            prefix: "台账".into(),
+            suffix: String::new(),
+            start: 2,
+            pad_width: 4,
+        };
+        let (out, work) = observe(None, || plan_rename(&w, &ids, &mode));
+        let visits = work.get("rename.candidates");
+        if n > MAX_SHEET_TAB_OPS {
+            assert!(out.is_err());
+            assert_eq!(
+                visits, 0,
+                "oversize chain should not enter collision resolution"
+            );
+            continue;
+        }
+        let plan = out.unwrap();
+        assert_eq!(plan.ops.len(), n);
+        for (k, op) in plan.ops.iter().enumerate() {
+            let SheetTabOp::Rename {
+                index,
+                old_name,
+                new_name,
+            } = op
+            else {
+                panic!()
+            };
+            let number = n - k;
+            assert_eq!(*index, number - 1);
+            assert_eq!(old_name, &format!("台账{number:04}"));
+            assert_eq!(new_name, &format!("台账{:04}", number + 1));
+        }
+        assert!((1..=8 * n).contains(&visits), "n={n}, {visits} candidates");
+    }
+}
+
+#[test]
+fn m5p2b_477_text_and_collation_spans_survive_virtual_4gib_chunk_offsets() {
+    use crate::collate::{build_sort_key_arena_from_spans, build_sort_key_arena_from_strs};
+    fn virtual_base<T: TryFrom<usize> + TryInto<usize> + Copy>(_: T, local: usize) -> usize {
+        let absolute = (u32::MAX as usize - 1).checked_add(local).unwrap();
+        let stored = T::try_from(absolute)
+            .ok()
+            .expect("offset truncated at 4 GiB");
+        stored.try_into().ok().unwrap()
+    }
+    let words = ["华", "会", "华", "金额"];
+    let mut bytes = Vec::new();
+    let mut spans = Vec::new();
+    let mut strs = Vec::new();
+    for word in words.into_iter().cycle().take(1024) {
+        let start = bytes.len();
+        bytes.extend_from_slice(word.as_bytes());
+        strs.push(word);
+        spans.push((start.try_into().unwrap(), word.len().try_into().unwrap()));
+    }
+    let (lut, keys) = build_sort_key_arena_from_spans(&bytes, &spans);
+    let (lut2, keys2) = build_sort_key_arena_from_strs(&strs);
+    assert_eq!(lut, lut2);
+    assert_eq!(keys, keys2);
+    assert_eq!(keys.len(), strs.len());
+    for (i, &(at, len)) in keys.iter().enumerate() {
+        let (o, n) = keys[i % 4];
+        assert_eq!(
+            &lut[at as usize..at as usize + len as usize],
+            &lut[o as usize..o as usize + n as usize]
+        );
+    }
+    for local in [1usize, 2, 31, 65536] {
+        let expected = u32::MAX as usize - 1 + local;
+        assert_eq!(virtual_base(keys[0].0, local), expected);
+        assert_eq!(virtual_base(spans[0].0, local), expected);
+    }
+}
+
+#[test]
+fn m5p2b_1348_filtered_duplicate_removal_probes_only_sparse_rows() {
+    use crate::data_tools::remove_duplicates_with_sample;
+    for cols in [16u32, 256, 512] {
+        for filtered in [false, true] {
+            let n = 5000u32;
+            let mut s = Sheet::new("source");
+            s.set(0, 0, number(1.));
+            s.set(99, 0, number(2.));
+            s.set(n - 1, 0, number(3.));
+            s.set(n - 1, cols - 1, number(4.));
+            if filtered {
+                s.hidden_rows.insert(25);
+            }
+            let (report, work) = observe(None, || {
+                remove_duplicates_with_sample(&mut s, 0, (0, 0, n - 1, cols - 1), &[0], false, 0)
+            });
+            assert_eq!(report.removed_rows, 4996 - usize::from(filtered));
+            assert_eq!(report.changed_cells, 6);
+            assert_eq!(s.value(0, 0), Value::Number(1.));
+            assert_eq!(s.value(1, 0), Value::Empty);
+            assert_eq!(s.value(2, 0), Value::Number(2.));
+            assert_eq!(s.value(3, 0), Value::Number(3.));
+            assert_eq!(s.value(3, cols - 1), Value::Number(4.));
+            assert_eq!(s.value(n - 1, cols - 1), Value::Empty);
+            assert_eq!(s.hidden_rows.contains(&25), filtered);
+            if filtered {
+                let visited = work.get("dedup.positions");
+                assert!(
+                    (6..=64).contains(&visited),
+                    "{cols} columns, {visited} positions"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn m5p2b_1369_position_dedup_keeps_offsets_without_scanning_gaps() {
+    use crate::{merge_tables::*, model::DateSystem::D1900, sheet_split::SplitControl};
+    fn src(book: &Workbook) -> MergeSource<'_> {
+        MergeSource {
+            book_label: "data.xlsx".into(),
+            book_stem: "data".into(),
+            book,
+            sheet_index: 0,
+            is_current_book: false,
+        }
+    }
+    let ctl = SplitControl::default();
+    let n = 1800u32;
+    let mut left = Workbook::new_blank();
+    for r in 0..n {
+        left.sheet_mut(0).set(r, 0, number(r as f64));
+    }
+    for col in [10u32, 500] {
+        let mut right = Workbook::new_blank();
+        right.sheet_mut(0).set(0, col, number(7.));
+        right.sheet_mut(0).set(1, col, number(7.));
+        let sources = [src(&left), src(&right)];
+        for dedup in [false, true] {
+            let opts = MergeOptions {
+                mode: MergeMode::ByColumnPosition,
+                header_mode: HeaderMode::NoHeader,
+                deduplicate_rows: dedup,
+                skip_totals: false,
+                include_source_cols: false,
+                sheet_name_prefix: false,
+                include_grand_total: false,
+                target: MergeTarget::NewWorkbook,
+                ..Default::default()
+            };
+            let (p, pwork) = observe(None, || {
+                preview_sources(&sources, D1900, &opts, &ctl).unwrap()
+            });
+            let (out, ework) = observe(None, || {
+                execute_sources(&sources, D1900, &opts, &ctl).unwrap()
+            });
+            let expected = n as usize + 2 - usize::from(dedup);
+            assert_eq!(p.estimated_rows, expected);
+            assert_eq!(out.total_rows, expected);
+            assert_eq!(p.estimated_cols, col as usize + 1);
+            assert_eq!(out.sheets[0].iter().count(), expected);
+            assert_eq!(out.sheets[0].value(7, 0), Value::Number(7.));
+            assert_eq!(out.sheets[0].value(n, 0), Value::Empty);
+            assert_eq!(out.sheets[0].value(n, col), Value::Number(7.));
+            for work in [pwork, ework] {
+                let reads = work.get("merge.signature");
+                if dedup {
+                    assert!(
+                        (n as usize..=4 * expected).contains(&reads),
+                        "col={col}, inspected {reads} cells"
+                    );
+                } else {
+                    assert_eq!(reads, 0);
+                }
+            }
+        }
+    }
+}

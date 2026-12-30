@@ -3788,6 +3788,8 @@ fn reorder_visible_dedup_lines(
             continue;
         }
         for col in c1..=c2 {
+            #[cfg(test)]
+            crate::capacity::expansion_cost::add("dedup.positions", 1);
             if let Some(d) =
                 reorder_delta_cached(sheet, sheet_idx, dst, src, col, false, true, &mut fill_cache)
             {

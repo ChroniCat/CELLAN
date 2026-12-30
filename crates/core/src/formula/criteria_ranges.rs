@@ -634,6 +634,8 @@ impl Calc<'_> {
             macro_rules! accumulate_k {
                 ($k:expr) => {{
                     let k = $k;
+                    #[cfg(test)]
+                    crate::capacity::expansion_cost::add("criteria.updates", 1);
                     if !matches!(accs[k], Acc::Err(_)) {
                         if let Some((s, r, c, _, _)) = amounts {
                             let av = amt_val.get_or_insert_with(|| {

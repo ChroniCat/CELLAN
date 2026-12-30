@@ -4871,3 +4871,6 @@ fn consolidate_late_result_cannot_discard_an_edited_label_option() {
         assert_eq!(check.sheet(0).value(1, 1), Value::Number(42.));
     }
 }
+
+#[cfg(test)]
+mod m5p2b_calc;

@@ -15330,6 +15330,12 @@ impl<'a> Calc<'a> {
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
         });
+        #[cfg(test)]
+        if crate::capacity::expansion_cost::limit("lookup.stop_at", usize::MAX) == 0
+            && let Some(cancel) = self.cancel
+        {
+            cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
         if let Some(shared) = self.shared
             && let Some(ix) = shared.get_composite_lookup(ckey)
         {
@@ -15366,6 +15372,16 @@ impl<'a> Calc<'a> {
 
             for di in 0..n {
                 let cur_off = off + di;
+                #[cfg(test)]
+                {
+                    crate::capacity::expansion_cost::add("lookup.rows", 1);
+                    if cur_off != 0
+                        && crate::capacity::expansion_cost::limit("lookup.stop_at", usize::MAX) == cur_off
+                        && let Some(cancel) = self.cancel
+                    {
+                        cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+                    }
+                }
                 for j in 0..arity {
                     let (si, r1, col, _, _) = ckey[j];
                     let abs_row = r1 as u32 + cur_off as u32;
@@ -32846,3 +32862,6 @@ mod projection_tests {
         }
     }
 }
+
+#[cfg(test)]
+mod m5p2b_calc;

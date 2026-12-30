@@ -6056,3 +6056,6 @@ mod tests {
         assert_eq!(hit.unwrap()[0], 599);
     }
 }
+
+#[cfg(test)]
+mod m5p2b_calc;

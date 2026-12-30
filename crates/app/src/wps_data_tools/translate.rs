@@ -653,6 +653,8 @@ impl TranslatePanel {
                     let mut active_cols = std::collections::HashSet::new();
                     let mut max_src_col = 0u32;
                     for t in &session.plan.targets {
+                        #[cfg(test)]
+                        m5p2b_calc::scanned_target();
                         if session.present[t.unique_idx] {
                             active_cols.insert(t.col);
                             max_src_col = max_src_col.max(t.col);
@@ -1924,3 +1926,6 @@ mod translate_handoff {
         }
     }
 }
+
+#[cfg(test)]
+mod m5p2b_calc;

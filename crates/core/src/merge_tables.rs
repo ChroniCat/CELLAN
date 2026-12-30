@@ -1357,6 +1357,8 @@ fn preview_by_position(
             if opts.deduplicate_rows {
                 row_buf.clear();
                 for col in min_c1..=max_c2 {
+                    #[cfg(test)]
+                    crate::capacity::expansion_cost::add("merge.signature", 1);
                     let (ar, ac) = vertical_merge_anchor(&sh, row, col, first_data);
                     let sid = sh.style_of(ar, ac);
                     let val = normalize_date_value(
@@ -2270,6 +2272,8 @@ fn execute_by_position(
             if opts.deduplicate_rows {
                 row_sig_buf.clear();
                 for abs_c in min_c1..=max_c2 {
+                    #[cfg(test)]
+                    crate::capacity::expansion_cost::add("merge.signature", 1);
                     let dc = (abs_c - min_c1) + src_offset;
                     let (ar, ac) = vertical_merge_anchor(&sh, r, abs_c, first_data);
                     let sid = sh.style_of(ar, ac);
