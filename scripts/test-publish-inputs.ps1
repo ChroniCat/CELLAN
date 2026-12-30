@@ -11,6 +11,11 @@ try {
         try { Assert-CellanUpdateUrl $url } catch { $blocked = $true }
         if (!$blocked) { throw "unsupported source: $url" }
     }
+    foreach ($url in 'http://server:', 'http://server:/dir', 'http://[::1]:/dir') {
+        $blocked = $false
+        try { Assert-CellanUpdateUrl $url } catch { $blocked = $true }
+        if (!$blocked) { throw "empty port accepted for $url" }
+    }
     Assert-CellanUpdateUrl 'http://example.invalid:48768/updates'
     Assert-CellanUpdateUrl 'http://[::1]:48768'
     $guard = $text.IndexOf('Assert-CellanUpdateUrl $UpdateUrl')
