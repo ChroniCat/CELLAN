@@ -559,8 +559,6 @@ pub(crate) fn show(
                         });
                     }
                 });
-            ui.add_space(8.0);
-
             if state.show_home_join_card {
                 // 首页入口：不新建空白工作簿，直接展示精简的「加入局域网协作」卡片
                 egui::Frame::NONE

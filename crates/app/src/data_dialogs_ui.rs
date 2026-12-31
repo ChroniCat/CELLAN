@@ -4273,9 +4273,9 @@ pub(crate) fn show_data_dialog(
     let win_w = if state.dlg.tab == 0 {
         if en { 504.0 } else { 456.0 }
     } else if en {
-        592.0
+        632.0
     } else {
-        516.0
+        560.0
     };
     let pal = theme::palette();
     ui_kit::window(ctx, title, win_w)
@@ -4283,8 +4283,8 @@ pub(crate) fn show_data_dialog(
         .resizable(false)
         .open(&mut open)
         .show(ctx, |ui| {
-            ui.spacing_mut().item_spacing.y = 8.0;
             let dlg = &mut *state.dlg;
+            ui.spacing_mut().item_spacing.y = if dlg.tab == 0 { 8.0 } else { 6.0 };
             let mut can_run = true;
             if dlg.tab == 0 {
                 ui_kit::dialog_card_frame(pal)

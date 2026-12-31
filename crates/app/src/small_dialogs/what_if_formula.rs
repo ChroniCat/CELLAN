@@ -1959,7 +1959,7 @@ pub(crate) fn draw_cross_trace_popup<H: WhatIfFormulaHost>(
                 egui::ScrollArea::vertical()
                     .id_salt("cross_trace_scroll")
                     .max_height(220.0)
-                    .auto_shrink([false, false])
+                    .auto_shrink([false, true])
                     .show(ui, |ui| {
                         ui.visuals_mut().widgets = base_widgets;
                         for &(si, r1, c1, r2, c2) in &targets {
@@ -2146,7 +2146,7 @@ pub(crate) fn name_manager_window<H: WhatIfFormulaHost>(host: &mut H, egui_ctx: 
                     );
                 });
             };
-            ui_kit::list_above(ui, "name_mgr", 96.0, &mut draw_list, |ui| {
+            ui_kit::list_above(ui, "name_mgr", ROW_H, &mut draw_list, |ui| {
             ui.add_space(8.0);
             ui_kit::dialog_card_frame(pal).show(ui, |ui| {
                 ui.set_width(ui.available_width());
@@ -2520,7 +2520,7 @@ pub(crate) fn watch_window<H: WhatIfFormulaHost>(host: &mut H, egui_ctx: &egui::
                         }
                     });
                 };
-                ui_kit::list_above(ui, "watch_window", 96.0, list, |ui| {
+                ui_kit::list_above(ui, "watch_window", 24.0, list, |ui| {
                     if truncated {
                         ui.add_space(8.0);
                         note(ui, tr(

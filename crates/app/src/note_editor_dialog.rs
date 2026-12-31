@@ -29,6 +29,7 @@ pub(crate) struct NoteWindowLayout {
     pub(crate) init_w: f32,
     pub(crate) min_w: f32,
     pub(crate) editor_max_h: f32,
+    pub(crate) scroll_window: bool,
     pub(crate) editor_needs_scroll: bool,
     pub(crate) default_pos: Pos2,
 }
@@ -185,6 +186,7 @@ pub(crate) fn compute_note_window_layout(
         init_w,
         min_w,
         editor_max_h,
+        scroll_window: chrome_overhead + 96.0 > max_h,
         editor_needs_scroll,
         default_pos,
     }
@@ -378,7 +380,7 @@ pub(crate) fn show_note_dialog(
         .id_salt(win_id)
         .block_background(false)
         .fade_in(false)
-        .scrollable(false)
+        .scrollable(layout.scroll_window)
         .resizable(true)
         .default_pos(layout.default_pos)
         .min_width(layout.min_w)
@@ -2128,6 +2130,10 @@ mod tests {
         assert!(layout.is_long_note);
         assert!(layout.show_meta_bar);
         assert!(layout.editor_needs_scroll);
+        assert!(!layout.scroll_window);
+        let compact = Rect::from_min_size(Pos2::ZERO, Vec2::new(506.0, 280.0));
+        let threaded = compute_note_window_layout(compact, &long_text, false, true, false, true, None);
+        assert!(threaded.scroll_window && threaded.editor_max_h >= 96.0);
         assert!(layout.default_pos.x >= screen.left() + 12.0);
         assert!(layout.default_pos.y >= screen.top() + 16.0);
         assert_eq!(format_utc_iso_timestamp(0), "1970-01-01T00:00:00Z");

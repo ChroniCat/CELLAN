@@ -269,6 +269,7 @@ powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File .\script
 | 地址输入与确认拾取 | [`ui_kit::pick_input`、`pick_sheet_input`、`pick_button`](../crates/app/src/ui_kit/range_input.rs) | 按[字段表](dialog-range-picking.md)登记地址形状和工作表范围。已有专用草稿的跨表取数、迷你图使用 `range_input`。三者共用[拾取条、网格交互与选区恢复](../crates/app/src/cell_edit.rs)。业务窗口保留原提交入口和权限校验。 |
 | 预览与固定页脚 | `body_above_footer`、`body_height_above_footer`、`preview_column_width` | 按可用高度预留标准页脚。用滚动区内部的剩余宽度计算列宽，使纵向滚动条占用的宽度只扣一次。保留窄屏下必要的滚动。 |
 | 菜单、下拉、筛选 | `popup_frame`、`popup_item`、`combo_box`、`combo_box_custom`、`combo_option_row`、`filter_list_box` | 普通单选和复选沿用全局主题下的 egui 控件。定制行复用 `check_row`、`checklist_row` 或 `paint_tristate_check`。 |
+| 对话框初始尺寸 | `ui_kit::window`、`body_above_footer`、`body_height_above_footer` | 普通表单给出常用宽度，高度随内容收缩。首次显示会补足小幅溢出，手动调整优先。固定页脚时用 `.scrollable(false)` 配合 `body_above_footer`。嵌套列表根据实测剩余高度预留页脚和状态行，在滚动区内部按可用宽度分列。 |
 | 对话框多列列表 | `list_table`、`list_above`、`list_table_height` | 表头固定，表头与各行共用列宽，只绘制可见行。外层窗口设 `.scrollable(false)`，列表下方的表单和按钮放进 `list_above`。 |
 | 步进、滑杆、进度 | `spin`、`VectorSlider`、`slider_edit_finished`、`progress_bar` | 缩放比例使用 `vector_zoom_slider`。需要确认的弹窗跨帧保存草稿，确认后才走既有提交入口。 |
 | 标签和侧栏 | `dialog_tabs`、`side_panel_card(...).with_header()`、`side_panel_header`、`side_panel_body` | 复用页签、外框、留白与裁剪。专有画布和图标可以定制绘制，沿用已有调色板与交互。 |

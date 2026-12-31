@@ -3,7 +3,7 @@
 //! 后台独立 `.xlsx` 导出、超链接目录、Headless UI 交互及 TCP 协作房间同步。
 
 use super::manage::{ManagePanel, ManageTab, RenameKind, StructureAction};
-use super::split_tests::{click, draw};
+use super::split_tests::{click, draw, find_label_bounds, render_at};
 use super::*;
 use crate::data_reorder::{sort_apps_with_baseline, until};
 use crate::test_env::TestEnv;
@@ -711,6 +711,48 @@ fn manage_collab_room_syncs_batch_rename_sort_visibility_and_tab_color() {
 }
 
 #[test]
+fn manage_stacks_narrow_panels_and_restores_columns_without_losing_draft() {
+    let _env = TestEnv::new("manage-narrow-reflow");
+    let ctx = egui::Context::default();
+    let mut app = new_app(&ctx);
+    crate::install_fonts(&ctx);
+    seed_sheets(&mut app.wb, &["东部", "西部"]);
+    for (i, sheet) in app.wb.sheets.iter_mut().enumerate() {
+        sheet.set(1, 1, wps_data::text_cell(format!("门店{i}")));
+    }
+    app.ribbon_action("ManageWorksheets", &ctx);
+    let all = all_identities(&app.wb);
+    let panel = app.dialogs.data.wps_data_dialog.as_mut().unwrap().manage.as_mut().unwrap();
+    panel.selected = all.clone();
+    panel.rename_kind = RenameKind::FromCell;
+    panel.cell_ref = "B2".into();
+    let before = (app.undo.depth(), app.wb.dirty);
+    for (w, h, stacked) in [(1366.0, 768.0, false), (480.0, 900.0, true), (1366.0, 768.0, false)] {
+        let out = render_at(&mut app, &ctx, w, h);
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(w, h));
+        let visible = |label: &str| {
+            let (r, clip) = out.shapes.iter()
+                .find_map(|s| find_label_bounds(&s.shape, label).map(|r| (r, s.clip_rect)))
+                .unwrap_or_else(|| panic!("{w}x{h} missing {label}"));
+            assert!(clip.contains_rect(r) && screen.contains_rect(r), "{w}x{h} {label} {r:?} {clip:?}");
+            r
+        };
+        let sheets = visible("工作表列表");
+        let rules = visible("重命名规则");
+        if stacked {
+            assert!(rules.top() > sheets.bottom() && (sheets.left() - rules.left()).abs() < 1.0);
+        } else {
+            assert!(rules.left() > sheets.right() && (sheets.top() - rules.top()).abs() < 1.0);
+        }
+        assert!(visible("拾取").bottom() < visible("重命名 2 张表").top());
+        let panel = app.dialogs.data.wps_data_dialog.as_ref().unwrap().manage.as_ref().unwrap();
+        assert_eq!(panel.cell_ref, "B2");
+        assert_eq!(panel.selected, all);
+        assert_eq!((app.undo.depth(), app.wb.dirty), before);
+    }
+}
+
+#[test]
 fn manage_small_screen_all_five_tabs_keep_footer_and_badges_visible() {
     let env = TestEnv::new("manage-small-screen-five-tabs");
     let ctx = egui::Context::default();
@@ -728,31 +770,6 @@ fn manage_small_screen_all_five_tabs_keep_footer_and_badges_visible() {
         sh.set(1, 0, Cell { value: Value::Number(100.0 + idx as f64), formula: None });
     }
     let all = all_identities(&app.wb);
-
-    fn find_label_bounds(shape: &egui::epaint::Shape, label: &str) -> Option<egui::Rect> {
-        match shape {
-            egui::epaint::Shape::Text(t) if t.galley.text() == label => {
-                Some(egui::Rect::from_min_size(t.pos, t.galley.size()))
-            }
-            egui::epaint::Shape::Vec(v) => v.iter().find_map(|s| find_label_bounds(s, label)),
-            _ => None,
-        }
-    }
-
-    let render_at = |app: &mut SheetApp, w: f32, h: f32| {
-        let mut out = None;
-        for _ in 0..3 {
-            let input = egui::RawInput {
-                screen_rect: Some(egui::Rect::from_min_size(
-                    egui::Pos2::ZERO,
-                    egui::vec2(w, h),
-                )),
-                ..Default::default()
-            };
-            out = Some(ctx.run(input, |ctx| app.show_wps_data_tools(ctx)));
-        }
-        out.unwrap()
-    };
 
     let first_three: std::collections::HashSet<u64> = app
         .wb
@@ -802,7 +819,7 @@ fn manage_small_screen_all_five_tabs_keep_footer_and_badges_visible() {
                     p.sort_order = SortOrder::Reverse;
                 }
             }
-            let out = render_at(&mut app, vw, vh);
+            let out = render_at(&mut app, &ctx, vw, vh);
             for btn in [expected_ok, "取消"] {
                 let (rect, clip) = out
                     .shapes

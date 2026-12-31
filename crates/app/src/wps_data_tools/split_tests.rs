@@ -65,6 +65,29 @@ pub(super) fn screen_texts(out: &egui::FullOutput) -> Vec<String> {
     acc
 }
 
+/// 让弹窗定位、滚动区和字体测量稳定后读取实际控件的绘制边界。
+pub(super) fn find_label_bounds(shape: &egui::epaint::Shape, label: &str) -> Option<egui::Rect> {
+    match shape {
+        egui::epaint::Shape::Text(t) if t.galley.text() == label => {
+            Some(egui::Rect::from_min_size(t.pos, t.galley.size()))
+        }
+        egui::epaint::Shape::Vec(v) => v.iter().find_map(|s| find_label_bounds(s, label)),
+        _ => None,
+    }
+}
+
+pub(super) fn render_at(app: &mut SheetApp, ctx: &egui::Context, w: f32, h: f32) -> egui::FullOutput {
+    let mut out = egui::FullOutput::default();
+    for _ in 0..3 {
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(w, h))),
+            ..Default::default()
+        };
+        out = ctx.run(input, |ctx| app.show_wps_data_tools(ctx));
+    }
+    out
+}
+
 pub(super) fn frame(app: &mut SheetApp, ctx: &egui::Context, events: Vec<egui::Event>) -> egui::FullOutput {
     let input = egui::RawInput {
         screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1366.0, 768.0))),

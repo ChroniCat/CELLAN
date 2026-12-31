@@ -440,13 +440,16 @@ pub(crate) fn zh_preview_window<H: ReviewSecurityHost>(host: &mut H, egui_ctx: &
                     egui::ScrollArea::vertical()
                         .id_salt("zh_preview_scroll")
                         .max_height(330.0)
-                        .auto_shrink([false, false])
+                        .auto_shrink([false, true])
                         .show_rows(
                             ui,
                             20.0,
                             ctx.review.zh_preview.len(),
                             |ui, row_range| {
                                 ui.visuals_mut().widgets = base_widgets.clone();
+                                let col_w = ui_kit::preview_column_width(
+                                    ui, 2, 110.0 + 16.0, ui.spacing().item_spacing.x * 1.5, 48.0, 280.0,
+                                );
                                 for idx in row_range {
                                     let (si, r, c, ref old, ref new) = ctx.review.zh_preview[idx];
                                     ui.horizontal(|ui| {
@@ -467,7 +470,7 @@ pub(crate) fn zh_preview_window<H: ReviewSecurityHost>(host: &mut H, egui_ctx: &
                                             .truncate(),
                                         );
                                         ui.add_sized(
-                                            [210.0, 20.0],
+                                            [col_w, 20.0],
                                             egui::Label::new(
                                                 egui::RichText::new(old.as_str())
                                                     .size(11.0)
@@ -481,7 +484,7 @@ pub(crate) fn zh_preview_window<H: ReviewSecurityHost>(host: &mut H, egui_ctx: &
                                                 .color(pal.text_muted),
                                         );
                                         ui.add_sized(
-                                            [210.0, 20.0],
+                                            [col_w, 20.0],
                                             egui::Label::new(
                                                 egui::RichText::new(new.as_str())
                                                     .size(11.0)
@@ -1133,7 +1136,7 @@ pub(crate) fn proof_window<H: ReviewSecurityHost>(host: &mut H, egui_ctx: &egui:
                     egui::ScrollArea::vertical()
                         .id_salt("proof_list_scroll")
                         .max_height(320.0)
-                        .auto_shrink([false, false])
+                        .auto_shrink([false, true])
                         .show_rows(ui, 22.0, rows_view.len(), |ui, row_range| {
                             ui.visuals_mut().widgets = base_widgets.clone();
                             for vr in row_range {
@@ -1568,7 +1571,7 @@ pub(crate) fn error_window<H: ReviewSecurityHost>(host: &mut H, egui_ctx: &egui:
                     egui::ScrollArea::vertical()
                         .id_salt("error_list_scroll")
                         .max_height(320.0)
-                        .auto_shrink([false, false])
+                        .auto_shrink([false, true])
                         .show_rows(
                             ui,
                             20.0,
@@ -2761,7 +2764,7 @@ pub(crate) fn a11y_window<H: ReviewSecurityHost>(host: &mut H, egui_ctx: &egui::
                     );
                 });
             };
-            ui_kit::list_above(ui, "a11y_window", 96.0, draw_list, |ui| {
+            ui_kit::list_above(ui, "a11y_window", 24.0, draw_list, |ui| {
             ui_kit::footer_split(
                 ui,
                 |ui| {

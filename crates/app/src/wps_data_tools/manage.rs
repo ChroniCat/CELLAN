@@ -826,12 +826,11 @@ impl ManagePanel {
             }
         });
 
-        let chrome_h = 232.0
-            + if !self.error.is_empty() { 76.0 } else { 0.0 }
+        // 页签换行后的实际剩余高度才是正文预算。列表自身保持有界。
+        let status_h = if !self.error.is_empty() { 76.0 } else { 0.0 }
             + if self.exported.is_some() { 96.0 } else { 0.0 }
-            + if running { 30.0 } else { 0.0 };
-        let body_max_h = (ui.ctx().screen_rect().height() - chrome_h).clamp(96.0, 480.0);
-        let list_h = (body_max_h - 116.0).clamp(88.0, 260.0);
+            + if running { 34.0 } else { 26.0 };
+        let body_max_h = (ui_kit::body_height_above_footer(ui) - status_h).max(1.0);
 
         ui_kit::style_list_scrollbar(ui);
         egui::ScrollArea::vertical()
@@ -840,18 +839,27 @@ impl ManagePanel {
             .auto_shrink([false, true])
             .show(ui, |ui| {
                 let total_w = ui.available_width();
-                let left_w = (total_w * 0.37).clamp(210.0, 276.0);
-                let right_w = (total_w - left_w - 12.0).max(260.0);
+                // 选表栏和命名模板一行放不下时上下排，保留足够的操作区宽度。
+                let gap = 12.0;
+                let min_tools_w = if is_en() { 360.0 } else { 340.0 };
+                let stacked = total_w < 210.0 + gap + min_tools_w;
+                let (layout, left_w, right_w) = if stacked {
+                    (egui::Layout::top_down(egui::Align::Min), total_w, total_w)
+                } else {
+                    let left = (total_w * 0.37).clamp(210.0, 276.0).min(total_w - gap - min_tools_w);
+                    (egui::Layout::left_to_right(egui::Align::Min), left, total_w - left - gap)
+                };
+                let list_h = (body_max_h - 116.0).clamp(88.0, if stacked { 136.0 } else { 260.0 });
                 ui.add_enabled_ui(!running, |ui| {
-                    ui.horizontal_top(|ui| {
-                        ui.spacing_mut().item_spacing.x = 12.0;
-                        // 左栏：工作表总览与多选器
+                    ui.with_layout(layout, |ui| {
+                        ui.spacing_mut().item_spacing.x = gap;
+                        // 工作表总览与多选器
                         ui.vertical(|ui| {
                             ui.set_width(left_w);
                             ui.set_max_width(left_w);
                             self.sheet_selector_panel(ui, list_h);
                         });
-                        // 右栏：当前模式的参数与实时预览
+                        // 当前模式的参数与实时预览
                         ui.vertical(|ui| {
                             ui.set_width(right_w);
                             ui.set_max_width(right_w);
@@ -869,6 +877,7 @@ impl ManagePanel {
                         });
                     });
                 });
+                ui_kit::scroll_to_focused_control(ui);
             });
 
         // 导出完成提示条与「打开文件夹」
@@ -998,7 +1007,7 @@ impl ManagePanel {
             .collect();
     }
 
-    /// 左侧工作表列表（支持搜索、快捷选择芯片、可见/隐藏徽标、标签色点与轻量维度统计）。
+    /// 工作表列表（支持搜索、快捷选择芯片、可见/隐藏徽标、标签色点与轻量维度统计）。
     fn sheet_selector_panel(&mut self, ui: &mut egui::Ui, list_h: f32) {
         let pal = crate::theme::palette();
         ui_kit::dialog_section_title(ui, pick("工作表列表", "Worksheets"));
@@ -1306,7 +1315,7 @@ impl ManagePanel {
                 ui,
                 ui_kit::StateKind::Empty,
                 pick("尚未选择工作表", "No worksheets selected"),
-                pick("请在左侧勾选需要重命名的工作表。", "Select worksheets on the left."),
+                pick("请勾选需要重命名的工作表。", "Select worksheets to rename."),
             );
             return;
         }
@@ -2130,7 +2139,7 @@ impl ManagePanel {
                     if rows.is_empty() {
                         ui.label(
                             egui::RichText::new(pick(
-                                "请在左侧勾选要纳入目录的工作表",
+                                "请勾选要纳入目录的工作表",
                                 "Select worksheets to include in the directory",
                             ))
                             .size(ui_kit::T_SMALL)

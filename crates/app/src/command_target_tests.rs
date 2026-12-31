@@ -153,6 +153,45 @@ impl Window {
     }
 }
 
+#[test]
+fn dialog_layout_tracks_viewport_across_languages() {
+    use crate::i18n::{self, AppLang};
+    let env = TestEnv::new("dialog-layout-viewport");
+    let saved_lang = i18n::current_lang();
+    for lang in [AppLang::ZhCn, AppLang::EnUs] {
+        for (action, salt) in [
+            ("OpenOptions", "cellan_options_dialog"),
+            ("OpenBackupCenter", "cellan_backup_center_dialog"),
+            ("BatchInsertCellImages", "batch_cell_image_tools"),
+            ("ExportSelectionImage", "image_export_dialog"),
+            ("A11yChecker", "a11y_checker"),
+        ] {
+            let mut w = Window::new(&env);
+            crate::install_fonts(&w.ctx);
+            w.app.app.prefs.lang = lang as u8;
+            i18n::set_current_lang(lang);
+            w.app.wb.sheet_mut(0).set(0, 0, number(42.0));
+            w.frame(vec![]);
+            w.app.ribbon_action(action, &w.ctx);
+            let area = egui::Id::new(("dlgwin_id", salt)).with("area");
+            for (width, height) in [(1366.0, 768.0), (680.0, 480.0), (506.0, 280.0), (1600.0, 1000.0)] {
+                w.viewport = egui::vec2(width, height);
+                w.settle();
+                w.frame(vec![]);
+                let screen = Rect::from_min_size(Pos2::ZERO, w.viewport);
+                let r = w.ctx.memory(|m| m.area_rect(area))
+                    .unwrap_or_else(|| panic!("{action} {lang:?} did not open"));
+                assert!(screen.contains_rect(r), "{action} {lang:?} {screen:?} {r:?}");
+                if action != "A11yChecker" {
+                    assert!((r.center() - screen.center()).length() < 5.0,
+                        "{action} {lang:?} {screen:?} {r:?}");
+                }
+            }
+        }
+    }
+    i18n::set_current_lang(saved_lang);
+}
+
 fn validate(sheet: &mut Sheet, cell: (u32, u32), warning: bool) {
     use sheetcore::dv::{DataValidation, DvKind, DvOp, DvStyle};
     sheet.dv.push(DataValidation {

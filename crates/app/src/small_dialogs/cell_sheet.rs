@@ -3629,7 +3629,8 @@ pub(crate) fn symbol_window<H: CellSheetHost>(host: &mut H, egui_ctx: &egui::Con
                 ui_kit::style_list_scrollbar(ui);
                 egui::ScrollArea::vertical()
                     .id_salt("symbol_list_scroll")
-                    .max_height(320.0)
+                    .max_height(ui_kit::body_height_above_footer(ui).min(320.0))
+                    .min_scrolled_height(0.0)
                     .auto_shrink([false, false])
                     .show(ui, |ui| {
                         ui.visuals_mut().widgets = base_widgets;
@@ -4027,7 +4028,7 @@ pub(crate) fn unhide_window<H: CellSheetHost>(host: &mut H, egui_ctx: &egui::Con
                 egui::ScrollArea::vertical()
                     .id_salt("unhide_list_scroll")
                     .max_height(240.0)
-                    .auto_shrink([false, false])
+                    .auto_shrink([false, true])
                     .show(ui, |ui| {
                         ui.visuals_mut().widgets = base_widgets;
                         ui.spacing_mut().item_spacing.y = 2.0;

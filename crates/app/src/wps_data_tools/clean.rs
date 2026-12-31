@@ -608,8 +608,8 @@ impl CleanPanel {
         active: (u32, u32),
         rects: &[Rect],
     ) -> CleanEvent {
-        let chrome_h = 184.0 + if !self.error.is_empty() { 96.0 } else { 0.0 };
-        let body_max_h = (ui.ctx().screen_rect().height() - chrome_h).clamp(160.0, 560.0);
+        let status_h = 26.0 + if self.error.is_empty() { 0.0 } else { 96.0 };
+        let body_max_h = (ui_kit::body_height_above_footer(ui) - status_h).max(1.0);
         ui_kit::style_list_scrollbar(ui);
         egui::ScrollArea::vertical()
             .id_salt("clean_body_scroll")

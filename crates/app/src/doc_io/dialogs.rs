@@ -905,7 +905,13 @@ pub(crate) fn tab_close_confirm_dialog<H: DocIoHost>(host: &mut H, ctx: &egui::C
             "Choose where to save this workbook, or click Don't Save to close without saving.",
         )
     };
-    ui_kit::window(ctx, tr("保存更改", "Save Changes"), 460.0)
+    // A detached workbook may offer five actions, including the longer copy option.
+    let width = if missing_media_detached {
+        if en { 660.0 } else { 560.0 }
+    } else {
+        460.0
+    };
+    ui_kit::window(ctx, tr("保存更改", "Save Changes"), width)
         .open(&mut open_win)
         .resizable(false)
         .show(ctx, |ui| {
@@ -932,24 +938,25 @@ pub(crate) fn tab_close_confirm_dialog<H: DocIoHost>(host: &mut H, ctx: &egui::C
                 if ui_kit::secondary_button(ui, tr("不保存", "Don't Save")).clicked() {
                     action = 2;
                 }
-                if missing_media_detached
-                    && ui_kit::secondary_button(
-                        ui,
-                        tr("不含缺失图片另存", "Save without missing pictures"),
-                    )
-                    .clicked()
+                if missing_media_detached {
+                    let label = tr("不含缺失图片另存", "Save without missing pictures");
+                    let short = en && ui.available_width() < 240.0;
+                    if ui_kit::secondary_button(ui, if short { "Save (skip missing)" } else { label })
+                        .on_hover_text(label)
+                        .clicked()
+                    {
+                        action = 5;
+                    }
+                }
+                if (retry || has_saveable_path)
+                    && ui_kit::footer_button_scope(ui, !checking_pictures, |ui| {
+                        ui_kit::secondary_button(ui, tr("另存为", "Save As")).clicked()
+                    })
                 {
-                    action = 5;
+                    action = 4;
                 }
-                if retry || has_saveable_path {
-                    ui.add_enabled_ui(!checking_pictures, |ui| {
-                        if ui_kit::secondary_button(ui, tr("另存为", "Save As")).clicked() {
-                            action = 4;
-                        }
-                    });
-                }
-                ui.add_enabled_ui(!(checking_pictures && save_picks_path), |ui| {
-                    if ui_kit::primary_button(
+                if ui_kit::footer_button_scope(ui, !(checking_pictures && save_picks_path), |ui| {
+                    ui_kit::primary_button(
                         ui,
                         if retry {
                             tr("重试", "Retry")
@@ -958,10 +965,9 @@ pub(crate) fn tab_close_confirm_dialog<H: DocIoHost>(host: &mut H, ctx: &egui::C
                         },
                     )
                     .clicked()
-                    {
-                        action = 1;
-                    }
-                });
+                }) {
+                    action = 1;
+                }
             });
         });
     if !open_win {
@@ -1800,6 +1806,86 @@ pub(crate) fn update_dialog<H: DocIoHost>(host: &mut H, ctx: &egui::Context) {
         if do_switch_source {
             tabs::spawn_update_check(host, true, Some(ctx.clone()));
         }
+    }
+}
+
+#[cfg(test)]
+mod close_dialog_tests {
+    use super::*;
+    use crate::i18n::{self, AppLang, pick};
+    use crate::{SheetApp, test_env::TestEnv};
+
+    #[test]
+    fn save_changes_actions_fit_wide_and_narrow_windows() {
+        let _env = TestEnv::new("save-actions-layout");
+        let original_lang = i18n::current_lang();
+        for lang in [AppLang::ZhCn, AppLang::EnUs] {
+            let ctx = egui::Context::default();
+            let mut app = SheetApp::new_with_context(&ctx, None);
+            ctx.enable_accesskit();
+            i18n::set_current_lang(lang);
+            app.wb.dirty = true;
+            app.wb.sheets[0].pictures.push(sheetcore::pic::Picture {
+                part: "xl/media/missing.png".into(),
+                ..Default::default()
+            });
+            let title = pick("保存更改", "Save Changes");
+            let area = egui::Id::new(("dlgwin", title)).with("area");
+            for (width, height) in [(760.0, 420.0), (460.0, 420.0), (260.0, 580.0)] {
+                let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(width, height));
+                app.workspace.tab_close_confirm = Some(app.doc_uid);
+                app.workspace.close_save_error = Some("Missing picture".into());
+                let draw = |app: &mut SheetApp, events| {
+                    ctx.run(
+                        egui::RawInput { screen_rect: Some(screen), events, ..Default::default() },
+                        |ctx| tab_close_confirm_dialog(app, ctx),
+                    )
+                };
+                for _ in 0..5 {
+                    let _ = draw(&mut app, vec![]);
+                }
+                let out = draw(&mut app, vec![]);
+                let dialog = ctx.memory(|m| m.area_rect(area)).unwrap();
+                assert!(screen.expand(1.0).contains_rect(dialog), "{lang:?} {width} {dialog:?}");
+                let tree = out.platform_output.accesskit_update.unwrap();
+                let labels = [
+                    pick("取消", "Cancel"),
+                    pick("不保存", "Don't Save"),
+                    pick("不含缺失图片另存", if width < 300.0 { "Save (skip missing)" } else { "Save without missing pictures" }),
+                    pick("另存为", "Save As"),
+                    pick("重试", "Retry"),
+                ];
+                let buttons = labels.map(|label| {
+                    let b = tree.nodes.iter().find_map(|(_, n)| {
+                        (n.role() == egui::accesskit::Role::Button && n.label() == Some(label))
+                            .then(|| n.bounds()).flatten()
+                    }).unwrap_or_else(|| panic!("missing {label} at {width}"));
+                    let rect = egui::Rect::from_min_max(
+                        egui::pos2(b.x0 as f32, b.y0 as f32),
+                        egui::pos2(b.x1 as f32, b.y1 as f32),
+                    );
+                    assert!(dialog.shrink(16.0).contains_rect(rect), "{label} {rect:?} in {dialog:?}");
+                    rect
+                });
+                for (i, button) in buttons.iter().enumerate() {
+                    assert!(buttons[..i].iter().all(|b| !b.intersects(*button)));
+                }
+                let one_row = buttons.iter().all(|b| (b.top() - buttons[0].top()).abs() < 1.0);
+                assert_eq!(one_row, width >= 760.0, "{lang:?} {width} {buttons:?}");
+                let pos = buttons[0].center();
+                for pressed in [true, false] {
+                    let _ = draw(&mut app, vec![
+                        egui::Event::PointerMoved(pos),
+                        egui::Event::PointerButton {
+                            pos, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE,
+                        },
+                    ]);
+                }
+                assert!(app.workspace.tab_close_confirm.is_none());
+                assert!(app.wb.dirty && app.tasks.saving.is_none());
+            }
+        }
+        i18n::set_current_lang(original_lang);
     }
 }
 

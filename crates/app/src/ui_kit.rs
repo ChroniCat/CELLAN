@@ -2816,16 +2816,22 @@ pub(crate) fn preview_column_width(
 /// Keep the standard action row outside the scroll area on short screens.
 /// The parent dialog opts out of scrolling so its body height is bounded.
 pub(crate) fn body_above_footer(ui: &mut egui::Ui, add: impl FnOnce(&mut egui::Ui)) {
-    egui::ScrollArea::vertical()
-        .id_salt("body_above_footer")
-        .max_height(body_height_above_footer(ui))
+    scroll_dialog_body(ui, body_height_above_footer(ui), add);
+}
+
+/// 窄屏上固定宽度的控件也要能滚到，不允许它们把标题栏和窗口外框撑出视口。
+fn scroll_dialog_body(ui: &mut egui::Ui, height: f32, add: impl FnOnce(&mut egui::Ui)) -> Vec2 {
+    egui::ScrollArea::both()
+        .max_height(height)
+        .min_scrolled_width(0.0)
         .min_scrolled_height(0.0)
         .auto_shrink([false, true])
         .animated(false)
         .show(ui, |ui| {
             add(ui);
             scroll_to_focused_control(ui);
-        });
+        })
+        .content_size
 }
 
 /// 对话框底部的按钮行（右对齐，统一 12px 呼吸留白与细分割线）
@@ -2833,7 +2839,7 @@ pub fn footer(ui: &mut egui::Ui, add: impl FnOnce(&mut egui::Ui)) {
     footer_separator(ui);
     ui.allocate_ui_with_layout(
         Vec2::new(ui.available_width(), 32.0),
-        egui::Layout::right_to_left(egui::Align::Center),
+        egui::Layout::right_to_left(egui::Align::Center).with_main_wrap(true),
         |ui| {
             ui.spacing_mut().item_spacing.x = 8.0;
             add(ui);
@@ -2862,6 +2868,16 @@ pub fn footer_split(
     );
 }
 
+/// add_enabled_ui 会按当前行剩余宽度创建子区域，须在进入前为按钮换行。
+pub(crate) fn footer_button_scope(
+    ui: &mut egui::Ui, enabled: bool, add: impl FnOnce(&mut egui::Ui) -> bool,
+) -> bool {
+    if ui.available_size_before_wrap().x < crate::tokens::dialog::ACTION_MIN[0] {
+        ui.end_row();
+    }
+    ui.add_enabled_ui(enabled, add).inner
+}
+
 /// 标准 Windows / Fluent 底部确认栏：统一右对齐且固定顺序 **`[主按钮（确定）] [次按钮（取消）]`**。
 /// 返回 `(ok_clicked, cancel_clicked)`。
 pub fn footer_ok_cancel(
@@ -2877,10 +2893,7 @@ pub fn footer_ok_cancel(
         if secondary_button(ui, cancel_label).clicked() {
             cancel_clicked = true;
         }
-        if ui
-            .add_enabled_ui(ok_enabled, |ui| primary_button(ui, ok_label).clicked())
-            .inner
-        {
+        if footer_button_scope(ui, ok_enabled, |ui| primary_button(ui, ok_label).clicked()) {
             ok_clicked = true;
         }
     });
@@ -5417,6 +5430,26 @@ impl Dlg {
         Some(egui::InnerResponse::new(inner.expect("dialog body runs whenever the dialog is shown"), response))
     }
 
+    /// 只补足小幅溢出，保留数据表与长文本的滚动区域。手动尺寸由调用方优先处理。
+    fn fit_opening_size(&self, ui: &egui::Ui, width: f32, limit: f32, content: Vec2) -> Vec2 {
+        let mut fitted = Vec2::new(self.width, self.height);
+        let size = content.ceil();
+        if self.height > 0.0 && size.y > self.height && size.y <= (self.height + 96.0).min(limit) {
+            fitted.y = size.y;
+        }
+
+        // 纵向滚动条要到下一帧才占宽，避免刚好放下的一行因此又出现横向滚动条。
+        let visible_h = if fitted.y > 0.0 { fitted.y.min(limit) } else { limit };
+        let scrollbar = if size.y > visible_h { ui.spacing().scroll.allocated_width() } else { 0.0 };
+        let needed = size.x + scrollbar + 2.0 * f32::from(crate::tokens::dialog::INSET);
+        let available = ui.ctx().screen_rect().width() - 16.0;
+        let max_w = self.max_width.unwrap_or(available).min(available);
+        if needed > width && needed - width <= (width / 3.0).min(160.0) && needed <= max_w {
+            fitted.x = needed;
+        }
+        fitted
+    }
+
     /// `show` 的非泛型内核，全程序只编译一份；窗口、焦点与关闭逻辑写在这里，不要写进泛型外壳。
     /// 返回 `Some` 时 `add` 恰好执行过一次；对话框未打开时返回 `None` 且不执行。
     fn show_dyn(self, ctx: &egui::Context, add: &mut dyn FnMut(&mut egui::Ui)) -> Option<Response> {
@@ -5494,8 +5527,15 @@ impl Dlg {
         let measured = ctx.memory(|m| m.area_rect(id.with("area")));
         // Only a drag gives the dialog a preferred size. A temporary viewport
         // constraint (small window, high DPI) must not replace its default.
-        let preferred = ctx.data(|d| d.get_temp::<Vec2>(id.with("preferred_size")))
-            .unwrap_or(Vec2::new(self.width, self.height));
+        let default_size = Vec2::new(self.width, self.height);
+        let manual = ctx.data(|d| d.get_temp::<Vec2>(id.with("preferred_size")));
+        // 首次打开或可用空间改变时只测一次。重开沿用已测尺寸，表单编辑和长列表不反复撑大窗口。
+        let fit_id = id.with("opening_fit");
+        let fit = ctx.data(|d| d.get_temp::<(Rect, Vec2, Vec2)>(fit_id))
+            .filter(|(viewport, base, _)| *viewport == screen && *base == default_size);
+        let preferred = manual.or_else(|| fit.map(|(_, _, size)| size)).unwrap_or(default_size);
+        let measure_fit = self.scrollable && manual.is_none() && fit.is_none();
+        let mut fitted = default_size;
         let min_w = self.min_width.min((screen.width() - 16.0).max(200.0));
         let mut w = dialog_width(preferred.x.max(min_w), screen);
         if let Some(max_w) = self.max_width {
@@ -5503,32 +5543,33 @@ impl Dlg {
         }
         let mut h = preferred.y;
         let mut resized = false;
-        let mut pos = ctx
+        let saved_pos = ctx
             .data(|d| d.get_temp::<(Rect, egui::Pos2)>(id.with("pos")))
             .filter(|(previous, _)| *previous == screen)
-            .map(|(_, pos)| pos)
-            .unwrap_or_else(|| {
-                if let Some(p) = self.default_pos {
-                    return p;
-                }
-                let (a, off) = self
-                    .anchor
-                    .unwrap_or((egui::Align2::CENTER_CENTER, [0.0, 0.0]));
-                let est_h = measured.map_or_else(
-                    || if h > 0.0 { h + 80.0 } else { 420.0 },
-                    |r| r.height(),
-                ).min(screen.height() - 8.0);
-                if self.companion && self.anchor.is_none() {
-                    // 让开功能区与编辑栏，靠右停放，左侧数据保持可见；矮屏则上移以免底部按钮出界。
-                    let dock = beside_grid_pos(ctx, w);
-                    return egui::pos2(dock.x, dock.y.min(screen.bottom() - est_h - 8.0));
-                }
-                let p = a.align_size_within_rect(
-                    egui::vec2(w, est_h),
-                    screen,
-                );
-                p.min + egui::vec2(off[0], off[1])
-            });
+            .map(|(_, pos)| pos);
+        let mut moved = false;
+        let mut pos = saved_pos.unwrap_or_else(|| {
+            if let Some(p) = self.default_pos {
+                return p;
+            }
+            let (a, off) = self
+                .anchor
+                .unwrap_or((egui::Align2::CENTER_CENTER, [0.0, 0.0]));
+            let est_h = measured.map_or_else(
+                || if h > 0.0 { h + 80.0 } else { 420.0 },
+                |r| r.height(),
+            ).min(screen.height() - 8.0);
+            if self.companion && self.anchor.is_none() {
+                // 让开功能区与编辑栏，靠右停放，左侧数据保持可见；矮屏则上移以免底部按钮出界。
+                let dock = beside_grid_pos(ctx, w);
+                return egui::pos2(dock.x, dock.y.min(screen.bottom() - est_h - 8.0));
+            }
+            let p = a.align_size_within_rect(
+                egui::vec2(w, est_h),
+                screen,
+            );
+            p.min + egui::vec2(off[0], off[1])
+        });
         pos.x = pos.x.clamp(screen.left() + 4.0, (screen.right() - w - 4.0).max(screen.left() + 4.0));
         pos.y = pos.y.clamp(screen.top() + 4.0, (screen.bottom() - 40.0).max(screen.top() + 4.0));
         let mut closed = false;
@@ -5685,6 +5726,7 @@ impl Dlg {
                             }
                         }
                         if tresp.dragged() {
+                            moved = true;
                             pos += tresp.drag_delta();
                         }
                         let body = egui::Frame::NONE.inner_margin(egui::Margin::symmetric(dialog::INSET, 16));
@@ -5715,15 +5757,10 @@ impl Dlg {
                                 let body_height = if h > 0.0 { h.min(limit) } else { limit };
                                 ui.set_max_height(body_height);
                                 if self.scrollable {
-                                    egui::ScrollArea::vertical()
-                                        .max_height(body_height)
-                                        .min_scrolled_height(0.0)
-                                        .animated(false)
-                                        .auto_shrink([false, true])
-                                        .show(ui, |ui| {
-                                            add(ui);
-                                            scroll_to_focused_control(ui);
-                                        });
+                                    let size = scroll_dialog_body(ui, body_height, add);
+                                    if measure_fit {
+                                        fitted = self.fit_opening_size(ui, w, limit, size);
+                                    }
                                 } else {
                                     add(ui);
                                 }
@@ -5868,16 +5905,23 @@ impl Dlg {
                 }
             }
         }
+        let fitting = measure_fit && fitted != default_size;
+        let stable = measured.is_some_and(|r| (r.size() - out.response.rect.size()).abs().max_elem() < 1.0);
         ctx.data_mut(|d| {
-            // Area 首帧只测量。等真实高度可用再保存初始锚点，并保留后续拖动的位置。
-            if measured.is_some() {
+            if measure_fit {
+                d.insert_temp(fit_id, (screen, default_size, fitted));
+            }
+            // 切换屏幕时 Area 仍保存旧高度，等真实尺寸稳定再记住锚点。手动拖动立即生效。
+            if moved || resized || (saved_pos.is_none() && stable && !fitting) {
                 d.insert_temp(id.with("pos"), (screen, pos));
             }
             if resized {
                 d.insert_temp(id.with("preferred_size"), Vec2::new(w, h));
             }
         });
-        let _ = self.resizable;
+        if fitting {
+            ctx.request_repaint();
+        }
         Some(out.response)
     }
 }
@@ -6299,10 +6343,10 @@ pub fn dialog_side_tabs(ui: &mut egui::Ui, sel: &mut u8, tabs: &[&str], height: 
     const NAV_W: f32 = 132.0;
     const ROW_H: f32 = 32.0;
     const GAP: f32 = 14.0;
-    if ui.available_width() < 560.0 {
+    if ui.available_width() < 560.0 || height < tabs.len() as f32 * (ROW_H + 2.0) {
         let top = ui.cursor().top();
         dialog_tabs(ui, sel, tabs);
-        let left = (height - (ui.cursor().top() - top)).max(120.0);
+        let left = (height - (ui.cursor().top() - top)).max(1.0);
         let (rect, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), left), Sense::hover());
         return ui.new_child(egui::UiBuilder::new().id_salt("dialog_side_body").max_rect(rect));
     }
@@ -6794,16 +6838,14 @@ pub fn dialog_segmented_pills<T: Copy + PartialEq>(
 
 /// 表单的一行：定宽字段名 + 内容
 pub fn field(ui: &mut egui::Ui, label: &str, add: impl FnOnce(&mut egui::Ui)) {
-    let label_w = if crate::i18n::is_en() {
-        let galley = ui.painter().layout_no_wrap(
-            label.to_owned(),
-            FontId::proportional(12.0),
-            crate::theme::palette().text_weak,
-        );
-        (galley.size().x.ceil() + 2.0_f32).max(84.0_f32)
-    } else {
-        64.0_f32
-    };
+    // 右对齐标签过长会向左挤出表单，例如“表头与行过滤”。沿用短标签的标准列宽。
+    let min = if crate::i18n::is_en() { 84.0 } else { 64.0 };
+    let galley = ui.painter().layout_no_wrap(
+        label.to_owned(),
+        FontId::proportional(12.0),
+        crate::theme::palette().text_weak,
+    );
+    let label_w = (galley.size().x.ceil() + 2.0).max(min);
     field_with_label_width(ui, label, label_w, add);
 }
 
@@ -9093,6 +9135,46 @@ mod state_tests {
         assert!(resized.width() < full.width() - 20.0, "{resized:?}");
         assert!(settle(520.0).width() <= 508.0);
         assert!((settle(1280.0).width() - resized.width()).abs() < 1.0);
+    }
+
+    #[test]
+    fn opening_fit_respects_scrollbars_viewport_and_reopen() {
+        let _env = crate::test_env::TestEnv::new("dialog-opening-fit");
+        let ctx = egui::Context::default();
+        let draw = |screen: Vec2, content: Vec2| {
+            let mut area = Rect::NOTHING;
+            let mut room = Vec2::ZERO;
+            let _ = ctx.run(egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, screen)),
+                ..Default::default()
+            }, |ctx| {
+                area = window(ctx, "Fit", 360.0).default_size([360.0, 180.0])
+                    .fade_in(false).show(ctx, |ui| {
+                        room = ui.available_size();
+                        ui.allocate_space(content);
+                    }).unwrap().response.rect;
+            });
+            (area, room)
+        };
+        let wide = Vec2::new(1080.0, 720.0);
+        let form = Vec2::new(365.0, 222.0);
+        for _ in 0..4 { draw(wide, form); }
+        let (normal, room) = draw(wide, form);
+        assert!(room.x >= form.x && room.y >= form.y, "{normal:?} {room:?}");
+        assert!((normal.center().to_vec2() - wide * 0.5).length() <= 3.0, "{normal:?}");
+        let _ = ctx.run(egui::RawInput::default(), |_| {});
+        assert_eq!(draw(wide, form).0.size(), normal.size());
+        // 大表不能每帧撑大窗口，小屏必须能收回。
+        assert_eq!(draw(wide, Vec2::splat(4000.0)).0.width(), normal.width());
+        let small = Vec2::new(320.0, 260.0);
+        for _ in 0..4 { draw(small, form); }
+        assert!(Rect::from_min_size(egui::Pos2::ZERO, small).contains_rect(draw(small, form).0));
+        let list = Vec2::new(320.0, 900.0);
+        for _ in 0..6 { draw(wide, list); }
+        let (tall, room) = draw(wide, list);
+        assert!(room.x >= list.x && room.y == 180.0, "{tall:?} {room:?}");
+        assert!(tall.width() < normal.width() && tall.height() < normal.height());
+        assert!((tall.center().to_vec2() - wide * 0.5).length() <= 3.0, "{tall:?}");
     }
 
     #[test]

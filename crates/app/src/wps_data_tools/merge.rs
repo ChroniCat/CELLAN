@@ -744,8 +744,9 @@ impl MergePanel {
         }
         let running = self.exec_job.is_some();
         let mut event = MergeEvent::None;
-        let screen_h = ui.ctx().screen_rect().height();
-        let body_max_h = (screen_h - 175.0).clamp(240.0, 560.0);
+        let status_h = if running { 34.0 } else { 26.0 }
+            + if self.error.is_empty() { 0.0 } else { 76.0 };
+        let body_max_h = (ui_kit::body_height_above_footer(ui) - status_h).max(1.0);
 
         ui_kit::style_list_scrollbar(ui);
         egui::ScrollArea::vertical()

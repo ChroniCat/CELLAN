@@ -6,7 +6,7 @@
 //! - 小屏高缩放（`1092x614` & `853x480`）三格式下页脚按钮与超长文件名状态徽标零裁切校验。
 
 use super::convert::ConvertPanel;
-use super::split_tests::{click, draw, frames_until};
+use super::split_tests::{click, draw, find_label_bounds, frames_until, render_at};
 use super::*;
 use crate::test_env::TestEnv;
 use sheetcore::batch_convert::{
@@ -291,37 +291,18 @@ fn convert_small_screen_1092x614_and_853x480_keeps_footer_and_badges_visible() {
     .map(|name| env.path(name))
     .collect();
 
-    // 先校验 1280x800 空队列下全部选项与底部控件无截断、无需滚动即可完整呈现
+    // 默认格式在 900×600、全部格式在 1280×800 下应能一次看到选项和页脚。
     app.ribbon_action("BatchConvert", &ctx);
-    let render_at = |app: &mut SheetApp, w: f32, h: f32| {
-        let mut out = None;
-        for _ in 0..3 {
-            let input = egui::RawInput {
-                screen_rect: Some(egui::Rect::from_min_size(
-                    egui::Pos2::ZERO,
-                    egui::vec2(w, h),
-                )),
-                ..Default::default()
-            };
-            out = Some(ctx.run(input, |ctx| app.show_wps_data_tools(ctx)));
-        }
-        out.unwrap()
-    };
-
-    fn find_label_bounds(shape: &egui::epaint::Shape, label: &str) -> Option<egui::Rect> {
-        match shape {
-            egui::epaint::Shape::Text(t) if t.galley.text() == label => {
-                Some(egui::Rect::from_min_size(t.pos, t.galley.size()))
-            }
-            egui::epaint::Shape::Vec(v) => v.iter().find_map(|s| find_label_bounds(s, label)),
-            _ => None,
-        }
-    }
-
-    for fmt in [ConvertFormat::Xlsx, ConvertFormat::Pdf, ConvertFormat::Csv] {
+    for (fmt, w, h) in [
+        (ConvertFormat::Xlsx, 900.0, 600.0),
+        (ConvertFormat::Xlsx, 1280.0, 800.0),
+        (ConvertFormat::Pdf, 1280.0, 800.0),
+        (ConvertFormat::Csv, 1280.0, 800.0),
+    ] {
         convert_panel_mut(&mut app).format = fmt;
-        let out_1280 = render_at(&mut app, 1280.0_f32, 800.0_f32);
+        let output = render_at(&mut app, &ctx, w, h);
         for label in [
+            "待转换文件队列",
             "自动编号防覆盖",
             "跳过已有文件",
             "保持子目录结构",
@@ -329,19 +310,19 @@ fn convert_small_screen_1092x614_and_853x480_keeps_footer_and_badges_visible() {
             "开始转换",
             "取消",
         ] {
-            let (rect, clip) = out_1280
+            let (rect, clip) = output
                 .shapes
                 .iter()
                 .find_map(|s| find_label_bounds(&s.shape, label).map(|r| (r, s.clip_rect)))
                 .unwrap_or_else(|| {
-                    panic!("1280x800 空队列 格式 {fmt:?} 未找到控件「{label}」")
+                    panic!("{w}x{h} 空队列 格式 {fmt:?} 未找到控件「{label}」")
                 });
             assert!(
                 clip.contains(rect.min)
                     && clip.contains(rect.max)
                     && rect.top() >= 0.0_f32
-                    && rect.bottom() <= 800.0_f32,
-                "1280x800 空队列 格式 {fmt:?} 控件「{label}」被裁切：rect={rect:?}, clip={clip:?}"
+                    && rect.bottom() <= h && rect.right() <= w,
+                "{w}x{h} 空队列 格式 {fmt:?} 控件「{label}」被裁切：rect={rect:?}, clip={clip:?}"
             );
         }
     }
@@ -392,7 +373,7 @@ fn convert_small_screen_1092x614_and_853x480_keeps_footer_and_badges_visible() {
                 p.error =
                     "示例错误横幅：验证 1092x614 与 853x480 小屏高缩放时底部按钮绝不被裁切".into();
             }
-            let out_worst = render_at(&mut app, vw, vh);
+            let out_worst = render_at(&mut app, &ctx, vw, vh);
             for btn in ["重新转换（6 个文件）", "关闭", "打开文件夹", "生成转换报告表"] {
                 let (rect, clip) = out_worst
                     .shapes
@@ -413,7 +394,7 @@ fn convert_small_screen_1092x614_and_853x480_keeps_footer_and_badges_visible() {
 
             // 场景 B：正常完成后队列首行超长文件名旁的「完成」状态徽标完整落在视口与裁剪区内
             convert_panel_mut(&mut app).error.clear();
-            let out_normal = render_at(&mut app, vw, vh);
+            let out_normal = render_at(&mut app, &ctx, vw, vh);
             let (badge_rect, badge_clip) = out_normal
                 .shapes
                 .iter()

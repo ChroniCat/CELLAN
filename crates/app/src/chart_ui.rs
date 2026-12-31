@@ -4258,7 +4258,7 @@ impl SheetApp {
                     if ui_kit::primary_button(ui, pick("插入图表", "Insert Chart")).clicked() {
                         commit = true;
                     }
-                    let rem_w = ui.available_width();
+                    let rem_w = ui.available_size_before_wrap().x;
                     if rem_w > 48.0 {
                         ui.allocate_ui_with_layout(
                             Vec2::new(rem_w, 32.0),
@@ -7796,10 +7796,10 @@ impl SheetApp {
         let mgr_w = if en { 640.0_f32 } else { 560.0_f32 };
         ui_kit::window(ctx, pick("图表管理", "Chart Manager"), mgr_w)
             .collapsible(false)
-            .default_width(mgr_w)
+            .resizable(true)
             .open(&mut open)
             .show(ctx, |ui| {
-                ui.horizontal(|ui| {
+                ui.horizontal_wrapped(|ui| {
                     ui.label(if en {
                         format!("{} chart(s) on this worksheet", charts.len())
                     } else {
@@ -7842,17 +7842,15 @@ impl SheetApp {
                             ui.visuals_mut().widgets = base_widgets;
                             ui.spacing_mut().item_spacing.y = 4.0;
                             for (i, ch) in charts.iter().enumerate() {
+                                if i > 0 {
+                                    ui.separator();
+                                }
                                 ui.horizontal(|ui| {
                                     let title = if ch.title.is_empty() {
                                         chart_kind_label(ch.kind)
                                     } else {
                                         ch.title.as_str()
                                     };
-                                    ui.label(
-                                        egui::RichText::new(format!("{}. {title}", i + 1))
-                                            .font(ui_kit::medium_in(ui.ctx(), ui_kit::T_BODY))
-                                            .color(pal.text),
-                                    );
                                     let loc_desc = match ch.placement {
                                         ChartPlacement::FreeSize {
                                             width_emu,
@@ -7878,17 +7876,33 @@ impl SheetApp {
                                             cell_name(ch.anchor.2, ch.anchor.3)
                                         ),
                                     };
-                                    ui.label(
-                                        egui::RichText::new(if en {
-                                            format!("{} series · {loc_desc}", ch.series_len)
-                                        } else {
-                                            format!("{}系列 · {loc_desc}", ch.series_len)
-                                        })
-                                        .size(11.0)
-                                        .color(pal.text_weak),
+                                    let details = if en {
+                                        format!("{} series · {loc_desc}", ch.series_len)
+                                    } else {
+                                        format!("{}系列 · {loc_desc}", ch.series_len)
+                                    };
+                                    // 工作簿中的长标题可悬停查看全文，始终给位置和操作留出空间。
+                                    let width = ui.available_width() - ui.spacing().item_spacing.x;
+                                    let details_w = (width * 0.45).min(190.0);
+                                    ui.allocate_ui_with_layout(
+                                        Vec2::new(width - details_w, 22.0),
+                                        egui::Layout::left_to_right(egui::Align::Center),
+                                        |ui| {
+                                            ui.add(egui::Label::new(
+                                                egui::RichText::new(format!("{}. {title}", i + 1))
+                                                    .font(ui_kit::medium_in(ui.ctx(), ui_kit::T_BODY))
+                                                    .color(pal.text),
+                                            ).truncate());
+                                        },
                                     );
+                                    ui.add(egui::Label::new(
+                                        egui::RichText::new(details).size(11.0).color(pal.text_weak),
+                                    ).truncate());
+                                });
+                                ui.scope(|ui| {
+                                    ui.spacing_mut().item_spacing.x = 6.0;
                                     ui.with_layout(
-                                        egui::Layout::right_to_left(egui::Align::Center),
+                                        egui::Layout::right_to_left(egui::Align::Center).with_main_wrap(true),
                                         |ui| {
                                             if ui_kit::compact_danger_button(
                                                 ui,
@@ -10202,6 +10216,43 @@ mod tests {
             }),
             "Waterfall subtotal chips must still render category labels with metadata-only sidebar snapshot"
         );
+    }
+
+    #[test]
+    fn chart_manager_keeps_long_titles_clear_of_actions() {
+        let _env = TestEnv::new("chart-manager-long-title");
+        let ctx = egui::Context::default();
+        crate::install_fonts(&ctx);
+        let mut app = SheetApp::new_with_context(&ctx, None);
+        seed_sales_sheet(&mut app);
+        app.sel = (0, 0);
+        app.sel_end = (4, 2);
+        app.open_chart_create_wizard(None);
+        let mut chart = app.chart_studio.wizard.take().unwrap().preview_chart;
+        chart.title = "Quarterly revenue and net profit by department ".repeat(12);
+        app.insert_chart_in_memory(chart);
+        app.dialogs.collab_chart_app.chart_mgr = true;
+        for width in [1280.0, 506.0] {
+            let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(width, 480.0));
+            let mut texts = Vec::new();
+            for _ in 0..5 {
+                let out = ctx.run(egui::RawInput { screen_rect: Some(screen), ..Default::default() },
+                    |ctx| app.draw_modern_chart_manager(ctx));
+                texts.clear();
+                for shape in &out.shapes {
+                    collect_text_rects(std::slice::from_ref(&shape.shape), &mut texts);
+                }
+            }
+            let title = texts.iter().find(|(t, _)| t.starts_with("1. Quarterly")).unwrap().1;
+            let mut prev = title;
+            for label in [crate::i18n::pick("设计器", "Design"), "SVG", crate::i18n::pick("复制", "Duplicate"),
+                crate::i18n::pick("删除", "Delete")] {
+                let rect = texts.iter().find(|(t, _)| t == label).unwrap_or_else(|| panic!("{label}")).1;
+                assert!(screen.contains_rect(rect) && !prev.intersects(rect) && rect.top() > title.bottom(),
+                    "{label} {rect:?} {prev:?} {title:?}");
+                prev = rect;
+            }
+        }
     }
 
     #[test]

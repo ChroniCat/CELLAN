@@ -388,14 +388,17 @@ impl ImageExportPanel {
             }
         });
 
-        let body_max_h = (ui.ctx().screen_rect().height() - 280.0).clamp(240.0, 460.0);
+        // 模式栏可能换行。按剩余空间分配表单，运行时还需放下进度条及其行间距。
+        let progress_h = if running { 17.0 + ui.spacing().item_spacing.y } else { 0.0 };
+        let body_max_h = (ui_kit::body_height_above_footer(ui) - progress_h).max(1.0);
         ui.scope(|ui| {
             let orig_widgets = ui.visuals().widgets.clone();
             ui_kit::style_list_scrollbar(ui);
             egui::ScrollArea::vertical()
                 .id_salt("image_export_body")
                 .max_height(body_max_h)
-                .auto_shrink([false, false])
+                .min_scrolled_height(0.0)
+                .auto_shrink([false, true])
                 .show(ui, |ui| {
                     ui.visuals_mut().widgets = orig_widgets;
                     ui.spacing_mut().item_spacing = Vec2::new(6.0, 8.0);
@@ -439,6 +442,7 @@ impl ImageExportPanel {
                             &self.error,
                         );
                     }
+                    ui_kit::scroll_to_focused_control(ui);
                 });
         });
 
