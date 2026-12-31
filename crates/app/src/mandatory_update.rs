@@ -20,8 +20,11 @@ impl UpdateUiState {
     /// Both source probes and peer offers validate signatures before delivery.
     /// A late check cannot undo a requirement or replace an in-flight install.
     pub(crate) fn offer(&mut self, offer: update::AvailableUpdate, doc: Option<u64>) -> bool {
-        if self.downloading
-            || self.installed_ready_version.is_some()
+        let temporary = update::channels::temporary(&offer.source);
+        let current_temporary = self.available.as_ref()
+            .is_some_and(|a| update::channels::temporary(&a.source));
+        if self.installed_ready_version.is_some()
+            || (self.downloading && (!current_temporary || temporary))
             || !offer.can_auto_install()
             || !update::is_newer(&offer.manifest.version, update::VERSION)
         {
@@ -39,18 +42,29 @@ impl UpdateUiState {
         // Keep the signed corporate requirement separate from the displayed
         // download. A higher peer version must not raise the persisted floor,
         // even when the two announcements arrive in the opposite order.
-        if !update::channels::temporary(&offer.source)
-            && self.channels.durable.as_ref().is_none_or(|old| update::is_newer(version, &old.version))
-        {
-            update::remember_required_manifest(&offer.manifest);
-            self.channels.durable = Some(offer.manifest.clone());
+        if !temporary {
+            if self.channels.durable.as_ref().is_none_or(|old| update::is_newer(version, &old.version)) {
+                update::remember_required_manifest(&offer.manifest);
+                self.channels.durable = Some(offer.manifest.clone());
+                self.channels.room = None;
+            }
+            if let Some(owner) = doc
+                && matches!(offer.source, update::UpdateSource::CollabPeer { .. })
+            {
+                self.channels.room = Some((offer.clone(), owner));
+            }
+        }
+        // Record late requirements without redirecting an active transfer.
+        if self.downloading {
+            return false;
         }
         if let Some(current) = &self.available {
             let same = current.manifest.version == *version;
             let prefer_server = update::channels::preferable(&offer, current)
                 || (doc.is_none() && self.peer_doc_uid.is_some())
                 || matches!(current.source, update::UpdateSource::PendingSource);
-            if !update::is_newer(version, &current.manifest.version)
+            let replacing_failed = current_temporary && self.error.is_some() && !temporary;
+            if !replacing_failed && !update::is_newer(version, &current.manifest.version)
                 && !(same && (prefer_server || self.error.is_some()))
             {
                 return false;
@@ -78,6 +92,30 @@ impl UpdateUiState {
         }
     }
 
+    pub(crate) fn probe_preferences(
+        &self,
+        manual: bool,
+        now: Instant,
+    ) -> (Option<String>, Option<update::UpdateSource>) {
+        use update::UpdateSource;
+        let current = self.available.as_ref();
+        let floor = match current {
+            Some(a) if self.error.is_some() && update::channels::temporary(&a.source) => {
+                self.channels.durable.as_ref().map(|m| m.version.clone())
+            }
+            _ => current.map(|a| a.manifest.version.clone()),
+        };
+        // A manual check from the pending screen is the only way to retry a
+        // recovered transient source. Automatic checks still respect backoff.
+        let avoid = match current.map(|a| &a.source) {
+            Some(UpdateSource::PendingSource) if manual => None,
+            Some(UpdateSource::CollabPeer { .. }) => self.channels.failed_source(now),
+            Some(source) if manual && self.error.is_some() => Some(source),
+            _ => self.channels.failed_source(now),
+        };
+        (floor, avoid.cloned())
+    }
+
     pub(crate) fn can_retry_later(&self) -> bool {
         self.channels.durable.is_none() && self.channels.download_failed
             && self.error.is_some() && !self.downloading && !self.installing
@@ -88,7 +126,8 @@ impl UpdateUiState {
     pub(crate) fn retry_unreachable_source_later(&mut self, now: Instant) {
         if self.can_retry_later() {
             self.channels.mute_until_retry(now);
-            self.next_check = Some(now + Duration::from_secs(300));
+            let retry = now + Duration::from_secs(300);
+            self.next_check = Some(self.next_check.map_or(retry, |next| next.min(retry)));
             self.available = None;
             self.dialog_open = false;
             self.error = None;
@@ -172,7 +211,10 @@ impl UpdateUiState {
         {
             let now = Instant::now();
             self.channels.last_failed = Some((current.source.clone(), now));
-            if let Some(floor) = &self.channels.durable {
+            if let Some((room, owner)) = &self.channels.room {
+                self.available = Some(room.clone());
+                self.peer_doc_uid = Some(*owner);
+            } else if let Some(floor) = &self.channels.durable {
                 self.available = Some(update::AvailableUpdate {
                     manifest: floor.clone(),
                     source: update::UpdateSource::PendingSource,

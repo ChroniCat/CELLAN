@@ -418,3 +418,38 @@ fn lan_limits_and_shutdown_release_background_resources() {
     assert!(weak.upgrade().is_none());
     assert!(UdpSocket::bind(addr).is_ok());
 }
+
+#[test]
+fn lan_seed_retries_transient_startup_failure_without_serving_a_replacement() {
+    let f = Fixture::new("lan_seed_retry");
+    let (manifest, bytes) = f.signed(b"MZnew");
+    let path = f.env.path("delayed.exe");
+    let start = Instant::now();
+    let mut retry = transport::SeedRetry::new(start);
+    let current = || Some(path.clone());
+    let version = &manifest.version;
+    assert!(retry.attempt(start, current, version, || false).is_none());
+    std::fs::write(&path, bytes).unwrap();
+    let later = start + Duration::from_secs(60);
+    assert!(
+        retry
+            .attempt(start, || panic!("retry too early"), version, || false)
+            .is_none()
+    );
+    assert!(retry.attempt(later, current, version, || true).is_none());
+    let seed = retry.attempt(later, current, version, || false).unwrap();
+    assert_eq!(seed.manifest, manifest);
+    drop(seed);
+    assert!(
+        retry
+            .attempt(later + Duration::from_secs(60), current, "99.2", || false)
+            .is_none()
+    );
+    let mut stale = transport::SeedRetry::new(start);
+    update::invalidate_local_signed_bundle_cache();
+    assert!(
+        stale
+            .attempt(later, || panic!("already replaced"), version, || false)
+            .is_none()
+    );
+}

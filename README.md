@@ -97,7 +97,8 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\scripts\test-performan
 On [**GitHub Releases**](https://github.com/ChroniCat/CELLAN/releases/latest), choose **`CELLAN-windows-x86_64-v3.exe`** for supported Windows 10/11 x64 PCs when available. This signed build can relay updates to other compatible PCs on your LAN. Older releases use `CELLAN.exe`. Run the file directly.
 
 - **System Requirements**: Windows 10 / 11 x64 (CPU with AVX2 support, ~2013 or newer). No Office, WebView2, .NET, or VC++ runtime needed.
-- **First-Launch SmartScreen Notice**: As an independent open-source build without a commercial EV code-signing certificate, Windows SmartScreen may prompt on first run. Verify the SHA-256 checksum published on the Release page, then click **More info → Run anyway**.
+- **Verify your download.** For the signed Windows build, run `Get-FileHash -Algorithm SHA256 .\CELLAN-windows-x86_64-v3.exe` in PowerShell. Compare the result with the matching filename in **`SHA256SUMS-windows-x86_64-v3.txt`** on the same Release. The update manifest covers the executable before the signature trailer is added. The workflow's `SHA256SUMS.txt` covers its separate `CELLAN.exe` build.
+- **First launch.** Windows SmartScreen may prompt because CELLAN's update signature is separate from Windows code signing. If you trust the source and the full-file checksum matches, choose **More info → Run anyway**.
 
 ---
 

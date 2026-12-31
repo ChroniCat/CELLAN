@@ -119,6 +119,9 @@ pub(crate) struct Channels {
     // A transient announcement must never clear a requirement received from a
     // configured server, shared folder or an existing collaboration session.
     pub(crate) durable: Option<SignedManifest>,
+    // Room offers are delivered on join, not on a manual source check.
+    // Never write the peer or workbook identifier to disk.
+    pub(crate) room: Option<(AvailableUpdate, u64)>,
     pub(crate) download_failed: bool,
     pub(crate) last_failed: Option<(UpdateSource, Instant)>,
     last_manual: Option<Instant>,

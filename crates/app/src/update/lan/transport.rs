@@ -4,8 +4,8 @@
 //! The existing installer constructs the canonical trailer after verification.
 
 use super::super::{
-    LOCAL_BUNDLE_EPOCH, PrefixSha256, SignedManifest, TRANSFER_LIMIT, VERSION,
-    inspect_signed_exe_trailer_file, is_channel_manifest, local_signed_bundle,
+    LOCAL_BUNDLE_EPOCH, PrefixSha256, SignedManifest, TRANSFER_LIMIT, inspect_signed_exe_trailer,
+    inspect_signed_exe_trailer_file, is_channel_manifest,
 };
 use sha2::{Digest, Sha256};
 use std::fs::{File, OpenOptions};
@@ -29,16 +29,44 @@ pub(super) struct Seed {
     epoch: u64,
 }
 
-impl Seed {
-    pub(super) fn running(stop: impl Fn() -> bool) -> Option<Self> {
-        let epoch = LOCAL_BUNDLE_EPOCH.load(Ordering::Acquire);
-        let (path, manifest) = local_signed_bundle()?;
-        if manifest.version != VERSION || stop() {
-            return None;
+/// Retry a transient startup file error without repeatedly reading whole
+/// executables. An in-place upgrade invalidates this process as a seed.
+pub(super) struct SeedRetry {
+    epoch: u64,
+    next: Instant,
+}
+
+impl SeedRetry {
+    pub(super) fn new(now: Instant) -> Self {
+        Self {
+            epoch: LOCAL_BUNDLE_EPOCH.load(Ordering::Acquire),
+            next: now,
         }
-        Self::open(&path, manifest, epoch, stop)
     }
 
+    pub(super) fn attempt(
+        &mut self,
+        now: Instant,
+        running_path: impl FnOnce() -> Option<std::path::PathBuf>,
+        version: &str,
+        stop: impl Fn() -> bool,
+    ) -> Option<Seed> {
+        if now < self.next || self.epoch != LOCAL_BUNDLE_EPOCH.load(Ordering::Acquire) || stop() {
+            return None;
+        }
+        self.next = now + Duration::from_secs(60);
+        let path = running_path()?;
+        // A transient miss may be cached by the room update service. Verify
+        // the trailer directly, then hash only on the retained file handle.
+        let manifest = inspect_signed_exe_trailer(&path)?;
+        if manifest.version != version || stop() {
+            return None;
+        }
+        Seed::open(&path, manifest, self.epoch, stop)
+    }
+}
+
+impl Seed {
     // Keep the exact verified handle, not a path that could be replaced between
     // verification and a transfer. Allow the installer to rename the running exe.
     pub(super) fn open(
@@ -257,9 +285,10 @@ pub(super) fn fetch(
     stop: &impl Fn() -> bool,
     on_progress: &mut impl FnMut(u64, u64),
 ) -> io::Result<String> {
-    let mut stream = connect(local, endpoint, manifest, FETCH, stop)?;
+    // Discard any partial bytes from the previous peer before requesting data.
     out.set_len(0)?;
     out.rewind()?;
+    let mut stream = connect(local, endpoint, manifest, FETCH, stop)?;
     let mut sha = PrefixSha256::new(manifest.size);
     let mut buf = vec![0; BLOCK];
     let mut received = 0;

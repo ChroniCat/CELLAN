@@ -97,7 +97,8 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\scripts\test-performan
 前往 [**GitHub Releases**](https://github.com/ChroniCat/CELLAN/releases/latest)，支持 x86-64-v3 的 Windows 10/11 电脑优先下载 **`CELLAN-windows-x86_64-v3.exe`**。运行这份签名包即可向同一局域网的兼容客户端提供更新。旧版附件名为 `CELLAN.exe`。单文件免安装，双击即可运行。
 
 - **系统要求**：Windows 10 / 11 x64（需支持 AVX2 指令集的 CPU，约 2013 年及以后主流处理器），无需安装 Office、WebView2、.NET 或 VC++ 运行库。
-- **首次运行提示**：独立开源构建未附带商业 EV 代码签名证书，首次启动时 Windows SmartScreen 可能弹出「Windows 已保护你的电脑」；核对 Release 页面附带的 SHA-256 校验值后，点击「更多信息」→「仍要运行」即可。
+- **核对下载文件**。在下载目录用 PowerShell 运行 `Get-FileHash -Algorithm SHA256 .\CELLAN-windows-x86_64-v3.exe`，将结果与同一 Release 的 **`SHA256SUMS-windows-x86_64-v3.txt`** 中对应文件名的摘要比对。更新清单中的摘要只覆盖附加签名尾部前的程序正文。工作流生成的 `SHA256SUMS.txt` 对应另一个 `CELLAN.exe` 构建。
+- **首次运行**。CELLAN 的更新签名与 Windows 代码签名是两套机制，首次启动时 SmartScreen 仍可能提示「Windows 已保护你的电脑」。请先确认来源可信且完整文件摘要一致，再点击「更多信息」→「仍要运行」。
 
 ---
 

@@ -253,3 +253,76 @@ fn publisher_stages_matching_platform_pair_without_modifying_signed_bytes() {
         String::from_utf8_lossy(&run.stderr)
     );
 }
+
+#[test]
+fn temporary_download_keeps_room_fallback_before_and_during_transfer() {
+    let env = TestEnv::new("temporary-room-source");
+    let kp = key(&env);
+    let room = offer(
+        &kp,
+        UpdateSource::CollabPeer {
+            peer_site: 8,
+            peer_name: "Peer".into(),
+        },
+        "99.2",
+    );
+    for during in [false, true] {
+        for switch in [false, true] {
+            let mut ui = UpdateUiState::default();
+            if !during {
+                assert!(ui.offer(room.clone(), Some(7)));
+            }
+            let lan = offer(&kp, local(), "99.3");
+            assert!(ui.offer(lan.clone(), None));
+            ui.downloading = true;
+            ui.download_attempt = Some(update::DownloadAttempt::new());
+            if during {
+                assert!(!ui.offer(room.clone(), Some(7)));
+                assert_eq!(ui.available, Some(lan));
+                assert!(ui.downloading && ui.can_cancel_download());
+            }
+            if switch {
+                assert_eq!(ui.cancel_download(true), (None, true));
+            } else {
+                ui.fail_download("peer offline".into());
+            }
+            assert_eq!(ui.peer_doc_uid, Some(7));
+            assert_eq!(ui.available.as_ref(), Some(&room));
+            assert!(!ui.can_retry_later());
+            assert_eq!(update::required_manifest().unwrap(), room.manifest);
+            let mut restart = UpdateUiState::default();
+            restart.restore_required_update();
+            assert_eq!(restart.peer_doc_uid, None);
+            assert_eq!(
+                restart.available.unwrap().source,
+                UpdateSource::PendingSource
+            );
+        }
+    }
+}
+
+#[test]
+fn manual_check_after_temporary_failure_uses_only_the_durable_floor() {
+    let env = TestEnv::new("temporary-recheck");
+    let kp = key(&env);
+    let mut ui = UpdateUiState::default();
+    assert!(ui.offer(offer(&kp, local(), "99.3"), None));
+    ui.fail_download("offline".into());
+    assert_eq!(
+        ui.probe_preferences(true, Instant::now()),
+        (None, Some(local()))
+    );
+    assert!(ui.offer(offer(&kp, internal(), "99.2"), None));
+    assert!(!ui.can_retry_later());
+    assert!(ui.offer(offer(&kp, UpdateSource::GitHub, "99.3"), None));
+    ui.fail_download("offline".into());
+    assert_eq!(
+        ui.probe_preferences(false, Instant::now()),
+        (Some("99.2".into()), Some(UpdateSource::GitHub))
+    );
+    assert_eq!(
+        ui.probe_preferences(true, Instant::now()),
+        (Some("99.2".into()), None)
+    );
+    assert!(!ui.offer(offer(&kp, local(), "99.1"), None));
+}

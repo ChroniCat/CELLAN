@@ -36,14 +36,24 @@
 
 ## 公开版本和多平台附件
 
-`publish.ps1` 在原有 `dist/CELLAN/` 之外，把以下同一份签名文件复制到发布工作树的 `dist/github/v<版本号>/`。此步骤只在本地准备文件。若不希望公开内网默认地址，请使用不带 `-UpdateUrl` 的 `-NoServe` 模式生成公开包。
+`publish.ps1` 每次都会更新发布工作树中的 `dist/CELLAN/`，同时根据程序是否内置更新地址，将发布附件分别放入以下目录。脚本只在本地准备附件，上传由发布人完成。
+
+| 构建方式 | 附件目录 | 用途 |
+| --- | --- | --- |
+| `-NoServe` 且不传 `-UpdateUrl` | `dist/github/v<版本号>/` | 公开发布，程序不内置公司更新地址 |
+| 自动选择内网地址，或显式传入 `-UpdateUrl`，包括与 `-NoServe` 合用 | `dist/github-intranet/v<版本号>/` | 内部分发，程序已内置更新地址 |
+
+同一版本的两类附件可以并存。再次构建同一类会更新本平台的三个文件。目录中的历史文件和其他平台附件会保留，脚本会提示本次生成的文件名。公开上传时请从 `dist/github/v<版本号>/` 逐一选取下表所列的三个附件，避免批量上传整个目录。
 
 | 当前 Windows 10/11 x64 版本的附件 | 内容 |
 | --- | --- |
 | `CELLAN-windows-x86_64-v3.exe` | 带有完整签名尾部的单文件程序 |
 | `CELLAN-windows-x86_64-v3.manifest.txt` | 与程序尾部一致的签名清单 |
+| `SHA256SUMS-windows-x86_64-v3.txt` | 对最终 EXE 和清单的完整文件分别计算的 SHA-256 摘要 |
 
-发布时将两个附件放在对应的 `vX.YY` 或 `vX.YY.Z` GitHub 稳定版中。先确认 EXE 可下载，再让清单可见。供人直接下载的 `CELLAN.exe` 可使用同一签名文件。GitHub 工作流单独生成的裸 EXE 和 SHA256SUMS.txt 没有这份更新签名，不能作为接力源，也不替代平台附件。上传前核对签名包来自该标签的提交。
+发布前核对签名包来自对应 `vX.YY` 或 `vX.YY.Z` 标签的提交。向该标签的 GitHub 稳定版上传 EXE 和平台摘要文件，确认 EXE 可下载后再上传签名清单。清理发布工作树前，请将需要保留的附件另行归档。
+
+核验下载文件时，在下载目录用 PowerShell 运行 `Get-FileHash -Algorithm SHA256 .\CELLAN-windows-x86_64-v3.exe`，与平台摘要文件中对应文件名的值比对。签名清单的 `sha256` 字段只覆盖追加签名尾部前的程序正文。GitHub 工作流单独生成的 `SHA256SUMS.txt` 对应其裸包 `CELLAN.exe`，该包无法作为接力源。
 
 客户端按[稳定版附件地址](https://docs.github.com/en/repositories/releasing-projects-on-github/linking-to-releases)获取指定清单，再按已签名版本定位固定标签下的 EXE，只允许项目发布地址及该仓库的 HTTPS 资产跳转。公网启动检查后通常间隔 30 分钟，手动检查可以提前触发。网络不通、文件缺失、标签不一致、无签名或平台不匹配时，后台静默跳过。仅有清单时不会发起强制更新。
 

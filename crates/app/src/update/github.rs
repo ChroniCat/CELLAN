@@ -267,7 +267,7 @@ fn download_with<B: Body>(
         return Err(WRONG_SIZE.into());
     }
     output.flush().map_err(|_| "刷新 GitHub 更新临时文件失败")?;
-    budget.remaining()?;
+    // The parent checks cancellation again before verification and installation.
     Ok(hash.finalize_hex())
 }
 

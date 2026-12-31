@@ -419,7 +419,8 @@ fn accept(
 }
 
 fn run(service: Arc<Service>, ctx: Weak<egui::Context>) {
-    let mut seed = Seed::running(|| service.stopped()).map(Arc::new);
+    let mut seed: Option<Arc<Seed>> = None;
+    let mut retry = transport::SeedRetry::new(Instant::now());
     let mut links = Vec::new();
     let mut socket = None;
     let mut listeners = Vec::new();
@@ -444,6 +445,16 @@ fn run(service: Arc<Service>, ctx: Weak<egui::Context>) {
             }
             if socket.is_none() && !links.is_empty() {
                 socket = receiver(&links).ok();
+            }
+            if seed.is_none() && socket.is_some() {
+                seed = retry
+                    .attempt(
+                        now,
+                        || std::env::current_exe().ok(),
+                        VERSION,
+                        || service.stopped(),
+                    )
+                    .map(Arc::new);
             }
             if seed.is_some() && socket.is_some() {
                 for &link in &links {

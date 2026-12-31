@@ -470,12 +470,7 @@ pub(crate) fn spawn_update_check(
     a.update_ui.next_check = Some(Instant::now() + Duration::from_secs(300));
     let (tx, rx) = std::sync::mpsc::channel();
     a.update_ui.rx = Some(rx);
-    let floor = a.update_ui.available.as_ref().map(|offer| offer.manifest.version.clone());
-    let avoid = a.update_ui.available.as_ref()
-        .filter(|offer| manual && a.update_ui.error.is_some()
-            && !matches!(offer.source, update::UpdateSource::PendingSource))
-        .map(|offer| offer.source.clone())
-        .or_else(|| a.update_ui.channels.failed_source(Instant::now()).cloned());
+    let (floor, avoid) = a.update_ui.probe_preferences(manual, Instant::now());
     let public_due = a.update_ui.channels.public_due(manual, Instant::now());
     crate::bg_gate::spawn_named("cellan-doc-io-tabs", move || {
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(

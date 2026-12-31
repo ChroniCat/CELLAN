@@ -96,9 +96,17 @@ function Normalize-Notes([string]$Raw) {
     return $sb.ToString().Trim()
 }
 
+function Assert-ChannelTarget([string]$Target) {
+    # Keep the publisher in sync with update/channels.rs and the build flags.
+    if (![string]::Equals($Target, 'windows-x86_64-v3', [StringComparison]::Ordinal)) {
+        throw 'Unsupported release target for this build.'
+    }
+}
+
 # The v1 signature authenticates the notes, not the attachment name. Reserve
 # the first token for the build target while retaining old-client verification.
 function Get-ChannelNotes([string]$Target, [string]$Body) {
+    Assert-ChannelTarget $Target
     $bodyText = Normalize-Notes $Body
     $text = Normalize-Notes "[CELLAN:$Target] $bodyText"
     if ($text.Substring(1).Contains('[CELLAN:')) {
@@ -107,8 +115,15 @@ function Get-ChannelNotes([string]$Target, [string]$Body) {
     return $text
 }
 
+function Get-ChannelDirectory([string]$Root, [string]$Release, [string]$Url) {
+    # -NoServe may still have an explicit URL. Separate by what the binary embeds.
+    $folder = if ([string]::IsNullOrWhiteSpace($Url)) { 'github' } else { 'github-intranet' }
+    return Join-Path $Root "dist\$folder\v$Release"
+}
+
 # Only aliases change. Never edit the signed manifest or repackage the EXE.
 function Export-ChannelAssets([string]$Package, [string]$Destination, [string]$Target) {
+    Assert-ChannelTarget $Target
     $null = New-Item -ItemType Directory -Path $Destination -Force
     $stem = "CELLAN-$Target"
     foreach ($name in 'CELLAN.exe', 'manifest.txt') {
@@ -119,6 +134,24 @@ function Export-ChannelAssets([string]$Package, [string]$Destination, [string]$T
         if ((Get-CellanFileSha256 $src) -cne (Get-CellanFileSha256 $dst)) {
             throw "Release asset mismatch: $asset"
         }
+    }
+}
+
+# Users verify the final downloaded bytes, including the signed PE trailer.
+# The manifest's sha256 field intentionally covers only the executable prefix.
+function Write-ChannelChecksums([string]$Destination, [string]$Target) {
+    Assert-ChannelTarget $Target
+    $pair = @("CELLAN-$Target.exe", "CELLAN-$Target.manifest.txt")
+    $lines = foreach ($name in $pair) {
+        $hash = Get-CellanFileSha256 (Join-Path $Destination $name)
+        "$hash  $name"
+    }
+    $sumName = "SHA256SUMS-$Target.txt"
+    $sums = Join-Path $Destination $sumName
+    Write-Utf8TextAtomic $sums (($lines -join "`n") + "`n")
+    $assets = $pair + $sumName
+    if (Get-ChildItem -LiteralPath $Destination -Force | Where-Object { $_.Name -cnotin $assets } | Select-Object -First 1) {
+        Write-Warning "Other files were preserved in $Destination. This build includes only $($assets -join ', ')."
     }
 }
 
@@ -631,10 +664,17 @@ if (Test-Path $manualPath) {
     Copy-Item $manualPath (Join-Path $distDir (Split-Path -Leaf $manualPath)) -Force
 }
 
-$githubDir = Join-Path $repoRoot "dist\github\v$shortVer"
+$githubDir = Get-ChannelDirectory $repoRoot $shortVer $UpdateUrl
 Export-ChannelAssets $distDir $githubDir $channelTarget
-Write-Host "[assets] Signed GitHub pair staged at $githubDir (local files only)."
-Write-Host "[sign] Signed CELLAN.exe ($('{0:N1}' -f ($size / 1MB)) MB, SHA256=$($shaHex.Substring(0, 12))...)" -ForegroundColor Green
+Write-ChannelChecksums $githubDir $channelTarget
+if ($UpdateUrl) {
+    Write-Host "[assets] Intranet build with embedded update URL staged at $githubDir (local files only)."
+} else {
+    Write-Host "[assets] Public build staged at $githubDir (local files only)."
+    Write-Host "[assets] Upload only CELLAN-$channelTarget.exe, SHA256SUMS-$channelTarget.txt and CELLAN-$channelTarget.manifest.txt."
+}
+Write-Host "[assets] Full file checksums saved to SHA256SUMS-$channelTarget.txt."
+Write-Host "[sign] Signed CELLAN.exe ($('{0:N1}' -f ($size / 1MB)) MB, PE prefix SHA256=$($shaHex.Substring(0, 12))...)" -ForegroundColor Green
 
 # 6. Publish to local silent HTTP server & auto-start on login
 if (-not $NoServe) {
