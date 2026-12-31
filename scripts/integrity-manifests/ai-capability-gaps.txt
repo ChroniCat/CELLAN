@@ -1,0 +1,8 @@
+# AI assistant capability gaps (Items 1, 2, 3, 4, and 7) end-to-end M6 contract tests
+app-bin ai_agent::turn::execution_contract_tests::ai_gaps_item1_rich_runs_and_full_24_field_style_patch_roundtrip_and_undo
+app-bin ai_agent::turn::execution_contract_tests::ai_gaps_item2_inspect_sheet_objects_and_enhanced_read_tools
+app-bin ai_agent::turn::execution_contract_tests::ai_gaps_item3_sheet_lifecycle_merges_clear_layout_and_structure
+app-bin ai_agent::turn::execution_contract_tests::ai_gaps_item4_cf_charts_pivots_filters_dv_data_ops_and_comments
+app-bin ai_agent::turn::execution_contract_tests::ai_gaps_item4_workbook_objects_hyperlinks_table_shape_sparkline_names_protection
+app-bin ai_agent::turn::execution_contract_tests::ai_gaps_item7_schema_guards_and_bug_fixes
+app-bin ai_agent::turn::execution_contract_tests::ai_gaps_ocr_security_and_atomicity_regressions

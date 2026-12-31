@@ -2,25 +2,42 @@ use super::{JsonValue, Region, SheetApp, text};
 #[cfg(test)]
 use super::json;
 use sheetcore::{
-    Sheet,
-    cf::{CfKind, Cfvo},
-    dv::{DataValidation, DvKind, DvOp},
-    sort_filter::{CmpOp, Criterion, Filter},
+    Sheet, Workbook,
+    cascade_dv::{
+        CascadeApplyOptions, CascadeFormulaPreview, CascadeHelperPlacement,
+        CascadeValidationIntent, DetailSourceSpec, GroupedSourceSpec, allocate_helper_sheet_name,
+        build_tree_from_detail, build_tree_from_grouped, parse_a1_cell, parse_a1_range,
+        plan_cascade_validation,
+    },
+    cf::{CfKind, CfOp, Cfvo, CfvoKind, Dxf, DxfBorder, TextOp, TimePeriod},
+    dv::{DataValidation, DvKind, DvOp, DvStyle},
+    sort_filter::{CmpOp, ColorFilter, Criterion, DynamicFilter, Filter, TopFilter},
 };
+
+pub(super) enum ConditionalPlan {
+    Add {
+        kind: CfKind,
+        dxf: Option<Dxf>,
+        stop: bool,
+    },
+    ClearRange,
+    ClearSheet,
+}
 
 pub(super) enum RulePlan {
     Filter(Option<Filter>),
-    Conditional(Option<CfKind>),
+    Conditional(ConditionalPlan),
     Validation(Option<DataValidation>),
+    CascadeValidation {
+        intent: Box<CascadeValidationIntent>,
+        preview: CascadeFormulaPreview,
+    },
 }
 
-fn color(args: &JsonValue, key: &str, fallback: [u8; 3]) -> Result<[u8; 3], String> {
-    let Some(v) = args.get(key) else {
-        return Ok(fallback);
-    };
-    let value = v
-        .as_str()
-        .and_then(|s| s.strip_prefix('#'))
+fn parse_hex_rgb(raw: &str, key: &str) -> Result<[u8; 3], String> {
+    let value = raw
+        .trim()
+        .strip_prefix('#')
         .ok_or_else(|| format!("{key} 应为 #RRGGBB"))?;
     if value.len() != 6 || !value.bytes().all(|b| b.is_ascii_hexdigit()) {
         return Err(format!("{key} 应为 #RRGGBB"));
@@ -29,10 +46,83 @@ fn color(args: &JsonValue, key: &str, fallback: [u8; 3]) -> Result<[u8; 3], Stri
     Ok([(v >> 16) as u8, (v >> 8) as u8, v as u8])
 }
 
+fn color(args: &JsonValue, key: &str, fallback: [u8; 3]) -> Result<[u8; 3], String> {
+    let Some(v) = args.get(key).filter(|v| !v.is_null()) else {
+        return Ok(fallback);
+    };
+    let s = v.as_str().ok_or_else(|| format!("{key} 应为 #RRGGBB"))?;
+    parse_hex_rgb(s, key)
+}
+
+fn opt_color(args: &JsonValue, key: &str) -> Result<Option<[u8; 3]>, String> {
+    let Some(v) = args.get(key) else {
+        return Ok(None);
+    };
+    if v.is_null() {
+        return Ok(None);
+    }
+    let s = v.as_str().ok_or_else(|| format!("{key} 应为 #RRGGBB"))?;
+    if s.trim().is_empty() || s.eq_ignore_ascii_case("none") {
+        return Ok(None);
+    }
+    parse_hex_rgb(s, key).map(Some)
+}
+
 fn boolean(args: &JsonValue, field: &str, default: bool) -> Result<bool, String> {
     args.get(field)
+        .filter(|v| !v.is_null())
         .map(|v| v.as_bool().ok_or_else(|| format!("{field} 需要布尔值")))
         .unwrap_or(Ok(default))
+}
+
+fn opt_string(args: &JsonValue, field: &str) -> Result<Option<String>, String> {
+    let Some(v) = args.get(field) else {
+        return Ok(None);
+    };
+    if v.is_null() {
+        return Ok(Some(String::new()));
+    }
+    v.as_str()
+        .map(|s| Some(s.to_owned()))
+        .ok_or_else(|| format!("{field} 需要文本"))
+}
+
+fn scalar_text(args: &JsonValue, field: &str) -> Result<Option<String>, String> {
+    let Some(v) = args.get(field) else {
+        return Ok(None);
+    };
+    if v.is_null() {
+        return Ok(None);
+    }
+    if let Some(s) = v.as_str() {
+        if s.trim().is_empty() {
+            return Err(format!("缺少或无效的 {field}"));
+        }
+        return Ok(Some(s.to_owned()));
+    }
+    if let Some(n) = v.as_f64().filter(|n| n.is_finite()) {
+        return Ok(Some(n.to_string()));
+    }
+    if let Some(b) = v.as_bool() {
+        return Ok(Some(if b { "TRUE" } else { "FALSE" }.to_owned()));
+    }
+    Err(format!("{field} 需要文本或数值"))
+}
+
+fn finite_number(v: &JsonValue, field: &str) -> Result<f64, String> {
+    let n = if let Some(n) = v.as_f64() {
+        n
+    } else if let Some(s) = v.as_str() {
+        s.trim()
+            .parse::<f64>()
+            .map_err(|_| format!("{field} 需要有限数值"))?
+    } else {
+        return Err(format!("{field} 需要有限数值"));
+    };
+    if !n.is_finite() {
+        return Err(format!("{field} 需要有限数值"));
+    }
+    Ok(n)
 }
 
 fn strings(args: &JsonValue, key: &str) -> Result<Vec<String>, String> {
@@ -46,6 +136,286 @@ fn strings(args: &JsonValue, key: &str) -> Result<Vec<String>, String> {
                 .ok_or_else(|| format!("{key} 只能包含文本"))
         })
         .collect()
+}
+
+fn default_highlight_dxf() -> Dxf {
+    Dxf {
+        color: Some([156, 0, 6]),
+        fill: Some([255, 199, 206]),
+        ..Default::default()
+    }
+}
+
+fn apply_dxf_fields(src: &JsonValue, out: &mut Dxf, any_set: &mut bool) -> Result<(), String> {
+    for key in ["fill_hex", "fill"] {
+        if src.get(key).is_some_and(|v| !v.is_null()) {
+            *any_set = true;
+            out.fill = opt_color(src, key)?;
+            break;
+        }
+    }
+    for key in ["font_hex", "font_color", "color"] {
+        if src.get(key).is_some_and(|v| !v.is_null()) {
+            *any_set = true;
+            out.color = opt_color(src, key)?;
+            break;
+        }
+    }
+    if src.get("bold").is_some_and(|v| !v.is_null()) {
+        *any_set = true;
+        out.bold = boolean(src, "bold", false)?;
+    }
+    if src.get("italic").is_some_and(|v| !v.is_null()) {
+        *any_set = true;
+        out.italic = boolean(src, "italic", false)?;
+    }
+    for key in ["format", "num_fmt"] {
+        if let Some(v) = src.get(key).filter(|v| !v.is_null()) {
+            *any_set = true;
+            let s = v.as_str().ok_or_else(|| format!("{key} 需要文本"))?;
+            out.num_fmt = (!s.trim().is_empty()).then(|| s.to_owned());
+            break;
+        }
+    }
+    for key in ["font", "font_name"] {
+        if let Some(v) = src.get(key).filter(|v| !v.is_null()) {
+            *any_set = true;
+            let s = v.as_str().ok_or_else(|| format!("{key} 需要文本"))?;
+            out.font = (!s.trim().is_empty()).then(|| s.to_owned());
+            break;
+        }
+    }
+    for key in ["border_hex", "border"] {
+        if src.get(key).is_some_and(|v| !v.is_null()) {
+            *any_set = true;
+            out.border = opt_color(src, key)?.map(|rgb| DxfBorder {
+                sides: [
+                    Some(("thin".to_owned(), rgb)),
+                    Some(("thin".to_owned(), rgb)),
+                    Some(("thin".to_owned(), rgb)),
+                    Some(("thin".to_owned(), rgb)),
+                ],
+            });
+            break;
+        }
+    }
+    Ok(())
+}
+
+fn parse_dxf(args: &JsonValue) -> Result<Dxf, String> {
+    let mut out = Dxf::default();
+    let mut any_set = false;
+    if let Some(obj) = args.get("dxf")
+        && !obj.is_null()
+    {
+        if !obj.is_object() {
+            return Err("dxf 应为格式对象".into());
+        }
+        apply_dxf_fields(obj, &mut out, &mut any_set)?;
+    }
+    apply_dxf_fields(args, &mut out, &mut any_set)?;
+    if !any_set {
+        return Ok(default_highlight_dxf());
+    }
+    Ok(out)
+}
+
+fn parse_cfvo_kind(raw: &str, field: &str) -> Result<CfvoKind, String> {
+    match raw {
+        "min" => Ok(CfvoKind::Min),
+        "max" => Ok(CfvoKind::Max),
+        "num" | "number" => Ok(CfvoKind::Num),
+        "percent" => Ok(CfvoKind::Percent),
+        "percentile" => Ok(CfvoKind::Percentile),
+        "formula" => Ok(CfvoKind::Formula),
+        _ => Err(format!("不支持的 {field} 阈值类型：{raw}")),
+    }
+}
+
+fn parse_cfvo_pair(
+    args: &JsonValue,
+    type_key: &str,
+    val_key: &str,
+    default: Cfvo,
+) -> Result<Cfvo, String> {
+    let ty_val = args.get(type_key).filter(|v| !v.is_null());
+    let val_val = args.get(val_key).filter(|v| !v.is_null());
+    if ty_val.is_none() && val_val.is_none() {
+        return Ok(default);
+    }
+    let kind = if let Some(tv) = ty_val {
+        let s = tv.as_str().ok_or_else(|| format!("{type_key} 应为文本"))?;
+        parse_cfvo_kind(s.trim(), type_key)?
+    } else if val_val.and_then(JsonValue::as_str).is_some_and(|s| s.trim().starts_with('=')) {
+        CfvoKind::Formula
+    } else if matches!(default.kind, CfvoKind::Min | CfvoKind::Max) {
+        CfvoKind::Num
+    } else {
+        default.kind
+    };
+    match kind {
+        CfvoKind::Min => Ok(Cfvo::min()),
+        CfvoKind::Max => Ok(Cfvo::max()),
+        CfvoKind::Formula => {
+            let f = val_val
+                .and_then(JsonValue::as_str)
+                .filter(|s| !s.trim().is_empty())
+                .ok_or_else(|| format!("{type_key}=formula 时需要公式 {val_key}"))?;
+            Ok(Cfvo {
+                exclusive: false,
+                kind: CfvoKind::Formula,
+                val: 0.0,
+                formula: f.to_owned(),
+            })
+        }
+        CfvoKind::Num | CfvoKind::Percent | CfvoKind::Percentile => {
+            let v = match val_val {
+                Some(vv) => finite_number(vv, val_key)?,
+                None if kind == default.kind => default.val,
+                None => return Err(format!("{type_key} 需要数值 {val_key}")),
+            };
+            if matches!(kind, CfvoKind::Percent | CfvoKind::Percentile) && !(0.0..=100.0).contains(&v)
+            {
+                return Err(format!("{val_key} 百分比/分位值应在 0..=100 之间"));
+            }
+            Ok(Cfvo::new(kind, v))
+        }
+    }
+}
+
+fn parse_cfvo_item(v: &JsonValue, idx: usize) -> Result<Cfvo, String> {
+    if let Some(obj) = v.as_object() {
+        let ty = obj
+            .get("type")
+            .and_then(JsonValue::as_str)
+            .ok_or_else(|| format!("thresholds[{idx}] 缺少 type"))?;
+        let kind = parse_cfvo_kind(ty.trim(), "thresholds[].type")?;
+        let exclusive = obj
+            .get("exclusive")
+            .filter(|v| !v.is_null())
+            .map(|b| b.as_bool().ok_or_else(|| format!("thresholds[{idx}].exclusive 需要布尔值")))
+            .transpose()?
+            .unwrap_or(false);
+        let val_node = obj
+            .get("val")
+            .filter(|x| !x.is_null())
+            .or_else(|| obj.get("value").filter(|x| !x.is_null()));
+        let mut cfvo = match kind {
+            CfvoKind::Min => Cfvo::min(),
+            CfvoKind::Max => Cfvo::max(),
+            CfvoKind::Formula => {
+                let f = val_node
+                    .or_else(|| obj.get("formula").filter(|x| !x.is_null()))
+                    .and_then(JsonValue::as_str)
+                    .filter(|s| !s.trim().is_empty())
+                    .ok_or_else(|| format!("thresholds[{idx}] 公式类型缺少 val/formula"))?;
+                Cfvo {
+                    exclusive: false,
+                    kind: CfvoKind::Formula,
+                    val: 0.0,
+                    formula: f.to_owned(),
+                }
+            }
+            CfvoKind::Num | CfvoKind::Percent | CfvoKind::Percentile => {
+                let n = val_node
+                    .ok_or_else(|| format!("thresholds[{idx}] 缺少数值 val"))
+                    .and_then(|vv| finite_number(vv, "thresholds[].val"))?;
+                if matches!(kind, CfvoKind::Percent | CfvoKind::Percentile)
+                    && !(0.0..=100.0).contains(&n)
+                {
+                    return Err(format!("thresholds[{idx}] 百分比/分位值应在 0..=100 之间"));
+                }
+                Cfvo::new(kind, n)
+            }
+        };
+        cfvo.exclusive = exclusive;
+        Ok(cfvo)
+    } else if let Some(n) = v.as_f64().filter(|n| n.is_finite()) {
+        Ok(Cfvo::new(CfvoKind::Percent, n.clamp(0.0, 100.0)))
+    } else {
+        Err(format!("thresholds[{idx}] 应为阈值对象 {{type, val}}"))
+    }
+}
+
+fn parse_cf_op(raw: &str) -> Result<CfOp, String> {
+    match raw {
+        "gt" | "greater" | "greater_than" | "greaterThan" => Ok(CfOp::Greater),
+        "lt" | "less" | "less_than" | "lessThan" => Ok(CfOp::Less),
+        "ge" | "gte" | "greater_equal" | "greater_than_or_equal" | "greaterThanOrEqual" => {
+            Ok(CfOp::GreaterEq)
+        }
+        "le" | "lte" | "less_equal" | "less_than_or_equal" | "lessThanOrEqual" => Ok(CfOp::LessEq),
+        "eq" | "equal" => Ok(CfOp::Equal),
+        "ne" | "neq" | "not_equal" | "notEqual" => Ok(CfOp::NotEqual),
+        "between" => Ok(CfOp::Between),
+        "not_between" | "notBetween" => Ok(CfOp::NotBetween),
+        _ => Err(format!("不支持的条件格式比较运算符：{raw}")),
+    }
+}
+
+fn parse_text_op(raw: &str) -> Result<TextOp, String> {
+    match raw {
+        "contains" | "containsText" => Ok(TextOp::Contains),
+        "not_contains" | "notContains" | "notContainsText" => Ok(TextOp::NotContains),
+        "begins_with" | "beginsWith" | "begins" => Ok(TextOp::BeginsWith),
+        "ends_with" | "endsWith" | "ends" => Ok(TextOp::EndsWith),
+        _ => Err(format!("不支持的文本条件运算符：{raw}")),
+    }
+}
+
+fn parse_time_period(raw: &str) -> Result<TimePeriod, String> {
+    if let Some(p) = TimePeriod::from_ooxml(raw) {
+        return Ok(p);
+    }
+    match raw {
+        "last_7_days" => Ok(TimePeriod::Last7Days),
+        "this_week" => Ok(TimePeriod::ThisWeek),
+        "last_week" => Ok(TimePeriod::LastWeek),
+        "next_week" => Ok(TimePeriod::NextWeek),
+        "this_month" => Ok(TimePeriod::ThisMonth),
+        "last_month" => Ok(TimePeriod::LastMonth),
+        "next_month" => Ok(TimePeriod::NextMonth),
+        _ => Err(format!("不支持的日期区间：{raw}")),
+    }
+}
+
+fn parse_cmp_op(raw: &str) -> Result<CmpOp, String> {
+    match raw {
+        "equal" | "eq" => Ok(CmpOp::Eq),
+        "not_equal" | "notEqual" | "ne" => Ok(CmpOp::Ne),
+        "greater" | "greaterThan" | "gt" => Ok(CmpOp::Gt),
+        "less" | "lessThan" | "lt" => Ok(CmpOp::Lt),
+        "greater_equal" | "greaterThanOrEqual" | "ge" => Ok(CmpOp::Ge),
+        "less_equal" | "lessThanOrEqual" | "le" => Ok(CmpOp::Le),
+        "contains" => Ok(CmpOp::Contains),
+        "not_contains" | "notContains" => Ok(CmpOp::NotContains),
+        "begins" | "begins_with" | "beginsWith" => Ok(CmpOp::Begins),
+        "ends" | "ends_with" | "endsWith" => Ok(CmpOp::Ends),
+        _ => Err("无效筛选比较符".into()),
+    }
+}
+
+fn parse_dynamic_filter(raw: &str) -> Result<DynamicFilter, String> {
+    if let Some(d) = DynamicFilter::from_ooxml(raw) {
+        return Ok(d);
+    }
+    match raw {
+        "above_average" => Ok(DynamicFilter::AboveAverage),
+        "below_average" => Ok(DynamicFilter::BelowAverage),
+        "today" => Ok(DynamicFilter::Today),
+        "yesterday" => Ok(DynamicFilter::Yesterday),
+        "tomorrow" => Ok(DynamicFilter::Tomorrow),
+        "this_week" => Ok(DynamicFilter::ThisWeek),
+        "last_week" => Ok(DynamicFilter::LastWeek),
+        "next_week" => Ok(DynamicFilter::NextWeek),
+        "this_month" => Ok(DynamicFilter::ThisMonth),
+        "last_month" => Ok(DynamicFilter::LastMonth),
+        "next_month" => Ok(DynamicFilter::NextMonth),
+        "this_year" => Ok(DynamicFilter::ThisYear),
+        "last_year" => Ok(DynamicFilter::LastYear),
+        "next_year" => Ok(DynamicFilter::NextYear),
+        _ => Err(format!("不支持的动态筛选条件：{raw}")),
+    }
 }
 
 fn filter_plan(sh: &Sheet, rect: Region, args: &JsonValue) -> Result<RulePlan, String> {
@@ -63,6 +433,13 @@ fn filter_plan(sh: &Sheet, rect: Region, args: &JsonValue) -> Result<RulePlan, S
     }
     if rect.0 == rect.2 {
         return Err("筛选范围必须包含表头和数据行".into());
+    }
+    if op == "enable" {
+        let f = sh
+            .filter_for_range(rect)
+            .cloned()
+            .unwrap_or_else(|| Filter::new(rect.0, rect.1, rect.2, rect.3));
+        return Ok(RulePlan::Filter(Some(f)));
     }
     let column = text(args, "column")?;
     if !column.bytes().all(|b| b.is_ascii_alphabetic()) {
@@ -90,25 +467,94 @@ fn filter_plan(sh: &Sheet, rect: Region, args: &JsonValue) -> Result<RulePlan, S
                 .get("value")
                 .and_then(JsonValue::as_str)
                 .ok_or("需要比较值 value")?;
-            let condition = match text(args, "operator")? {
-                "between" => Criterion::between(value, text(args, "second")?),
-                op => Criterion::new(
-                    match op {
-                        "equal" => CmpOp::Eq,
-                        "not_equal" => CmpOp::Ne,
-                        "greater" => CmpOp::Gt,
-                        "less" => CmpOp::Lt,
-                        "greater_equal" => CmpOp::Ge,
-                        "less_equal" => CmpOp::Le,
-                        "contains" => CmpOp::Contains,
-                        "begins" => CmpOp::Begins,
-                        "ends" => CmpOp::Ends,
-                        _ => return Err("无效筛选比较符".into()),
-                    },
-                    value,
-                ),
+            let op_str = text(args, "operator")?;
+            let has_second_cond = args.get("operator2").is_some_and(|v| !v.is_null());
+            if !has_second_cond && args.get("value2").is_some_and(|v| !v.is_null()) {
+                return Err("提供 value2 时必须同时指定 operator2".into());
+            }
+            let condition = if op_str == "between" {
+                if has_second_cond {
+                    return Err("between 比较不能再附加 operator2 复合条件".into());
+                }
+                Criterion::between(value, text(args, "second")?)
+            } else {
+                let op1 = parse_cmp_op(op_str)?;
+                if has_second_cond {
+                    let op2_str = text(args, "operator2")?;
+                    if op2_str == "between" {
+                        return Err("operator2 不支持 between".into());
+                    }
+                    let op2 = parse_cmp_op(op2_str)?;
+                    let val2 = args
+                        .get("value2")
+                        .and_then(JsonValue::as_str)
+                        .ok_or("需要第二比较值 value2")?;
+                    let and_op = boolean(args, "and_op", true)?;
+                    Criterion::compound(op1, value, and_op, op2, val2)
+                } else {
+                    Criterion::new(op1, value)
+                }
             };
             f.criteria.insert(c, condition);
+        }
+        "color" => {
+            let has_fill = args.get("fill_hex").is_some();
+            let has_font = args.get("font_hex").is_some_and(|v| !v.is_null());
+            if has_fill && has_font {
+                return Err("颜色筛选不能同时指定 fill_hex 和 font_hex".into());
+            }
+            if !has_fill && !has_font {
+                return Err("颜色筛选需要指定 fill_hex 或 font_hex".into());
+            }
+            let cf = if has_fill {
+                ColorFilter::Fill(opt_color(args, "fill_hex")?)
+            } else {
+                let rgb = opt_color(args, "font_hex")?
+                    .ok_or("font_hex 应为 #RRGGBB")?;
+                ColorFilter::Font(rgb)
+            };
+            f.color_filters.insert(c, cf);
+        }
+        "top" => {
+            let top = boolean(args, "top", true)?;
+            let percent = boolean(args, "percent", false)?;
+            let count = match args.get("count").filter(|v| !v.is_null()) {
+                None => 10u32,
+                Some(v) => {
+                    let raw = v
+                        .as_u64()
+                        .and_then(|n| u32::try_from(n).ok())
+                        .filter(|&n| n >= 1)
+                        .ok_or("count 应为正整数")?;
+                    let limit = TopFilter::max_count(percent);
+                    if raw > limit {
+                        return Err(format!("count 超出上限（最大 {limit}）"));
+                    }
+                    raw
+                }
+            };
+            f.top_filters.insert(
+                c,
+                TopFilter {
+                    top,
+                    count,
+                    percent,
+                }
+                .normalized(),
+            );
+        }
+        "dynamic" => {
+            let dyn_raw = args
+                .get("dynamic")
+                .filter(|v| !v.is_null())
+                .or_else(|| args.get("filter").filter(|v| !v.is_null()))
+                .or_else(|| args.get("period").filter(|v| !v.is_null()))
+                .or_else(|| args.get("operator").filter(|v| !v.is_null()))
+                .and_then(JsonValue::as_str)
+                .filter(|s| !s.trim().is_empty())
+                .ok_or("缺少动态筛选条件 dynamic")?;
+            let df = parse_dynamic_filter(dyn_raw.trim())?;
+            f.dynamic_filters.insert(c, df);
         }
         "clear_column" => {}
         _ => return Err("未知筛选操作".into()),
@@ -116,26 +562,260 @@ fn filter_plan(sh: &Sheet, rect: Region, args: &JsonValue) -> Result<RulePlan, S
     Ok(RulePlan::Filter(Some(f)))
 }
 
-fn validation_plan(args: &JsonValue) -> Result<RulePlan, String> {
+fn parse_option_colors(args: &JsonValue) -> Result<Vec<(String, [u8; 3])>, String> {
+    let Some(v) = args.get("option_colors") else {
+        return Ok(Vec::new());
+    };
+    if v.is_null() {
+        return Ok(Vec::new());
+    }
+    let mut out: Vec<(String, [u8; 3])> = Vec::new();
+    if let Some(map) = v.as_object() {
+        for (label, col_v) in map {
+            let key = label.trim();
+            if key.is_empty() {
+                return Err("option_colors 选项名不能为空".into());
+            }
+            let hex = col_v
+                .as_str()
+                .ok_or_else(|| format!("option_colors[{key}] 应为 #RRGGBB"))?;
+            let rgb = parse_hex_rgb(hex, "option_colors")?;
+            if !out.iter().any(|(k, _)| k == key) {
+                out.push((key.to_owned(), rgb));
+            }
+        }
+        return Ok(out);
+    }
+    if let Some(arr) = v.as_array() {
+        for (idx, item) in arr.iter().enumerate() {
+            let obj = item
+                .as_object()
+                .ok_or_else(|| format!("option_colors[{idx}] 应为 {{option, color_hex}} 对象"))?;
+            let label = obj
+                .get("option")
+                .filter(|v| !v.is_null())
+                .or_else(|| obj.get("label").filter(|v| !v.is_null()))
+                .and_then(JsonValue::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| format!("option_colors[{idx}] 缺少 option"))?;
+            let hex = obj
+                .get("color_hex")
+                .filter(|v| !v.is_null())
+                .or_else(|| obj.get("color").filter(|v| !v.is_null()))
+                .and_then(JsonValue::as_str)
+                .ok_or_else(|| format!("option_colors[{idx}] 缺少 color_hex"))?;
+            let rgb = parse_hex_rgb(hex, "option_colors[].color_hex")?;
+            if !out.iter().any(|(k, _)| k == label) {
+                out.push((label.to_owned(), rgb));
+            }
+        }
+        return Ok(out);
+    }
+    Err("option_colors 应为 {选项: \"#RRGGBB\"} 映射或 [{option, color_hex}] 数组".into())
+}
+
+fn parse_dv_kind(name: &str) -> Option<DvKind> {
+    match name {
+        "text_length" => Some(DvKind::TextLength),
+        "any" | "none" => Some(DvKind::Any),
+        _ => {
+            let k = DvKind::from_xml(name);
+            (k.to_xml() == name).then_some(k)
+        }
+    }
+}
+
+fn parse_dv_op(name: &str) -> Option<DvOp> {
+    match name {
+        "not_between" => Some(DvOp::NotBetween),
+        "not_equal" | "ne" => Some(DvOp::NotEqual),
+        "greater" | "greater_than" | "gt" => Some(DvOp::Greater),
+        "less" | "less_than" | "lt" => Some(DvOp::Less),
+        "greater_equal" | "greater_than_or_equal" | "ge" => Some(DvOp::GreaterEq),
+        "less_equal" | "less_than_or_equal" | "le" => Some(DvOp::LessEq),
+        "eq" => Some(DvOp::Equal),
+        _ => {
+            let op = DvOp::from_xml(name);
+            (op.to_xml() == name).then_some(op)
+        }
+    }
+}
+
+fn parse_dv_error_style(raw: &str) -> Result<DvStyle, String> {
+    match raw {
+        "stop" => Ok(DvStyle::Stop),
+        "warning" => Ok(DvStyle::Warning),
+        "information" | "info" => Ok(DvStyle::Information),
+        _ => Err("error_style 仅支持 stop/warning/information".into()),
+    }
+}
+
+fn resolve_sheet_by_name(wb: &Workbook, name: &str) -> Result<usize, String> {
+    wb.sheets
+        .iter()
+        .position(|s| s.name.eq_ignore_ascii_case(name.trim()))
+        .ok_or_else(|| format!("未找到工作表「{name}」"))
+}
+
+fn cascade_validation_plan(
+    wb: &Workbook,
+    si: usize,
+    rect: Region,
+    args: &JsonValue,
+) -> Result<RulePlan, String> {
+    let source_sheet = match args.get("source_sheet").and_then(JsonValue::as_str) {
+        Some(name) if !name.trim().is_empty() => resolve_sheet_by_name(wb, name)?,
+        _ => si,
+    };
+    let source_rect = match args.get("source_range").and_then(JsonValue::as_str) {
+        Some(s) if !s.trim().is_empty() => {
+            parse_a1_range(s).ok_or("source_range 应为有效的 A1 区域")?
+        }
+        _ => rect,
+    };
+    let target_arr = args
+        .get("target_ranges")
+        .and_then(JsonValue::as_array)
+        .filter(|a| a.len() == 2 || a.len() == 3)
+        .ok_or("多级联动需要 target_ranges（含 2 或 3 个单列 A1 范围，如 [\"E2:E100\", \"F2:F100\"]）")?;
+    let mut targets = Vec::with_capacity(target_arr.len());
+    for (idx, item) in target_arr.iter().enumerate() {
+        let s = item
+            .as_str()
+            .ok_or_else(|| format!("target_ranges[{idx}] 应为 A1 范围字符串"))?;
+        let r = parse_a1_range(s)
+            .ok_or_else(|| format!("target_ranges[{idx}] 格式无效：{s}"))?;
+        targets.push(r);
+    }
+    let layout = args
+        .get("layout")
+        .and_then(JsonValue::as_str)
+        .unwrap_or("detail");
+    let tree = match layout {
+        "detail" | "detail_columns" => {
+            let has_header = boolean(args, "has_header", true)?;
+            let col_span = source_rect.3.saturating_sub(source_rect.1) + 1;
+            let want_levels = targets.len() as u32;
+            if col_span < want_levels {
+                return Err(format!("数据源至少需要 {want_levels} 列以构建 {want_levels} 级联动"));
+            }
+            let spec = DetailSourceSpec {
+                sheet: source_sheet,
+                rect: source_rect,
+                has_header,
+                col_l1: source_rect.1,
+                col_l2: source_rect.1 + 1,
+                col_l3: (want_levels >= 3).then_some(source_rect.1 + 2),
+            };
+            build_tree_from_detail(wb, &spec)?
+        }
+        "grouped" | "grouped_columns" => {
+            let rect_l23 = if let Some(s23) = args.get("source_l23_range").and_then(JsonValue::as_str)
+                && !s23.trim().is_empty()
+            {
+                let sh23 = match args.get("source_l23_sheet").and_then(JsonValue::as_str) {
+                    Some(n) if !n.trim().is_empty() => resolve_sheet_by_name(wb, n)?,
+                    _ => source_sheet,
+                };
+                let r23 = parse_a1_range(s23).ok_or("source_l23_range 应为有效的 A1 区域")?;
+                Some((sh23, r23))
+            } else {
+                None
+            };
+            let spec = GroupedSourceSpec {
+                sheet: source_sheet,
+                rect_l12: source_rect,
+                rect_l23,
+            };
+            build_tree_from_grouped(wb, &spec)?
+        }
+        _ => return Err("cascade layout 仅支持 detail 或 grouped".into()),
+    };
+
+    let helper_mode = args
+        .get("helper_mode")
+        .and_then(JsonValue::as_str)
+        .unwrap_or("hidden_sheet");
+    let helper = match helper_mode {
+        "hidden_sheet" => {
+            let preferred = args
+                .get("helper_sheet")
+                .and_then(JsonValue::as_str)
+                .unwrap_or("联动数据");
+            CascadeHelperPlacement::NewHiddenSheet {
+                name: allocate_helper_sheet_name(wb, preferred),
+            }
+        }
+        "visible_sheet" => {
+            let preferred = args
+                .get("helper_sheet")
+                .and_then(JsonValue::as_str)
+                .unwrap_or("联动数据");
+            CascadeHelperPlacement::NewVisibleSheet {
+                name: allocate_helper_sheet_name(wb, preferred),
+            }
+        }
+        "existing_area" => {
+            let h_sheet = match args.get("helper_sheet").and_then(JsonValue::as_str) {
+                Some(n) if !n.trim().is_empty() => resolve_sheet_by_name(wb, n)?,
+                _ => si,
+            };
+            let start_str = text(args, "helper_start")?;
+            let (sr, sc) = parse_a1_cell(start_str).ok_or("helper_start 应为单个 A1 单元格地址")?;
+            CascadeHelperPlacement::ExistingArea {
+                sheet: h_sheet,
+                start_row: sr,
+                start_col: sc,
+                allow_overwrite: boolean(args, "allow_overwrite", false)?,
+            }
+        }
+        _ => return Err("helper_mode 仅支持 hidden_sheet/visible_sheet/existing_area".into()),
+    };
+
+    let opts = CascadeApplyOptions {
+        target_sheet: si,
+        range_l1: targets[0],
+        range_l2: targets[1],
+        range_l3: targets.get(2).copied(),
+        helper,
+        cascade_clear: boolean(args, "cascade_clear", true)?,
+        pill_style: boolean(args, "pill_style", false)?,
+        allow_blank: boolean(args, "allow_blank", true)?,
+        show_dropdown: boolean(args, "show_dropdown", true)?,
+    };
+    let (intent, preview) = plan_cascade_validation(wb, &tree, &opts)?;
+    Ok(RulePlan::CascadeValidation {
+        intent: Box::new(intent),
+        preview,
+    })
+}
+
+fn validation_plan(
+    wb: &Workbook,
+    si: usize,
+    rect: Region,
+    args: &JsonValue,
+) -> Result<RulePlan, String> {
     let name = text(args, "kind")?;
     if name == "clear" {
         return Ok(RulePlan::Validation(None));
     }
-    let kind = DvKind::from_xml(name);
-    if kind.to_xml() != name {
-        return Err("不支持的数据验证类型".into());
+    if name == "cascade" {
+        return cascade_validation_plan(wb, si, rect, args);
     }
+    let kind = parse_dv_kind(name).ok_or("不支持的数据验证类型")?;
     let op_name = args
         .get("operator")
+        .filter(|v| !v.is_null())
         .map(|_| text(args, "operator"))
         .transpose()?
         .unwrap_or("between");
-    let op = DvOp::from_xml(op_name);
-    if op.to_xml() != op_name {
-        return Err("不支持的数据验证运算符".into());
-    }
-    let f1 = if args.get("items").is_some() {
-        if kind != DvKind::List || args.get("formula1").is_some() {
+    let op = parse_dv_op(op_name).ok_or("不支持的数据验证运算符")?;
+    let f1 = if kind == DvKind::Any {
+        String::new()
+    } else if args.get("items").is_some_and(|v| !v.is_null()) {
+        if kind != DvKind::List || args.get("formula1").is_some_and(|v| !v.is_null()) {
             return Err("静态 items 仅适用于不带 formula1 的列表验证".into());
         }
         let items = strings(args, "items")?;
@@ -152,12 +832,12 @@ fn validation_plan(args: &JsonValue) -> Result<RulePlan, String> {
         }
         format!("\"{joined}\"")
     } else {
-        text(args, "formula1")?.to_owned()
+        scalar_text(args, "formula1")?.ok_or("缺少或无效的 formula1")?
     };
-    let f2 = if !matches!(kind, DvKind::List | DvKind::Custom)
+    let f2 = if !matches!(kind, DvKind::Any | DvKind::List | DvKind::Custom)
         && matches!(op, DvOp::Between | DvOp::NotBetween)
     {
-        text(args, "formula2")?.to_owned()
+        scalar_text(args, "formula2")?.ok_or("缺少或无效的 formula2")?
     } else {
         String::new()
     };
@@ -165,45 +845,350 @@ fn validation_plan(args: &JsonValue) -> Result<RulePlan, String> {
     if multi_select && kind != DvKind::List {
         return Err("多选只适用于列表验证".into());
     }
+    let pill_style = boolean(args, "pill_style", false)?;
+    if pill_style && kind != DvKind::List {
+        return Err("彩色胶囊样式仅适用于列表验证".into());
+    }
+    let option_colors = parse_option_colors(args)?;
+    if !option_colors.is_empty() && kind != DvKind::List {
+        return Err("选项配色仅适用于列表验证".into());
+    }
+    let cascade_clear = boolean(args, "cascade_clear", false)?;
+    if cascade_clear && kind != DvKind::List {
+        return Err("级联清空仅适用于列表验证".into());
+    }
+    let defaults = DataValidation::default();
+    let error_style = match args.get("error_style").filter(|v| !v.is_null()) {
+        Some(_) => parse_dv_error_style(text(args, "error_style")?)?,
+        None => defaults.error_style,
+    };
+    let show_prompt = boolean(args, "show_prompt", defaults.show_prompt)?;
+    let prompt_title = opt_string(args, "prompt_title")?.unwrap_or(defaults.prompt_title);
+    let prompt_msg = opt_string(args, "prompt_msg")?.unwrap_or(defaults.prompt_msg);
+    if kind == DvKind::Any && prompt_title.is_empty() && prompt_msg.is_empty() {
+        return Err("any 类型验证需提供 prompt_title 或 prompt_msg；清除验证请用 kind=\"clear\"".into());
+    }
+    let show_error = boolean(args, "show_error", defaults.show_error)?;
+    let error_title = opt_string(args, "error_title")?.unwrap_or(defaults.error_title);
+    let error_msg = opt_string(args, "error_msg")?.unwrap_or(defaults.error_msg);
+    let show_dropdown = boolean(args, "show_dropdown", defaults.show_dropdown)?;
     Ok(RulePlan::Validation(Some(DataValidation {
+        ranges: Vec::new(),
         kind,
         op,
         f1,
         f2,
         multi_select,
         allow_blank: boolean(args, "allow_blank", true)?,
-        ..Default::default()
+        show_dropdown,
+        pill_style,
+        option_colors,
+        cascade_clear,
+        error_style,
+        show_error,
+        show_prompt,
+        error_title,
+        error_msg,
+        prompt_title,
+        prompt_msg,
     })))
 }
 
+fn parse_ooxml_icon_set(raw: &str) -> Result<(&'static str, usize), String> {
+    const VALID: &[(&str, usize)] = &[
+        ("3Arrows", 3),
+        ("3ArrowsGray", 3),
+        ("3Flags", 3),
+        ("3TrafficLights1", 3),
+        ("3TrafficLights2", 3),
+        ("3Signs", 3),
+        ("3Symbols", 3),
+        ("3Symbols2", 3),
+        ("3Stars", 3),
+        ("3Triangles", 3),
+        ("4Arrows", 4),
+        ("4ArrowsGray", 4),
+        ("4RedToBlack", 4),
+        ("4Rating", 4),
+        ("4TrafficLights", 4),
+        ("5Arrows", 5),
+        ("5ArrowsGray", 5),
+        ("5Rating", 5),
+        ("5Quarters", 5),
+        ("5Boxes", 5),
+    ];
+    let trimmed = raw.trim();
+    VALID
+        .iter()
+        .copied()
+        .find(|&(name, _)| name == trimmed)
+        .ok_or_else(|| format!("不支持的 OOXML 图标集名称：{trimmed}"))
+}
+
+fn conditional_plan(args: &JsonValue) -> Result<RulePlan, String> {
+    let op = text(args, "operation")?;
+    if op == "clear" {
+        return Ok(RulePlan::Conditional(ConditionalPlan::ClearRange));
+    }
+    if op == "clear_sheet" {
+        return Ok(RulePlan::Conditional(ConditionalPlan::ClearSheet));
+    }
+    let stop = if args.get("stop_if_true").is_some_and(|v| !v.is_null()) {
+        boolean(args, "stop_if_true", false)?
+    } else if args.get("stop").is_some_and(|v| !v.is_null()) {
+        boolean(args, "stop", false)?
+    } else {
+        false
+    };
+    let (kind, dxf) = match op {
+        "data_bar" => {
+            let bar_color = if args.get("high_color").is_some_and(|v| !v.is_null()) {
+                color(args, "high_color", [71, 136, 217])?
+            } else if args.get("color").is_some_and(|v| !v.is_null()) {
+                color(args, "color", [71, 136, 217])?
+            } else {
+                [71, 136, 217]
+            };
+            let neg_color = if args.get("neg_color").is_some() {
+                opt_color(args, "neg_color")?
+            } else {
+                Some([220, 53, 69])
+            };
+            let show_value = boolean(args, "show_value", true)?;
+            let min = parse_cfvo_pair(args, "min_type", "min_val", Cfvo::min())?;
+            let max = parse_cfvo_pair(args, "max_type", "max_val", Cfvo::max())?;
+            (
+                CfKind::Bar {
+                    color: bar_color,
+                    neg_color,
+                    min,
+                    max,
+                    show_value,
+                },
+                None,
+            )
+        }
+        "color_scale" => {
+            let two_color_flag = boolean(args, "two_color", false)?;
+            let points_count = match args.get("points").filter(|v| !v.is_null()) {
+                None => None,
+                Some(v) => match v.as_u64() {
+                    Some(2) => Some(2),
+                    Some(3) => Some(3),
+                    _ => return Err("points 仅支持 2 或 3".into()),
+                },
+            };
+            let has_mid = args.get("mid_color").is_some_and(|v| !v.is_null())
+                || args.get("mid_type").is_some_and(|v| !v.is_null());
+            let is_two_color = !has_mid && (two_color_flag || points_count == Some(2));
+            let low_cfvo = parse_cfvo_pair(args, "low_type", "low_val", Cfvo::min())?;
+            let high_cfvo = parse_cfvo_pair(args, "high_type", "high_val", Cfvo::max())?;
+            let low_rgb = color(args, "low_color", [248, 105, 107])?;
+            let high_rgb = color(args, "high_color", [99, 190, 123])?;
+            let points = if is_two_color {
+                vec![(low_cfvo, low_rgb), (high_cfvo, high_rgb)]
+            } else {
+                let mid_cfvo = parse_cfvo_pair(
+                    args,
+                    "mid_type",
+                    "mid_val",
+                    Cfvo::new(CfvoKind::Percentile, 50.0),
+                )?;
+                let mid_rgb = color(args, "mid_color", [255, 235, 132])?;
+                vec![(low_cfvo, low_rgb), (mid_cfvo, mid_rgb), (high_cfvo, high_rgb)]
+            };
+            (CfKind::Scale { points }, None)
+        }
+        "icon_set" => {
+            let set_raw = args
+                .get("set")
+                .filter(|v| !v.is_null())
+                .map(|_| text(args, "set"))
+                .transpose()?
+                .unwrap_or("3TrafficLights1");
+            let (set, levels_usize) = parse_ooxml_icon_set(set_raw)?;
+            let reverse = boolean(args, "reverse", false)?;
+            let show_value = boolean(args, "show_value", true)?;
+            let thresholds = if let Some(arr) = args.get("thresholds").filter(|v| !v.is_null()) {
+                let items = arr
+                    .as_array()
+                    .ok_or("thresholds 应为阈值数组")?;
+                let mut parsed = Vec::with_capacity(levels_usize);
+                if items.len() == levels_usize.saturating_sub(1) {
+                    parsed.push(Cfvo::min());
+                } else if items.len() != levels_usize {
+                    return Err(format!(
+                        "图标集 {set} 需要 {levels_usize} 个阈值（或 {} 个分界阈值）",
+                        levels_usize.saturating_sub(1)
+                    ));
+                }
+                for (i, item) in items.iter().enumerate() {
+                    parsed.push(parse_cfvo_item(item, i)?);
+                }
+                parsed
+            } else {
+                let mut th = vec![Cfvo::min()];
+                for i in 1..levels_usize {
+                    th.push(Cfvo::new(
+                        CfvoKind::Percent,
+                        (i as f64) * 100.0 / (levels_usize as f64),
+                    ));
+                }
+                th
+            };
+            (
+                CfKind::IconSet {
+                    set: set.to_owned(),
+                    reverse,
+                    thresholds,
+                    show_value,
+                },
+                None,
+            )
+        }
+        "cell_is" => {
+            let cmp = parse_cf_op(text(args, "operator")?)?;
+            let a = match scalar_text(args, "formula1")? {
+                Some(v) => v,
+                None => scalar_text(args, "value")?.ok_or("cell_is 需要 formula1 或 value")?,
+            };
+            let b = if matches!(cmp, CfOp::Between | CfOp::NotBetween) {
+                match scalar_text(args, "formula2")? {
+                    Some(v) => v,
+                    None => scalar_text(args, "second")?
+                        .ok_or("between / not_between 需要 formula2 或 second")?,
+                }
+            } else {
+                String::new()
+            };
+            (
+                CfKind::CellIs {
+                    op: cmp,
+                    a,
+                    b,
+                    dxf: 0,
+                },
+                Some(parse_dxf(args)?),
+            )
+        }
+        "text_match" => {
+            let text_op = match args.get("operator").filter(|v| !v.is_null()) {
+                Some(_) => parse_text_op(text(args, "operator")?)?,
+                None => TextOp::Contains,
+            };
+            let needle = args
+                .get("text")
+                .filter(|v| !v.is_null())
+                .or_else(|| args.get("value").filter(|v| !v.is_null()))
+                .and_then(JsonValue::as_str)
+                .filter(|s| !s.is_empty())
+                .ok_or("text_match 需要非空 text")?;
+            (
+                CfKind::TextMatch {
+                    op: text_op,
+                    text: needle.to_owned(),
+                    dxf: 0,
+                },
+                Some(parse_dxf(args)?),
+            )
+        }
+        "time_period" => {
+            let period = parse_time_period(text(args, "period")?)?;
+            (CfKind::TimePeriod { period, dxf: 0 }, Some(parse_dxf(args)?))
+        }
+        "blanks" => (CfKind::Blanks { blank: true, dxf: 0 }, Some(parse_dxf(args)?)),
+        "not_blanks" => (
+            CfKind::Blanks {
+                blank: false,
+                dxf: 0,
+            },
+            Some(parse_dxf(args)?),
+        ),
+        "errors" => (CfKind::Errors { error: true, dxf: 0 }, Some(parse_dxf(args)?)),
+        "not_errors" => (
+            CfKind::Errors {
+                error: false,
+                dxf: 0,
+            },
+            Some(parse_dxf(args)?),
+        ),
+        "duplicate" => (CfKind::Dup { unique: false, dxf: 0 }, Some(parse_dxf(args)?)),
+        "unique" => (CfKind::Dup { unique: true, dxf: 0 }, Some(parse_dxf(args)?)),
+        "above_average" | "below_average" => {
+            let above = op == "above_average";
+            let equal = boolean(args, "equal", false)?;
+            let std_dev = match args.get("std_dev").filter(|v| !v.is_null()) {
+                None => 0i32,
+                Some(v) => {
+                    let raw = v
+                        .as_u64()
+                        .and_then(|n| u8::try_from(n).ok())
+                        .ok_or("std_dev 应为非负整数（0..=255）")?;
+                    i32::from(raw)
+                }
+            };
+            (
+                CfKind::Avg {
+                    above,
+                    dxf: 0,
+                    equal,
+                    std_dev,
+                },
+                Some(parse_dxf(args)?),
+            )
+        }
+        "top" | "bottom" => {
+            let top = op == "top";
+            let percent = boolean(args, "percent", false)?;
+            let n = match args.get("n").filter(|v| !v.is_null()) {
+                None => 10u32,
+                Some(v) => {
+                    let raw = v
+                        .as_u64()
+                        .and_then(|x| u32::try_from(x).ok())
+                        .filter(|&x| x >= 1)
+                        .ok_or("n 应为正整数")?;
+                    if percent && raw > 100 {
+                        return Err("百分比前/后项 n 应在 1..=100 之间".into());
+                    }
+                    raw
+                }
+            };
+            (
+                CfKind::Top {
+                    top,
+                    n,
+                    percent,
+                    dxf: 0,
+                },
+                Some(parse_dxf(args)?),
+            )
+        }
+        "formula" => {
+            let formula = text(args, "formula")?.to_owned();
+            (CfKind::Expr { formula, dxf: 0 }, Some(parse_dxf(args)?))
+        }
+        _ => return Err("未知条件格式操作".into()),
+    };
+    Ok(RulePlan::Conditional(ConditionalPlan::Add {
+        kind,
+        dxf,
+        stop,
+    }))
+}
+
 pub(super) fn plan(
-    sh: &Sheet,
+    wb: &Workbook,
+    si: usize,
     name: &str,
     rect: Region,
     args: &JsonValue,
 ) -> Result<RulePlan, String> {
+    let sh = wb.sheet(si);
     match name {
         "set_filter" => filter_plan(sh, rect, args),
-        "set_validation" => validation_plan(args),
-        "set_conditional_format" => Ok(RulePlan::Conditional(match text(args, "operation")? {
-            "clear" => None,
-            "data_bar" => Some(CfKind::bar_default(
-                color(args, "high_color", [71, 136, 217])?,
-                Cfvo::min(),
-                Cfvo::max(),
-            )),
-            "color_scale" => Some(CfKind::Scale {
-                points: vec![
-                    (Cfvo::min(), color(args, "low_color", [248, 105, 107])?),
-                    (
-                        Cfvo::new(sheetcore::cf::CfvoKind::Percentile, 50.0),
-                        color(args, "mid_color", [255, 235, 132])?,
-                    ),
-                    (Cfvo::max(), color(args, "high_color", [99, 190, 123])?),
-                ],
-            }),
-            _ => return Err("未知条件格式操作".into()),
-        })),
+        "set_validation" => validation_plan(wb, si, rect, args),
+        "set_conditional_format" => conditional_plan(args),
         _ => Err("未知规则".into()),
     }
 }
@@ -225,26 +1210,52 @@ fn filter_description(f: Option<&Filter>) -> String {
         columns.push((col, format!("{} 个值 [{}]", count, values.join("、"))));
     }
     for (&col, rule) in &f.criteria {
-        columns.push((
-            col,
+        let base = if let Some(v2) = rule.val2.as_deref() {
+            format!("{} {} 和 {}", rule.op.label(), rule.val, v2)
+        } else {
+            format!("{} {}", rule.op.label(), rule.val)
+        };
+        let desc = if let Some((is_and, op2, val2)) = &rule.second {
             format!(
-                "{} {} {}",
-                rule.op.label(),
-                rule.val,
-                rule.val2.as_deref().unwrap_or("")
-            ),
-        ))
+                "{base} {} {} {val2}",
+                if *is_and { "且" } else { "或" },
+                op2.label()
+            )
+        } else {
+            base
+        };
+        columns.push((col, desc));
+    }
+    for (&col, cf) in &f.color_filters {
+        let desc = match cf {
+            ColorFilter::Fill(Some(rgb)) => {
+                format!("填充色 #{:02X}{:02X}{:02X}", rgb[0], rgb[1], rgb[2])
+            }
+            ColorFilter::Fill(None) => "无填充色".into(),
+            ColorFilter::Font(rgb) => {
+                format!("字体色 #{:02X}{:02X}{:02X}", rgb[0], rgb[1], rgb[2])
+            }
+        };
+        columns.push((col, desc));
+    }
+    for (&col, tf) in &f.top_filters {
+        let dir = if tf.top { "前" } else { "后" };
+        let unit = if tf.percent { "%" } else { "项" };
+        columns.push((col, format!("{dir} {}{unit}", tf.count)));
+    }
+    for (&col, df) in &f.dynamic_filters {
+        columns.push((col, df.label().to_owned()));
     }
     columns.sort_unstable();
+    let range_txt = super::range_label((f.range.0, f.range.1), (f.range.2, f.range.3));
+    if columns.is_empty() {
+        return format!("筛选 {range_txt}（已启用筛选箭头）");
+    }
     let descriptions: Vec<_> = columns
         .into_iter()
         .map(|(c, v)| format!("{} {v}", sheetcore::model::col_label(c)))
         .collect();
-    format!(
-        "筛选 {} {}",
-        super::range_label((f.range.0, f.range.1), (f.range.2, f.range.3)),
-        descriptions.join("；")
-    )
+    format!("筛选 {range_txt} {}", descriptions.join("；"))
 }
 
 impl RulePlan {
@@ -259,16 +1270,22 @@ impl RulePlan {
                 filter_description(sh.filter_for_range(rect)),
                 filter_description(f.as_ref()),
             ),
-            Self::Conditional(kind) => {
-                let count: usize = sh
-                    .cf
-                    .blocks
-                    .iter()
-                    .filter(|b| b.ranges.iter().any(|&r| intersects(r, rect)))
-                    .map(|b| b.rules.len())
-                    .sum();
-                let desc = match kind {
-                    Some(CfKind::Scale { points }) => format!(
+            Self::Conditional(plan) => {
+                let count: usize = match plan {
+                    ConditionalPlan::ClearSheet => sh.cf.blocks.iter().map(|b| b.rules.len()).sum(),
+                    _ => sh
+                        .cf
+                        .blocks
+                        .iter()
+                        .filter(|b| b.ranges.iter().any(|&r| intersects(r, rect)))
+                        .map(|b| b.rules.len())
+                        .sum(),
+                };
+                let desc = match plan {
+                    ConditionalPlan::Add {
+                        kind: CfKind::Scale { points },
+                        ..
+                    } => format!(
                         "添加色阶 {}",
                         points
                             .iter()
@@ -276,14 +1293,22 @@ impl RulePlan {
                             .collect::<Vec<_>>()
                             .join(" → ")
                     ),
-                    Some(CfKind::Bar { color, .. }) => format!(
+                    ConditionalPlan::Add {
+                        kind: CfKind::Bar { color, .. },
+                        ..
+                    } => format!(
                         "添加 #{:02X}{:02X}{:02X} 数据条",
                         color[0], color[1], color[2]
                     ),
-                    Some(_) => "添加条件格式".into(),
-                    None => "清除区域内条件格式".into(),
+                    ConditionalPlan::Add { kind, .. } => format!("添加条件格式：{}", kind.describe()),
+                    ConditionalPlan::ClearRange => "清除区域内条件格式".into(),
+                    ConditionalPlan::ClearSheet => "清除整表条件格式".into(),
                 };
-                (format!("相交规则 {count} 条"), desc)
+                let prior = match plan {
+                    ConditionalPlan::ClearSheet => format!("整表规则 {count} 条"),
+                    _ => format!("相交规则 {count} 条"),
+                };
+                (prior, desc)
             }
             Self::Validation(rule) => {
                 let describe = |d: &DataValidation| {
@@ -323,6 +1348,18 @@ impl RulePlan {
                         .unwrap_or_else(|| "清除验证".into()),
                 )
             }
+            Self::CascadeValidation { preview, .. } => {
+                let levels = if preview.level3_formula.is_some() { 3 } else { 2 };
+                (
+                    "无多级联动验证".into(),
+                    format!(
+                        "设置 {levels} 级联动下拉（生成 {} 个名称，辅助区 {}×{}）",
+                        preview.defined_name_count,
+                        preview.helper_rows_needed,
+                        preview.helper_cols_needed
+                    ),
+                )
+            }
         }
     }
 
@@ -359,8 +1396,15 @@ impl RulePlan {
                     return Err(app.status.clone());
                 }
             }
-            Self::Conditional(Some(kind)) => {
-                if !app.add_cf_with_opts(vec![rect], kind, false) {
+            Self::Conditional(ConditionalPlan::Add {
+                kind,
+                dxf: Some(dxf),
+                stop,
+            }) => {
+                let cp = app.undo.checkpoint();
+                let queued = app.last_forward_paste_tx();
+                app.add_cf_with_dxf_opts(vec![rect], dxf, kind, stop);
+                if app.undo.ids_since(cp).is_empty() && app.last_forward_paste_tx() == queued {
                     return Err(if app.status.is_empty() {
                         "添加条件格式被拒绝".into()
                     } else {
@@ -368,10 +1412,44 @@ impl RulePlan {
                     });
                 }
             }
-            Self::Conditional(None) => {
+            Self::Conditional(ConditionalPlan::Add {
+                kind,
+                dxf: None,
+                stop,
+            }) => {
+                if !app.add_cf_with_opts(vec![rect], kind, stop) {
+                    return Err(if app.status.is_empty() {
+                        "添加条件格式被拒绝".into()
+                    } else {
+                        app.status.clone()
+                    });
+                }
+            }
+            Self::Conditional(ConditionalPlan::ClearRange) => {
                 if !app.clear_cf() {
                     return Err(if app.status.is_empty() {
                         "清除条件格式被拒绝".into()
+                    } else {
+                        app.status.clone()
+                    });
+                }
+            }
+            Self::Conditional(ConditionalPlan::ClearSheet) => {
+                let mut ran = false;
+                let mut had_rules = false;
+                let ok = app.mutate_cf("清除整表条件格式", |cf| {
+                    ran = true;
+                    if cf.blocks.is_empty() {
+                        false
+                    } else {
+                        had_rules = true;
+                        cf.blocks.clear();
+                        true
+                    }
+                });
+                if !ok && !(ran && !had_rules) {
+                    return Err(if app.status.is_empty() {
+                        "清除整表条件格式被拒绝".into()
                     } else {
                         app.status.clone()
                     });
@@ -382,6 +1460,9 @@ impl RulePlan {
                     return Err("协作连接已断开，请重连后再修改数据验证".into());
                 }
                 let _ = app.replace_validation_rule_checked(rect, rule)?;
+            }
+            Self::CascadeValidation { intent, .. } => {
+                app.execute_cascade_validation_tx(*intent)?;
             }
         }
         Ok(())

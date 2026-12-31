@@ -40,6 +40,7 @@ mod fixtures {
             sheet: None,
             range: range.into(),
             key_column: None,
+            options: None,
         }
     }
 
@@ -101,6 +102,8 @@ fn comment_reads_follow_the_sheet_after_an_ai_rename() {
         action: SheetOpKind::Rename,
         name,
         new_name: Some("备注来源".into()),
+        to_index: None,
+        tab_color: None,
     }]);
     assert!(rx.try_recv().unwrap().unwrap().mutated_workbook);
     assert_eq!(app.wb.sheet(0).name, "备注来源");
@@ -136,6 +139,8 @@ fn room_receipt_does_not_accept_a_concurrent_edit_as_an_ai_read() {
         action: SheetOpKind::Create,
         name: "汇总".into(),
         new_name: None,
+        to_index: None,
+        tab_color: None,
     }]);
     let CollabDeliveryStatus::PendingRoomEcho { room_tx_id, kind } =
         submitted.try_recv().unwrap().unwrap().collab else { panic!("missing sheet receipt") };
@@ -386,6 +391,8 @@ fn async_reorder_refuses_partial_compounds_and_does_not_attach_to_manual_job() {
                 action: SheetOpKind::Switch,
                 name: "Other".into(),
                 new_name: None,
+                to_index: None,
+                tab_color: None,
             },
             sort(),
         ],

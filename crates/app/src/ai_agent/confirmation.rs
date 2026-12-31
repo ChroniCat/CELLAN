@@ -87,34 +87,131 @@ fn raw_cell_visible(cell: &Cell, formula_hidden: bool) -> String {
     }
 }
 
-fn describe_style_change(
+fn normalize_pattern(
+    fp: Option<sheetcore::style_ext::SimpleFillPattern>,
+) -> Option<sheetcore::style_ext::SimpleFillPattern> {
+    fp.filter(|p| p.kind != 0)
+}
+
+fn format_font_size_pt(sz: f32) -> String {
+    if (sz - sz.round()).abs() < 0.01 {
+        format!("{}pt", sz.round() as i32)
+    } else {
+        format!("{sz:.1}pt")
+    }
+}
+
+fn format_border_short(b: sheetcore::style::Border) -> String {
+    if b.is_none() {
+        return "无".to_string();
+    }
+    let name = sheetcore::style::Border::ooxml_name(b.style);
+    if b.color == [0, 0, 0] {
+        name.to_string()
+    } else {
+        let [r, g, b2] = b.color;
+        format!("{name} #{r:02X}{g:02X}{b2:02X}")
+    }
+}
+
+pub(super) fn describe_style_change(
     initial: &sheetcore::style::CellStyle,
     changed: &sheetcore::style::CellStyle,
     old: &mut String,
     new: &mut String,
 ) {
+    let init_pat = normalize_pattern(initial.fill_pattern);
+    let chg_pat = normalize_pattern(changed.fill_pattern);
+    let mut norm_initial = initial.clone();
+    norm_initial.fill_pattern = init_pat;
+    let mut norm_changed = changed.clone();
+    norm_changed.fill_pattern = chg_pat;
+
     let fields = |s: &sheetcore::style::CellStyle| {
         let mut parts = Vec::new();
-        if initial.bold != changed.bold {
+        if norm_initial.font != norm_changed.font {
+            parts.push(if s.font.is_empty() {
+                "默认字体".to_string()
+            } else {
+                format!("字体 {}", s.font)
+            });
+        }
+        if (norm_initial.size - norm_changed.size).abs() > 0.01 {
+            parts.push(if s.size <= 0.0 {
+                "默认字号".to_string()
+            } else {
+                format!("字号 {}", format_font_size_pt(s.size))
+            });
+        }
+        if norm_initial.bold != norm_changed.bold {
             parts.push(if s.bold { "加粗" } else { "取消加粗" }.to_string());
         }
-        if initial.italic != changed.italic {
+        if norm_initial.italic != norm_changed.italic {
             parts.push(if s.italic { "斜体" } else { "取消斜体" }.to_string());
         }
-        if initial.format != changed.format {
+        if (
+            norm_initial.underline,
+            norm_initial.double_underline,
+            norm_initial.accounting_underline,
+        ) != (
+            norm_changed.underline,
+            norm_changed.double_underline,
+            norm_changed.accounting_underline,
+        ) {
+            parts.push(
+                match (s.underline, s.double_underline, s.accounting_underline) {
+                    (false, _, _) => "无下划线",
+                    (true, false, false) => "下划线",
+                    (true, true, false) => "双下划线",
+                    (true, false, true) => "会计用单下划线",
+                    (true, true, true) => "会计用双下划线",
+                }
+                .to_string(),
+            );
+        }
+        if norm_initial.strikethrough != norm_changed.strikethrough {
+            parts.push(if s.strikethrough { "删除线" } else { "取消删除线" }.to_string());
+        }
+        if norm_initial.vert_align != norm_changed.vert_align {
+            parts.push(
+                match s.vert_align {
+                    0 => "常规字位",
+                    1 => "上标",
+                    2 => "下标",
+                    _ => "其他字位",
+                }
+                .to_string(),
+            );
+        }
+        if norm_initial.vertical_text != norm_changed.vertical_text {
+            parts.push(if s.vertical_text { "竖排文字" } else { "横排文字" }.to_string());
+        }
+        if norm_initial.rotation != norm_changed.rotation {
+            parts.push(format!("旋转 {}°", s.rotation));
+        }
+        if norm_initial.format != norm_changed.format {
             parts.push(if s.format.is_empty() {
                 "常规格式".to_string()
             } else {
                 format!("数字格式 {}", s.format)
             });
         }
-        if initial.fill != changed.fill {
+        if norm_initial.fill != norm_changed.fill {
             parts.push(match s.fill {
                 Some([r, g, b]) => format!("背景色 #{r:02X}{g:02X}{b:02X}"),
                 None => "无填充".to_string(),
             });
         }
-        if initial.color != changed.color {
+        if norm_initial.fill_pattern != norm_changed.fill_pattern {
+            parts.push(match normalize_pattern(s.fill_pattern) {
+                Some(fp) => {
+                    let [r, g, b] = fp.fg;
+                    format!("图案填充 {} #{r:02X}{g:02X}{b:02X}", fp.ooxml_name())
+                }
+                None => "无图案填充".to_string(),
+            });
+        }
+        if norm_initial.color != norm_changed.color {
             parts.push(if s.color == [0, 0, 0] {
                 "自动字色".to_string()
             } else {
@@ -122,28 +219,94 @@ fn describe_style_change(
                 format!("字体色 #{r:02X}{g:02X}{b:02X}")
             });
         }
-        if initial.halign != changed.halign {
+        if norm_initial.halign != norm_changed.halign {
             parts.push(
                 match s.halign {
                     0 => "常规对齐",
                     1 => "左对齐",
                     2 => "居中对齐",
                     3 => "右对齐",
-                    4 => "两端对齐",
+                    4 => "跨列居中",
+                    5 => "分散对齐",
                     _ => "其他对齐",
                 }
                 .to_string(),
             );
         }
-        if initial.border != changed.border {
-            let has_border = s.border.iter().any(|b| !b.is_none());
-            parts.push(if has_border { "有边框" } else { "无边框" }.to_string());
+        if norm_initial.valign != norm_changed.valign {
+            parts.push(
+                match s.valign {
+                    0 => "垂直常规",
+                    1 => "顶端对齐",
+                    2 => "垂直居中",
+                    3 => "底端对齐",
+                    _ => "其他垂直对齐",
+                }
+                .to_string(),
+            );
+        }
+        if norm_initial.wrap != norm_changed.wrap {
+            parts.push(if s.wrap { "自动换行" } else { "取消换行" }.to_string());
+        }
+        if norm_initial.shrink_to_fit != norm_changed.shrink_to_fit {
+            parts.push(
+                if s.shrink_to_fit {
+                    "缩小字体填充"
+                } else {
+                    "取消缩小填充"
+                }
+                .to_string(),
+            );
+        }
+        if norm_initial.indent != norm_changed.indent {
+            parts.push(format!("缩进 {}", s.indent));
+        }
+        if norm_initial.border != norm_changed.border {
+            if s.border.iter().all(|b| b.is_none()) {
+                parts.push("无边框".to_string());
+            } else if s.border.iter().all(|b| *b == s.border[0]) {
+                parts.push(format!("全边框({})", format_border_short(s.border[0])));
+            } else {
+                const SIDE_LABELS: [&str; 4] = ["左", "右", "上", "下"];
+                let mut side_parts = Vec::new();
+                for (i, label) in SIDE_LABELS.iter().enumerate() {
+                    if norm_initial.border[i] != norm_changed.border[i] {
+                        side_parts.push(format!("{label}:{}", format_border_short(s.border[i])));
+                    }
+                }
+                parts.push(format!("边框 {}", side_parts.join("/")));
+            }
+        }
+        if norm_initial.diagonal != norm_changed.diagonal {
+            parts.push(match &s.diagonal {
+                Some(d) => {
+                    let dir = match (d.up, d.down) {
+                        (true, true) => "双向",
+                        (true, false) => "右上",
+                        (false, true) => "右下",
+                        (false, false) => "无",
+                    };
+                    if d.color == [0, 0, 0] {
+                        format!("对角线({dir} {})", d.style)
+                    } else {
+                        let [r, g, b] = d.color;
+                        format!("对角线({dir} {} #{r:02X}{g:02X}{b:02X})", d.style)
+                    }
+                }
+                None => "无对角线".to_string(),
+            });
+        }
+        if norm_initial.locked != norm_changed.locked {
+            parts.push(if s.locked { "锁定" } else { "取消锁定" }.to_string());
+        }
+        if norm_initial.hidden != norm_changed.hidden {
+            parts.push(if s.hidden { "隐藏公式" } else { "取消隐藏公式" }.to_string());
         }
         parts.join(" · ")
     };
-    if initial != changed {
-        let old_desc = fields(initial);
-        let new_desc = fields(changed);
+    if norm_initial != norm_changed {
+        let old_desc = fields(&norm_initial);
+        let new_desc = fields(&norm_changed);
         if !old_desc.is_empty() || !new_desc.is_empty() {
             old.push_str(&format!(" [{old_desc}]"));
             new.push_str(&format!(" [{new_desc}]"));
@@ -524,8 +687,12 @@ impl SheetApp {
                     return Err("单次 edits 数量需在 1..=2000 之间".into());
                 }
                 let mut overwritten = BTreeSet::new();
+                let mut has_style_or_rich = false;
                 for edit in edits {
                     let parsed = ParsedEdit::parse(edit)?;
+                    if parsed.has_style() || parsed.rich_runs.is_some() {
+                        has_style_or_rich = true;
+                    }
                     let (r, c) = (parsed.row, parsed.col);
                     if parsed.cell.is_some() && sheet.get(r, c).is_some_and(|cell| !cell.is_blank())
                     {
@@ -533,11 +700,7 @@ impl SheetApp {
                     }
                 }
                 if overwritten.is_empty() {
-                    let pure_entries = edits.iter().all(|e| {
-                        !["format", "fill_hex", "font_hex", "bold"]
-                            .iter()
-                            .any(|k| e.get(k).is_some())
-                    });
+                    let pure_entries = !has_style_or_rich;
                     if mode != AiExecutionMode::Confirm
                         || (!self.ai.cfg.confirm_blank_writes && pure_entries)
                     {
@@ -735,16 +898,43 @@ impl SheetApp {
         for edit in args["edits"].as_array()? {
             let edit = ParsedEdit::parse(edit).ok()?;
             let (r, c) = (edit.row, edit.col);
-            let (cell, style) = updates
-                .entry((r, c))
-                .or_insert_with(|| (before(r, c), wb.styles.get(sheet.style_of(r, c)).clone()));
+            let (cell, style, rich_runs) = updates.entry((r, c)).or_insert_with(|| {
+                (
+                    before(r, c),
+                    wb.styles.get(sheet.style_of(r, c)).clone(),
+                    sheet.rich.get(&(r, c)).cloned(),
+                )
+            });
             if let Some(value) = &edit.cell {
                 *cell = raw_cell(value);
+                *rich_runs = edit.rich_runs.clone();
             }
             edit.apply_style(style);
         }
-        for ((r, c), (mut new, style)) in updates {
+        for ((r, c), (mut new, mut style, after_rich)) in updates {
+            style.fill_pattern = normalize_pattern(style.fill_pattern);
             let mut old = before(r, c);
+            let before_rich = sheet.rich.get(&(r, c));
+            if before_rich != after_rich.as_ref() {
+                let same_len_both = before_rich.is_some()
+                    && after_rich.is_some()
+                    && before_rich.map(Vec::len) == after_rich.as_ref().map(Vec::len)
+                    && old == new;
+                if let Some(runs) = before_rich {
+                    if same_len_both {
+                        old.push_str(&format!(" [原富文本 {} 段]", runs.len()));
+                    } else {
+                        old.push_str(&format!(" [富文本 {} 段]", runs.len()));
+                    }
+                }
+                if let Some(runs) = after_rich.as_ref() {
+                    new.push_str(&format!(" [富文本 {} 段]", runs.len()));
+                }
+            } else if let Some(runs) = after_rich.as_ref()
+                && old != new
+            {
+                new.push_str(&format!(" [富文本 {} 段]", runs.len()));
+            }
             let initial = wb.styles.get(sheet.style_of(r, c));
             describe_style_change(initial, &style, &mut old, &mut new);
             if old != new {
@@ -817,6 +1007,7 @@ impl SheetApp {
                             let old = self.wb.styles.get(sheet.style_of(r, c));
                             let mut new = old.clone();
                             modify(&mut new, r, c);
+                            new.fill_pattern = normalize_pattern(new.fill_pattern);
                             if old != &new {
                                 let (mut initial, mut changed) = (String::new(), String::new());
                                 describe_style_change(old, &new, &mut initial, &mut changed);

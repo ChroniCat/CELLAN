@@ -79,6 +79,52 @@ fn signature(name: &str) -> Option<(&'static [&'static str], usize)> {
     })
 }
 
+fn kwonly_params(name: &str) -> &'static [&'static str] {
+    match name {
+        "wb_set_cell" => &[
+            "style",
+            "font",
+            "font_family",
+            "font_name",
+            "size",
+            "font_size",
+            "italic",
+            "underline",
+            "double_underline",
+            "accounting_underline",
+            "strikethrough",
+            "vert_align",
+            "rotation",
+            "text_rotation",
+            "vertical_text",
+            "fill_pattern",
+            "fill_rgb",
+            "font_rgb",
+            "halign",
+            "valign",
+            "wrap",
+            "wrap_text",
+            "shrink_to_fit",
+            "indent",
+            "borders",
+            "border_style",
+            "border_color",
+            "border_color_hex",
+            "border_hex",
+            "border_left",
+            "border_right",
+            "border_top",
+            "border_bottom",
+            "diagonal",
+            "locked",
+            "hidden",
+            "rich_runs",
+            "runs",
+        ],
+        _ => &[],
+    }
+}
+
 fn bind_call<'a, T>(
     name: &str,
     params: &[&str],
@@ -87,7 +133,9 @@ fn bind_call<'a, T>(
     kwargs: impl IntoIterator<Item = (&'a str, T)>,
 ) -> Result<Vec<Option<T>>, String> {
     let hint = || format!("{name}({})", params.join(", "));
+    let kwonly = kwonly_params(name);
     let mut values: Vec<_> = (0..params.len()).map(|_| None).collect();
+    let mut seen_kwonly = vec![false; kwonly.len()];
     for (i, arg) in args.into_iter().enumerate() {
         let Some(slot) = values.get_mut(i) else {
             return Err(format!("位置参数过多，请核对 {}", hint()));
@@ -100,11 +148,16 @@ fn bind_call<'a, T>(
             ("list_files" | "list_files_page", "extensions" | "ext") => "exts",
             _ => key,
         };
-        let Some(i) = params.iter().position(|&param| param == key) else {
+        if let Some(i) = params.iter().position(|&param| param == key) {
+            if values[i].replace(arg).is_some() {
+                return Err(format!("{name} 重复指定了 {key}"));
+            }
+        } else if let Some(j) = kwonly.iter().position(|&param| param == key) {
+            if std::mem::replace(&mut seen_kwonly[j], true) {
+                return Err(format!("{name} 重复指定了 {key}"));
+            }
+        } else {
             return Err(format!("未知参数 {key}，请核对 {}", hint()));
-        };
-        if values[i].replace(arg).is_some() {
-            return Err(format!("{name} 重复指定了 {key}"));
         }
     }
     if let Some(i) = values[..required].iter().position(Option::is_none) {
@@ -753,6 +806,78 @@ mod tests {
                     .contains("pandas")
             );
         }
+    }
+
+    #[test]
+    fn wb_set_cell_accepts_extended_style_and_rich_runs_kwargs() {
+        use crate::ai_sandbox::{host_ops::WorkbookBridge, run_sandbox_in_process};
+        use sheetcore::Value;
+
+        let env = TestEnv::new("monty-preflight-rich-style");
+        env.sc("SC_AUTO_SHARE", "0");
+        let code = concat!(
+            "wb_set_cell(",
+            "1, 1, ",
+            "rich_runs=[{'text': '收入', 'color_hex': '#008000', 'bold': True}, {'text': ' +12%', 'color_hex': '#FF0000'}], ",
+            "italic=True, ",
+            "font='微软雅黑', ",
+            "size=14, ",
+            "halign='center', ",
+            "valign='middle', ",
+            "wrap=True, ",
+            "borders='all', ",
+            "border_style='medium', ",
+            "border_color='#1F4E78', ",
+            "border_bottom={'style': 'double', 'color_hex': '#000000'}, ",
+            "fill_pattern={'kind': 'lightGray', 'fg_hex': '#CCCCCC'}, ",
+            "diagonal={'up': True, 'style': 'thin'}, ",
+            "locked=False, ",
+            "hidden=True",
+            ")\n",
+        );
+        // 1) Static AST preflight accepts extended style + rich_runs kwargs
+        let report = scan(code, Default::default()).expect("rich_runs + extended kwargs must pass scan");
+        assert_eq!(report.writes, 1);
+        assert!(report.unknown.is_empty());
+
+        // 2) Unknown kwargs and excess positional args are still rejected
+        assert!(scan("wb_set_cell(1, 1, 'x', unknown_kw=True)", Default::default()).is_err());
+        assert!(scan("wb_set_cell(1, 1, 'x', None, None, None, True, None, None, 'extra')", Default::default()).is_err());
+
+        // 3) Full in-process Monty execution + commit_to_app succeeds cleanly
+        let mut app = crate::SheetApp::new_with_context(&eframe::egui::Context::default(), None);
+        app.workspace.show_start = false;
+        app.workspace.has_open_workbook = true;
+        app.app.autosave = false;
+        app.app.prefs.backup_enabled = false;
+        app.doc.collab.auto_share = false;
+        let mut bridge = WorkbookBridge::from_workbook(&app.wb, 0, &[], None).unwrap();
+        let outcome =
+            run_sandbox_in_process(&SandboxConfig::new(code), &mut bridge, &SandboxCancel::new());
+        assert!(outcome.is_ok(), "sandbox exec failed: {outcome:?}");
+        let receipt = bridge.into_patch().commit_to_app(&mut app).unwrap();
+        assert!(receipt.mutated_workbook);
+        assert_eq!(app.wb.sheet(0).value(0, 0), Value::Text("收入 +12%".into()));
+        let runs = app.wb.sheet(0).rich.get(&(0, 0)).expect("rich runs stored");
+        assert_eq!(runs.len(), 2);
+        assert_eq!(runs[0].color, Some([0x00, 0x80, 0x00]));
+        assert!(runs[0].bold);
+        assert_eq!(runs[1].color, Some([0xFF, 0x00, 0x00]));
+        let st = app.wb.styles.get(app.wb.sheet(0).style_of(0, 0));
+        assert!(st.italic);
+        assert_eq!(st.font, "微软雅黑");
+        assert!((st.size - 14.0).abs() < 0.01);
+        assert_eq!(st.halign, 2);
+        assert_eq!(st.valign, 2);
+        assert!(st.wrap);
+        assert_eq!(st.border[0].style, 2);
+        assert_eq!(st.border[0].color, [0x1F, 0x4E, 0x78]);
+        assert_eq!(st.border[3].style, 4);
+        assert_eq!(st.border[3].color, [0x00, 0x00, 0x00]);
+        assert!(st.fill_pattern.is_some());
+        assert!(st.diagonal.is_some());
+        assert!(!st.locked);
+        assert!(st.hidden);
     }
 }
 

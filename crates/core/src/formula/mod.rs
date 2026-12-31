@@ -29045,6 +29045,38 @@ pub fn eval_formula_cancelable(
     }
 }
 
+/// 可取消、带截止时间的指定单元格上下文公式求值（支持 `ROW()` / `COLUMN()` / `[@Col]`）。
+pub fn eval_formula_at_cancelable(
+    wb: &Workbook,
+    si: usize,
+    at: (u32, u32),
+    formula: &str,
+    cancel: Option<&std::sync::atomic::AtomicBool>,
+    deadline: Option<std::time::Instant>,
+) -> Option<FValue> {
+    if cancel.is_some_and(|c| c.load(std::sync::atomic::Ordering::Relaxed))
+        || deadline.is_some_and(|d| std::time::Instant::now() >= d)
+    {
+        return None;
+    }
+    let raw = formula.strip_prefix('=').unwrap_or(formula);
+    let expanded = crate::table::expand_structured_at(wb, si, Some(at.0), Some(at.1), raw);
+    match compile_at(expanded.as_deref().unwrap_or(raw), at.0, at.1) {
+        Ok(node) => {
+            let mut calc = Calc::new(wb);
+            calc.cancel = cancel;
+            calc.deadline = deadline;
+            let value = calc.eval_node_at(&node, si, at);
+            if calc.aborted || deadline.is_some_and(|d| std::time::Instant::now() >= d) {
+                None
+            } else {
+                Some(value)
+            }
+        }
+        Err(e) => Some(FValue::Error(e)),
+    }
+}
+
 /// 与 `eval_formula` 相同，但返回区域物化实际读取的格数，供性能回归使用。
 pub fn eval_formula_reads(wb: &Workbook, si: usize, formula: &str) -> (FValue, usize) {
     let raw = formula.strip_prefix('=').unwrap_or(formula);

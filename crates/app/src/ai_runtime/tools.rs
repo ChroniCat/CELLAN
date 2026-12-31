@@ -24,10 +24,11 @@ use std::sync::{Arc, RwLock};
 use serde_json::{Value as JsonValue, json};
 
 use super::patch::{
-    BorderPreset, CellInputValue, CellPatch, ChartOpSpec, CollabDeliveryStatus, CommentActionKind,
-    CommentPatchOp, ConditionalFormatSpec, DataOpKind, FilterCompareOp, FilterOpSpec,
-    HorizontalAlign, ImageFitMode, ImageInsertSpec, PatchCommitReceipt, PatchOp, PatchPreview,
-    PivotOpSpec, SheetOpKind, StructureOpKind, StylePatch, ValidationSpec, WorkbookPatch,
+    BorderPreset, BorderSidePatch, CellInputValue, CellPatch, ChartOpSpec, CollabDeliveryStatus,
+    CommentActionKind, CommentPatchOp, ConditionalFormatSpec, DataOpKind, DiagonalBorderPatch,
+    FillPatternPatch, FilterCompareOp, FilterOpSpec, HorizontalAlign, ImageFitMode,
+    ImageInsertSpec, PatchCommitReceipt, PatchOp, PatchPreview, PivotOpSpec, RichRunPatch,
+    SheetOpKind, StructureOpKind, StylePatch, ValidationSpec, VerticalAlign, WorkbookPatch,
 };
 use super::protocol::{
     ApprovalDecision, ApprovalPolicy, ApprovalRequest, ApprovalRule, ExportedFileRecord, RiskLevel,
@@ -155,10 +156,11 @@ impl ToolRouter {
 /// Registers CELLAN's built-in read, skill, unified patch, compatibility
 /// adapter, and `run_python` tools into `router`.
 pub fn register_builtin_tools(router: &ToolRouter, skills: Arc<SkillRegistry>) {
-    // 1. Read-only parallel-safe workbook query tools (7)
+    // 1. Read-only parallel-safe workbook query tools (8)
     for kind in [
         ReadOnlyToolKind::InspectWorkbook,
         ReadOnlyToolKind::InspectSheet,
+        ReadOnlyToolKind::InspectSheetObjects,
         ReadOnlyToolKind::SearchCells,
         ReadOnlyToolKind::ProfileColumns,
         ReadOnlyToolKind::EvalPreview,
@@ -183,6 +185,43 @@ pub fn register_builtin_tools(router: &ToolRouter, skills: Arc<SkillRegistry>) {
     router.register(Arc::new(RunPythonTool));
 }
 
+#[cfg(test)]
+pub(crate) fn parse_patch_for_test(tool_name: &str, args: &JsonValue) -> Result<WorkbookPatch, String> {
+    let kind = match tool_name {
+        "apply_workbook_patch" => PatchToolKind::ApplyWorkbookPatch,
+        "set_cells" => PatchToolKind::SetCells,
+        "fill_formula_range" => PatchToolKind::FillFormulaRange,
+        "style_range" => PatchToolKind::StyleRange,
+        "manage_sheet" => PatchToolKind::ManageSheet,
+        "data_operation" => PatchToolKind::DataOperation,
+        "manage_comments" => PatchToolKind::ManageComments,
+        "manage_chart" => PatchToolKind::ManageChart,
+        "manage_pivot" => PatchToolKind::ManagePivot,
+        "set_filter" => PatchToolKind::SetFilter,
+        "set_conditional_format" => PatchToolKind::SetConditionalFormat,
+        "set_validation" => PatchToolKind::SetValidation,
+        "edit_structure" => PatchToolKind::EditStructure,
+        other => return Err(format!("unknown patch tool {other}")),
+    };
+    PatchTool { kind }.compile_patch(args)
+}
+
+#[cfg(test)]
+pub(crate) fn parse_read_query_for_test(tool_name: &str, args: &JsonValue) -> Result<ReadQuery, String> {
+    let kind = match tool_name {
+        "inspect_workbook" => ReadOnlyToolKind::InspectWorkbook,
+        "inspect_sheet" => ReadOnlyToolKind::InspectSheet,
+        "inspect_sheet_objects" => ReadOnlyToolKind::InspectSheetObjects,
+        "search_cells" => ReadOnlyToolKind::SearchCells,
+        "profile_columns" => ReadOnlyToolKind::ProfileColumns,
+        "eval_preview" => ReadOnlyToolKind::EvalPreview,
+        "inspect_comments" => ReadOnlyToolKind::InspectComments,
+        "verify_workbook_result" => ReadOnlyToolKind::VerifyWorkbookResult,
+        other => return Err(format!("unknown read tool {other}")),
+    };
+    ReadOnlyWorkbookTool { kind }.build_query(args)
+}
+
 // ============================================================================
 // Read-Only Workbook Tools
 // ============================================================================
@@ -191,6 +230,7 @@ pub fn register_builtin_tools(router: &ToolRouter, skills: Arc<SkillRegistry>) {
 enum ReadOnlyToolKind {
     InspectWorkbook,
     InspectSheet,
+    InspectSheetObjects,
     SearchCells,
     ProfileColumns,
     EvalPreview,
@@ -210,10 +250,27 @@ impl ReadOnlyWorkbookTool {
             ReadOnlyToolKind::InspectSheet => Ok(ReadQuery::InspectSheet {
                 sheet: opt_sheet_name(obj)?,
                 range: opt_non_empty_str(obj, "range")?,
+                include_styles: opt_bool(obj, "include_styles")?.unwrap_or(false),
+                include_rich: opt_bool(obj, "include_rich")?.unwrap_or(false),
+                include_meta: opt_bool(obj, "include_meta")?.unwrap_or(false),
             }),
+            ReadOnlyToolKind::InspectSheetObjects => {
+                let kinds = match obj.get("kinds") {
+                    None | Some(JsonValue::Null) => None,
+                    Some(_) => Some(req_string_array(obj, "kinds")?),
+                };
+                Ok(ReadQuery::InspectSheetObjects {
+                    sheet: opt_sheet_name(obj)?,
+                    kinds,
+                })
+            }
             ReadOnlyToolKind::SearchCells => Ok(ReadQuery::SearchCells {
                 query: req_non_empty_str(obj, "query")?,
                 sheet: opt_sheet_name(obj)?,
+                skip_hidden: opt_bool(obj, "skip_hidden")?.unwrap_or(false),
+                match_case: opt_bool(obj, "match_case")?.unwrap_or(false),
+                whole_cell: opt_bool(obj, "whole_cell")?.unwrap_or(false),
+                offset: opt_usize(obj, "offset")?.unwrap_or(0),
             }),
             ReadOnlyToolKind::ProfileColumns => {
                 let range = req_non_empty_str(obj, "range")?;
@@ -226,16 +283,19 @@ impl ReadOnlyWorkbookTool {
                     }
                 };
                 let header = opt_bool(obj, "header")?.unwrap_or(true);
+                let skip_hidden = opt_bool(obj, "skip_hidden")?.unwrap_or(false);
                 Ok(ReadQuery::ProfileColumns {
                     sheet: opt_sheet_name(obj)?,
                     range,
                     exact,
                     header,
+                    skip_hidden,
                 })
             }
             ReadOnlyToolKind::EvalPreview => Ok(ReadQuery::EvalPreview {
                 formula: req_non_empty_str(obj, "formula")?,
                 sheet: opt_sheet_name(obj)?,
+                at_cell: opt_non_empty_str(obj, "at_cell")?,
             }),
             ReadOnlyToolKind::InspectComments => {
                 let status = opt_non_empty_str(obj, "status")?;
@@ -291,6 +351,7 @@ impl ToolRuntime for ReadOnlyWorkbookTool {
         match self.kind {
             ReadOnlyToolKind::InspectWorkbook => "inspect_workbook",
             ReadOnlyToolKind::InspectSheet => "inspect_sheet",
+            ReadOnlyToolKind::InspectSheetObjects => "inspect_sheet_objects",
             ReadOnlyToolKind::SearchCells => "search_cells",
             ReadOnlyToolKind::ProfileColumns => "profile_columns",
             ReadOnlyToolKind::EvalPreview => "eval_preview",
@@ -311,34 +372,71 @@ impl ToolRuntime for ReadOnlyWorkbookTool {
             },
             ReadOnlyToolKind::InspectSheet => ToolDefinition {
                 name: self.name().to_owned(),
-                description: "只读检查指定工作表或 A1 区域的单元格值、公式与数字格式。".to_owned(),
+                description: "只读检查指定工作表或 A1 区域的单元格值、类型、公式、数字格式，以及可选的视觉样式（include_styles）、富文本分段（include_rich）与合并/超链接/隐藏行列元数据（include_meta）。返回 used_bounds 与 truncated 标志。".to_owned(),
                 parameters: json!({
                     "type": "object",
-                    "properties": {"sheet": str_schema, "range": str_schema},
+                    "properties": {
+                        "sheet": str_schema,
+                        "range": str_schema,
+                        "include_styles": bool_schema,
+                        "include_rich": bool_schema,
+                        "include_meta": bool_schema
+                    },
+                    "required": []
+                }),
+                strict: false,
+            },
+            ReadOnlyToolKind::InspectSheetObjects => ToolDefinition {
+                name: self.name().to_owned(),
+                description: "只读查询工作表及工作簿的完整结构与对象清单：合并单元格、图表、透视表、超级表、条件格式、数据验证、筛选状态、图片、形状、迷你图、超链接、富文本格、名称管理器、冻结/页面设置/保护与视图元数据。可传 kinds 按需过滤。".to_owned(),
+                parameters: json!({
+                    "type": "object",
+                    "properties": {
+                        "sheet": str_schema,
+                        "kinds": {
+                            "type": "array",
+                            "items": {
+                                "type": "string",
+                                "enum": [
+                                    "merges", "charts", "pivots", "tables", "conditional_formats",
+                                    "validations", "filters", "images", "shapes", "sparklines",
+                                    "hyperlinks", "rich_cells", "defined_names", "sheet_meta"
+                                ]
+                            }
+                        }
+                    },
                     "required": []
                 }),
                 strict: false,
             },
             ReadOnlyToolKind::SearchCells => ToolDefinition {
                 name: self.name().to_owned(),
-                description: "只读检索匹配文本、错误值或公式片段的单元格位置。".to_owned(),
+                description: "只读检索匹配显示文本、原始值、错误值或公式片段的单元格位置；支持 skip_hidden、match_case、whole_cell 与 offset 分页。".to_owned(),
                 parameters: json!({
                     "type": "object",
-                    "properties": {"query": str_schema, "sheet": str_schema},
+                    "properties": {
+                        "query": str_schema,
+                        "sheet": str_schema,
+                        "skip_hidden": bool_schema,
+                        "match_case": bool_schema,
+                        "whole_cell": bool_schema,
+                        "offset": {"type": "integer", "minimum": 0}
+                    },
                     "required": ["query"]
                 }),
                 strict: false,
             },
             ReadOnlyToolKind::ProfileColumns => ToolDefinition {
                 name: self.name().to_owned(),
-                description: "只读按列统计类型、空值、合计、均值与极值（最多 64 列）。sample 抽样前 4000 行，exact 全量扫描；财务对账请用 exact。".to_owned(),
+                description: "只读按列统计类型、空值、合计、均值、极值、错误分类与去重数（最多 64 列），样本与表头使用显示格式。sample 抽样前 4000 行，exact 全量扫描；支持 skip_hidden 跳过隐藏行。".to_owned(),
                 parameters: json!({
                     "type": "object",
                     "properties": {
                         "sheet": str_schema,
                         "range": str_schema,
                         "mode": {"type": "string", "enum": ["sample", "exact"]},
-                        "header": bool_schema
+                        "header": bool_schema,
+                        "skip_hidden": bool_schema
                     },
                     "required": ["range"]
                 }),
@@ -346,10 +444,14 @@ impl ToolRuntime for ReadOnlyWorkbookTool {
             },
             ReadOnlyToolKind::EvalPreview => ToolDefinition {
                 name: self.name().to_owned(),
-                description: "无副作用试算单个 Excel 公式并返回计算结果。".to_owned(),
+                description: "无副作用试算单个 Excel 公式并返回类型、标量或动态数组预览；可指定 at_cell 作为求值锚点。".to_owned(),
                 parameters: json!({
                     "type": "object",
-                    "properties": {"formula": str_schema, "sheet": str_schema},
+                    "properties": {
+                        "formula": str_schema,
+                        "sheet": str_schema,
+                        "at_cell": str_schema
+                    },
                     "required": ["formula"]
                 }),
                 strict: false,
@@ -657,10 +759,11 @@ pub(super) fn batch_sheet_use(tool: &str, args: &JsonValue) -> BatchSheetUse {
     if kind == PatchToolKind::ApplyWorkbookPatch {
         if let Some(ops) = args.get("ops").and_then(JsonValue::as_array) {
             for op in ops {
-                observe(
-                    op.get("op").and_then(JsonValue::as_str).map(str::trim) == Some("manage_sheet"),
-                    op,
-                );
+                let tag = op.get("op").and_then(JsonValue::as_str).map(str::trim);
+                if tag == Some("defined_names") {
+                    continue;
+                }
+                observe(tag == Some("manage_sheet"), op);
             }
         }
     } else {
@@ -801,16 +904,15 @@ impl ToolRuntime for PatchTool {
         match self.kind {
             PatchToolKind::ApplyWorkbookPatch => ToolDefinition {
                 name: "apply_workbook_patch".to_owned(),
-                description: "以声明式原子补丁（WorkbookPatch）一次性提交多个工作簿修改：批量单元格/公式写入、区域样式、工作表管理、行高列宽、批注、插删行列、筛选、条件格式、数据验证、图表、透视表与插图。全部共享统一差异预览、权限预检与单步撤销。".to_owned(),
+                description: "以声明式原子补丁（WorkbookPatch）一次性提交多个工作簿修改：批量单元格/公式/富文本写入、完整区域样式、工作表管理、行高列宽/自动适应/隐藏行列/冻结/视图/页面设置、数据操作（排序/去重/合并/清除/分列/智能填充/查找替换/填空白/分类汇总）、批注、结构与分组、筛选、12类条件格式、数据验证与级联、22种图表、多维透视表与切片器、插图与删图、超链接、超级表、52种形状、迷你图、名称管理器与工作表保护。全部共享统一差异预览、权限预检与单步撤销。".to_owned(),
                 parameters: json!({
                     "type": "object",
                     "properties": {
                         "summary": {"type": "string", "description": "简明中文变更说明"},
-                        "allow_private_parts_consent": {"type": "boolean"},
                         "ops": {
                             "type": "array",
                             "minItems": 1,
-                            "description": "按顺序执行的原子补丁操作列表，每项必须包含 op 字段（set_cells | fill_formula_range | style_range | manage_sheet | data_operation | comments | structure | filter | conditional_format | validation | chart | pivot | layout | insert_images）",
+                            "description": "按顺序执行的原子补丁操作列表，每项必须包含 op 字段。常用子字段：layout 支持 0-based row_heights/col_widths（[[idx,px]] 或 [{row|col,px}]）、autofit_cols/autofit_rows、hide_rows/unhide_rows/hide_cols/unhide_cols、freeze（A1 或 null）、view（{show_gridlines,show_headings}）、page_setup；insert_images 支持 items:[{cell,virtual_path,fit:\"contain\"|\"embed\"|\"stretch\",max_dim_px:16..4096}]；hyperlinks 支持 ops:[{action:\"set\"|\"delete\",cell,target?,location?,tooltip?,text?}]；table 支持 range+action(\"create\"|\"update\"|\"convert_to_range\"|\"delete\")（或 spec:{op:...}）；shape 支持 action(\"create\"|\"update\"|\"delete\")+kind(52种形状)+anchor+text/fill_hex/line_hex（或 spec:{op:...}）；sparkline 支持 action(\"create\"|\"clear\")+location_range+source_range+kind（或 spec:{op:...}）；defined_names 支持 ops:[{action:\"define\"|\"update\"|\"remove\",name,formula,scope_sheet?}]；manage_images 支持 action(\"delete\")+index|name|cell（或 spec:{op:...}）；sheet_protection 支持 action(\"protect\"|\"unprotect\")。",
                             "items": {
                                 "type": "object",
                                 "properties": {
@@ -820,7 +922,9 @@ impl ToolRuntime for PatchTool {
                                             "set_cells", "fill_formula_range", "style_range",
                                             "manage_sheet", "data_operation", "comments",
                                             "structure", "filter", "conditional_format",
-                                            "validation", "chart", "pivot", "layout", "insert_images"
+                                            "validation", "chart", "pivot", "layout", "insert_images",
+                                            "hyperlinks", "table", "shape", "sparkline",
+                                            "defined_names", "manage_images", "sheet_protection"
                                         ]
                                     }
                                 },
@@ -832,38 +936,38 @@ impl ToolRuntime for PatchTool {
                 }),
                 strict: false,
             },
-            PatchToolKind::SetCells => ToolDefinition {
-                name: "set_cells".to_owned(),
-                description: "批量写入单元格值、公式、数字格式或样式（兼容入口，底层编译为 WorkbookPatch）。".to_owned(),
-                parameters: json!({
-                    "type": "object",
-                    "properties": {
-                        "sheet": str_schema,
-                        "edits": {
-                            "type": "array",
-                            "minItems": 1,
-                            "items": {
-                                "type": "object",
-                                "properties": {
-                                    "cell": str_schema,
-                                    "value": {"description": "数字写入数值，布尔写入逻辑值，字符串按纯文本原样写入，null 清空"},
-                                    "formula": str_schema,
-                                    "format": str_schema,
-                                    "fill_hex": str_schema,
-                                    "font_hex": str_schema,
-                                    "bold": bool_schema,
-                                    "italic": bool_schema,
-                                    "halign": {"type": "string", "enum": ["general", "left", "center", "right", "justify"]},
-                                    "borders": {"type": "string", "enum": ["all", "outer", "none"]}
-                                },
-                                "required": ["cell"]
+            PatchToolKind::SetCells => {
+                let mut item_props = serde_json::Map::new();
+                item_props.insert("cell".into(), str_schema.clone());
+                item_props.insert(
+                    "value".into(),
+                    json!({"description": "数字写入数值，布尔写入逻辑值，字符串按纯文本原样写入，null 清空"}),
+                );
+                item_props.insert("formula".into(), str_schema.clone());
+                item_props.insert("rich_runs".into(), rich_runs_schema());
+                insert_style_schema_props(&mut item_props);
+                ToolDefinition {
+                    name: "set_cells".to_owned(),
+                    description: "批量写入单元格值、公式、富文本多色分段（rich_runs）、数字格式或完整单元格样式（底层编译为 WorkbookPatch）。".to_owned(),
+                    parameters: json!({
+                        "type": "object",
+                        "properties": {
+                            "sheet": str_schema,
+                            "edits": {
+                                "type": "array",
+                                "minItems": 1,
+                                "items": {
+                                    "type": "object",
+                                    "properties": JsonValue::Object(item_props),
+                                    "required": ["cell"]
+                                }
                             }
-                        }
-                    },
-                    "required": ["edits"]
-                }),
-                strict: false,
-            },
+                        },
+                        "required": ["edits"]
+                    }),
+                    strict: false,
+                }
+            }
             PatchToolKind::FillFormulaRange => ToolDefinition {
                 name: "fill_formula_range".to_owned(),
                 description: "按相对引用批量填充公式区域（兼容入口，底层编译为 WorkbookPatch）。".to_owned(),
@@ -879,35 +983,36 @@ impl ToolRuntime for PatchTool {
                 }),
                 strict: false,
             },
-            PatchToolKind::StyleRange => ToolDefinition {
-                name: "style_range".to_owned(),
-                description: "批量设置单元格区域字体、填充、对齐、边框与数字格式。".to_owned(),
-                parameters: json!({
-                    "type": "object",
-                    "properties": {
-                        "sheet": str_schema,
-                        "range": str_schema,
-                        "bold": bool_schema,
-                        "italic": bool_schema,
-                        "fill_hex": str_schema,
-                        "font_hex": str_schema,
-                        "format": str_schema,
-                        "halign": {"type": "string", "enum": ["general", "left", "center", "right", "justify"]},
-                        "borders": {"type": "string", "enum": ["all", "outer", "none"]}
-                    },
-                    "required": ["range"]
-                }),
-                strict: false,
-            },
+            PatchToolKind::StyleRange => {
+                let mut props = serde_json::Map::new();
+                props.insert("sheet".into(), str_schema.clone());
+                props.insert("range".into(), str_schema.clone());
+                insert_style_schema_props(&mut props);
+                ToolDefinition {
+                    name: "style_range".to_owned(),
+                    description: "批量设置单元格区域完整样式：字体名/字号/加粗/斜体/下划线/删除线/上下标/旋转/竖排、背景与图案填充、水平与垂直对齐/换行/缩小填充/缩进、14种线型与独立四边/对角线边框、数字格式及保护标记。".to_owned(),
+                    parameters: json!({
+                        "type": "object",
+                        "properties": JsonValue::Object(props),
+                        "required": ["range"]
+                    }),
+                    strict: false,
+                }
+            }
             PatchToolKind::ManageSheet => ToolDefinition {
                 name: "manage_sheet".to_owned(),
-                description: "新建、切换或重命名工作表。".to_owned(),
+                description: "新建、切换、重命名、删除、复制、移动排序、隐藏/取消隐藏/深度隐藏工作表或设置工作表标签颜色。".to_owned(),
                 parameters: json!({
                     "type": "object",
                     "properties": {
-                        "op": {"type": "string", "enum": ["create", "switch", "rename"]},
+                        "op": {
+                            "type": "string",
+                            "enum": ["create", "switch", "rename", "delete", "duplicate", "move", "hide", "unhide", "very_hidden", "tab_color"]
+                        },
                         "name": str_schema,
-                        "new_name": str_schema
+                        "new_name": str_schema,
+                        "to_index": {"type": "integer", "minimum": 0, "description": "move 目标位置（0-based，或 1-based position）"},
+                        "tab_color": {"type": ["string", "null"], "description": "#RRGGBB 或 null 清除标签色"}
                     },
                     "required": ["op", "name"]
                 }),
@@ -915,7 +1020,7 @@ impl ToolRuntime for PatchTool {
             },
             PatchToolKind::DataOperation => ToolDefinition {
                 name: "data_operation".to_owned(),
-                description: "在指定区域执行排序、标记重复、去重、合并同类或清空内容。".to_owned(),
+                description: "在指定区域执行排序（单列/多列）、标记重复、去重（全列或指定列）、合并与取消合并（同类/整区/跨列/拼接/取消合并并填充）、清除（内容/格式/全部）、分列、智能填充、查找替换、批量填充空白或分类汇总。".to_owned(),
                 parameters: json!({
                     "type": "object",
                     "properties": {
@@ -924,8 +1029,29 @@ impl ToolRuntime for PatchTool {
                         "key_column": str_schema,
                         "op": {
                             "type": "string",
-                            "enum": ["sort_asc", "sort_desc", "highlight_duplicates", "deduplicate", "merge_same", "clear_contents"]
-                        }
+                            "enum": [
+                                "sort_asc", "sort_desc", "multi_sort",
+                                "highlight_duplicates", "deduplicate",
+                                "merge_same", "merge_cells", "merge_across", "merge_contents", "unmerge_cells", "unmerge_and_fill",
+                                "clear_contents", "clear_formats", "clear_all",
+                                "text_to_columns", "flash_fill", "find_replace", "fill_blanks", "subtotal"
+                            ]
+                        },
+                        "has_header": bool_schema,
+                        "columns": {"type": "array", "items": {"type": ["string", "integer"]}},
+                        "sort_keys": {"type": "array", "items": {"type": "object"}},
+                        "separator": str_schema,
+                        "delimiter": str_schema,
+                        "fixed_widths": {"type": "array", "items": {"type": "integer"}},
+                        "destination": str_schema,
+                        "find": str_schema,
+                        "replace": str_schema,
+                        "match_case": bool_schema,
+                        "whole_cell": bool_schema,
+                        "in_formulas": bool_schema,
+                        "fill_mode": {"type": "string", "enum": ["down", "up", "left", "right", "value"]},
+                        "fill_value": str_schema,
+                        "options": {"type": "object"}
                     },
                     "required": ["op"]
                 }),
@@ -933,7 +1059,7 @@ impl ToolRuntime for PatchTool {
             },
             PatchToolKind::ManageComments => ToolDefinition {
                 name: "manage_comments".to_owned(),
-                description: "批量新建、修改、回复、标记已解决/重新打开或删除批注与线程会话。".to_owned(),
+                description: "批量新建、修改、回复、编辑/删除单条回复、标记已解决/重新打开、固定/取消固定或删除批注与线程会话。".to_owned(),
                 parameters: json!({
                     "type": "object",
                     "properties": {
@@ -944,11 +1070,15 @@ impl ToolRuntime for PatchTool {
                             "items": {
                                 "type": "object",
                                 "properties": {
-                                    "action": {"type": "string", "enum": ["set", "reply", "resolve", "reopen", "delete"]},
+                                    "action": {
+                                        "type": "string",
+                                        "enum": ["set", "reply", "edit_reply", "delete_reply", "resolve", "reopen", "delete", "pin", "unpin"]
+                                    },
                                     "cell": str_schema,
                                     "text": str_schema,
                                     "author": str_schema,
-                                    "threaded": bool_schema
+                                    "threaded": bool_schema,
+                                    "reply_index": {"type": "integer", "minimum": 0}
                                 },
                                 "required": ["action", "cell"]
                             }
@@ -960,16 +1090,43 @@ impl ToolRuntime for PatchTool {
             },
             PatchToolKind::ManageChart => ToolDefinition {
                 name: "manage_chart".to_owned(),
-                description: "创建、更新或删除工作表图表。".to_owned(),
+                description: "创建、更新或删除工作表图表与透视图（支持全部 22 种图型、自定义锚点位置大小、副标题、图例、数据标签、坐标轴、配色主题、趋势线、参考线、行列切换与数据源修改）。".to_owned(),
                 parameters: json!({
                     "type": "object",
                     "properties": {
                         "sheet": str_schema,
                         "range": str_schema,
                         "operation": {"type": "string", "enum": ["create", "update", "delete"]},
-                        "kind": {"type": "string", "enum": ["column", "bar", "line", "area", "pie", "scatter"]},
+                        "kind": {
+                            "type": "string",
+                            "enum": [
+                                "column", "column_stacked", "column_stacked_100",
+                                "bar", "bar_stacked", "bar_stacked_100",
+                                "line", "line_stacked",
+                                "area", "area_stacked", "area_stacked_100",
+                                "pie", "doughnut", "scatter", "bubble", "radar",
+                                "combo", "waterfall", "funnel", "treemap", "histogram", "box_whisker"
+                            ]
+                        },
                         "title": str_schema,
-                        "target": str_schema
+                        "subtitle": str_schema,
+                        "target": str_schema,
+                        "anchor": str_schema,
+                        "legend": bool_schema,
+                        "legend_pos": {"type": "string", "enum": ["top", "bottom", "left", "right", "none"]},
+                        "data_labels": {"type": "object"},
+                        "x_axis": {"type": "object"},
+                        "y_axis": {"type": "object"},
+                        "y2_axis": {"type": "object"},
+                        "theme": {
+                            "type": "string",
+                            "enum": ["cellan_modern", "financial", "executive", "morandi", "colorblind_safe", "dark_bi", "monochrome", "office_classic"]
+                        },
+                        "switch_row_col": bool_schema,
+                        "trendline": {"type": ["object", "null"]},
+                        "ref_lines": {"type": "array", "items": {"type": "object"}},
+                        "source_range": str_schema,
+                        "pivot_source": str_schema
                     },
                     "required": ["range", "operation"]
                 }),
@@ -977,20 +1134,34 @@ impl ToolRuntime for PatchTool {
             },
             PatchToolKind::ManagePivot => ToolDefinition {
                 name: "manage_pivot".to_owned(),
-                description: "创建、刷新或删除可刷新透视表。".to_owned(),
+                description: "创建、更新、刷新、添加切片器/时间轴或删除可刷新透视表（支持多行/多列/多筛选/多值字段、日期或数值分组、值显示方式 ShowAs、跨表或新建表输出、布局与样式）。".to_owned(),
                 parameters: json!({
                     "type": "object",
                     "properties": {
                         "sheet": str_schema,
                         "range": str_schema,
-                        "operation": {"type": "string", "enum": ["create", "refresh", "delete"]},
+                        "operation": {"type": "string", "enum": ["create", "refresh", "update", "add_slicer", "delete"]},
                         "group_column": {"type": "integer", "minimum": 1},
                         "value_column": {"type": "integer", "minimum": 1},
                         "aggregation": {
                             "type": "string",
                             "enum": ["sum", "count", "average", "min", "max", "product", "count_numbers", "stddev", "stddevp", "var", "varp"]
                         },
-                        "destination": str_schema
+                        "row_columns": {"type": "array", "items": {"type": ["integer", "object"]}},
+                        "col_columns": {"type": "array", "items": {"type": ["integer", "object"]}},
+                        "filter_columns": {"type": "array", "items": {"type": ["integer", "object"]}},
+                        "values": {"type": "array", "items": {"type": "object"}},
+                        "destination": str_schema,
+                        "destination_sheet": str_schema,
+                        "new_sheet": bool_schema,
+                        "name": str_schema,
+                        "layout": {"type": "string", "enum": ["compact", "outline", "tabular"]},
+                        "subtotals": {"type": "string", "enum": ["bottom", "top", "off"]},
+                        "row_grand_totals": bool_schema,
+                        "col_grand_totals": bool_schema,
+                        "style_name": str_schema,
+                        "column": {"type": ["integer", "string"]},
+                        "timeline": bool_schema
                     },
                     "required": ["range", "operation"]
                 }),
@@ -998,21 +1169,33 @@ impl ToolRuntime for PatchTool {
             },
             PatchToolKind::SetFilter => ToolDefinition {
                 name: "set_filter".to_owned(),
-                description: "按绝对列字母设置或移除工作表自动筛选。".to_owned(),
+                description: "按绝对列字母开启、设置（值集、单/双条件比较、按底色/字色、前/后N项、动态日期/均值）或移除工作表自动筛选。".to_owned(),
                 parameters: json!({
                     "type": "object",
                     "properties": {
                         "sheet": str_schema,
                         "range": str_schema,
-                        "operation": {"type": "string", "enum": ["values", "compare", "clear_column", "remove"]},
+                        "operation": {
+                            "type": "string",
+                            "enum": ["enable", "values", "compare", "color", "top", "dynamic", "clear_column", "remove"]
+                        },
                         "column": str_schema,
                         "values": {"type": "array", "items": str_schema},
                         "operator": {
                             "type": "string",
-                            "enum": ["equal", "not_equal", "greater", "greater_equal", "less", "less_equal", "contains", "begins", "ends", "between"]
+                            "enum": ["equal", "not_equal", "greater", "greater_equal", "less", "less_equal", "contains", "not_contains", "begins", "ends", "between"]
                         },
                         "value": str_schema,
-                        "second": str_schema
+                        "second": str_schema,
+                        "operator2": str_schema,
+                        "value2": str_schema,
+                        "and_op": bool_schema,
+                        "fill_hex": {"type": ["string", "null"]},
+                        "font_hex": str_schema,
+                        "top": bool_schema,
+                        "count": {"type": "integer", "minimum": 1},
+                        "percent": bool_schema,
+                        "dynamic": str_schema
                     },
                     "required": ["range", "operation"]
                 }),
@@ -1020,16 +1203,45 @@ impl ToolRuntime for PatchTool {
             },
             PatchToolKind::SetConditionalFormat => ToolDefinition {
                 name: "set_conditional_format".to_owned(),
-                description: "在指定区域添加色阶、数据条或清除条件格式（颜色为 #RRGGBB）。".to_owned(),
+                description: "在指定区域（支持整列/整行）添加全部 12 类条件格式（色阶、数据条、图标集、按值比较、文本匹配、日期周期、空/非空、错/无错、重复/唯一、前/后N项、高/低于平均、自定义公式）或清除规则。".to_owned(),
                 parameters: json!({
                     "type": "object",
                     "properties": {
                         "sheet": str_schema,
                         "range": str_schema,
-                        "operation": {"type": "string", "enum": ["color_scale", "data_bar", "clear"]},
+                        "operation": {
+                            "type": "string",
+                            "enum": [
+                                "color_scale", "data_bar", "icon_set",
+                                "cell_is", "text_match", "time_period",
+                                "blanks", "not_blanks", "errors", "not_errors",
+                                "duplicate", "unique", "top", "bottom",
+                                "above_average", "below_average", "formula",
+                                "clear", "clear_sheet"
+                            ]
+                        },
                         "low_color": str_schema,
                         "mid_color": str_schema,
-                        "high_color": str_schema
+                        "high_color": str_schema,
+                        "two_color": bool_schema,
+                        "neg_color": {"type": ["string", "null"]},
+                        "show_value": bool_schema,
+                        "set": str_schema,
+                        "reverse": bool_schema,
+                        "operator": str_schema,
+                        "formula1": str_schema,
+                        "formula2": str_schema,
+                        "text": str_schema,
+                        "period": str_schema,
+                        "n": {"type": "integer", "minimum": 1},
+                        "percent": bool_schema,
+                        "formula": str_schema,
+                        "stop_if_true": bool_schema,
+                        "dxf": {"type": "object"},
+                        "fill_hex": str_schema,
+                        "font_hex": str_schema,
+                        "bold": bool_schema,
+                        "italic": bool_schema
                     },
                     "required": ["range", "operation"]
                 }),
@@ -1037,19 +1249,34 @@ impl ToolRuntime for PatchTool {
             },
             PatchToolKind::SetValidation => ToolDefinition {
                 name: "set_validation".to_owned(),
-                description: "设置或清除区域的数据验证规则。".to_owned(),
+                description: "设置或清除区域（支持整列/整行）的数据验证规则，含输入提示、错误警告、彩色胶囊下拉与多级级联下拉（kind=\"cascade\"）。".to_owned(),
                 parameters: json!({
                     "type": "object",
                     "properties": {
                         "sheet": str_schema,
                         "range": str_schema,
-                        "kind": {"type": "string", "enum": ["list", "whole", "decimal", "date", "time", "textLength", "custom", "clear"]},
+                        "kind": {"type": "string", "enum": ["list", "whole", "decimal", "date", "time", "textLength", "custom", "any", "cascade", "clear"]},
                         "operator": {"type": "string", "enum": ["between", "notBetween", "equal", "notEqual", "greaterThan", "lessThan", "greaterThanOrEqual", "lessThanOrEqual"]},
                         "formula1": str_schema,
                         "formula2": str_schema,
                         "items": {"type": "array", "items": str_schema},
                         "allow_blank": bool_schema,
-                        "multi_select": bool_schema
+                        "multi_select": bool_schema,
+                        "show_dropdown": bool_schema,
+                        "pill_style": bool_schema,
+                        "option_colors": {"type": ["object", "array"]},
+                        "cascade_clear": bool_schema,
+                        "show_prompt": bool_schema,
+                        "prompt_title": str_schema,
+                        "prompt_msg": str_schema,
+                        "show_error": bool_schema,
+                        "error_style": {"type": "string", "enum": ["stop", "warning", "information"]},
+                        "error_title": str_schema,
+                        "error_msg": str_schema,
+                        "target_ranges": {"type": "array", "items": str_schema},
+                        "source_range": str_schema,
+                        "layout": {"type": "string", "enum": ["detail", "grouped"]},
+                        "helper_mode": {"type": "string", "enum": ["hidden_sheet", "visible_sheet", "existing_area"]}
                     },
                     "required": ["range", "kind"]
                 }),
@@ -1057,13 +1284,20 @@ impl ToolRuntime for PatchTool {
             },
             PatchToolKind::EditStructure => ToolDefinition {
                 name: "edit_structure".to_owned(),
-                description: "插入或删除整行/整列，并自动调整关联公式与引用。".to_owned(),
+                description: "插入或删除整行/整列、行列大纲分组/取消分组，或局部单元格移位插删，并自动调整关联公式与引用。".to_owned(),
                 parameters: json!({
                     "type": "object",
                     "properties": {
                         "sheet": str_schema,
                         "range": str_schema,
-                        "operation": {"type": "string", "enum": ["insert_rows", "delete_rows", "insert_columns", "delete_columns"]}
+                        "operation": {
+                            "type": "string",
+                            "enum": [
+                                "insert_rows", "delete_rows", "insert_columns", "delete_columns",
+                                "group_rows", "ungroup_rows", "group_columns", "ungroup_columns",
+                                "shift_cells_right", "shift_cells_down", "shift_cells_left", "shift_cells_up"
+                            ]
+                        }
                     },
                     "required": ["range", "operation"]
                 }),
@@ -1338,14 +1572,24 @@ fn resolve_patch_defaults(
     for (index, op) in patch.ops.iter_mut().enumerate() {
         let switches = matches!(op, PatchOp::ManageSheet { action: SheetOpKind::Switch, .. });
         let sheet = match op {
+            PatchOp::DefinedNames { .. } => continue,
             PatchOp::ManageSheet { action, name, .. } => {
                 match action {
-                    SheetOpKind::Switch => {}
-                    SheetOpKind::Create | SheetOpKind::Rename if index + 1 < op_count => {
-                        return Err("新增或重命名工作表后请另行提交后续操作，以便重新预览".to_owned());
+                    SheetOpKind::Switch | SheetOpKind::TabColor => {}
+                    SheetOpKind::Create
+                    | SheetOpKind::Rename
+                    | SheetOpKind::Delete
+                    | SheetOpKind::Duplicate
+                    | SheetOpKind::Move
+                    | SheetOpKind::Hide
+                    | SheetOpKind::Unhide
+                    | SheetOpKind::VeryHidden
+                        if index + 1 < op_count =>
+                    {
+                        return Err("工作表结构变更后请另行提交后续操作，以便重新预览".to_owned());
                     }
                     SheetOpKind::Create => continue,
-                    SheetOpKind::Rename => {}
+                    _ => {}
                 }
                 name
             }
@@ -1355,7 +1599,13 @@ fn resolve_patch_defaults(
             | PatchOp::DataOperation { sheet, .. }
             | PatchOp::Comments { sheet, .. }
             | PatchOp::Layout { sheet, .. }
-            | PatchOp::InsertImages { sheet, .. } => sheet.get_or_insert_with(|| active.clone()),
+            | PatchOp::InsertImages { sheet, .. }
+            | PatchOp::Hyperlinks { sheet, .. }
+            | PatchOp::Table { sheet, .. }
+            | PatchOp::Shape { sheet, .. }
+            | PatchOp::Sparkline { sheet, .. }
+            | PatchOp::ManageImages { sheet, .. }
+            | PatchOp::SheetProtection { sheet, .. } => sheet.get_or_insert_with(|| active.clone()),
             PatchOp::Structure { sheet, .. }
             | PatchOp::Filter { sheet, .. }
             | PatchOp::ConditionalFormat { sheet, .. }
@@ -1389,8 +1639,9 @@ fn resolve_patch_defaults(
         } else if !matches!(op, PatchOp::ManageSheet { action: SheetOpKind::Rename, .. }) {
             return Err("未找到目标工作表，请重新读取后再提交".to_owned());
         }
-        if let PatchOp::DataOperation { range, .. } = op
+        if let PatchOp::DataOperation { range, action, .. } = op
             && range.trim().is_empty()
+            && *action != DataOpKind::FindReplace
         {
             if !on_initial_sheet || env.selection_a1.trim().is_empty() {
                 return Err("无法确定目标工作表的选区，请显式指定 range".to_owned());
@@ -1551,10 +1802,9 @@ impl RunPythonTool {
 }
 
 /// Detects whether a Python script invokes a disk-exporting host API
-/// (`export_new_xlsx`, `export_filtered_xlsx`, `export_sheet_image`,
-/// `export_sheet_images`, or `combine_tables`/`reconcile_ledgers`/`settle_accounts`
-/// with a non-`None` `report` target). Intentionally does NOT trigger on read-only
-/// probes such as `list_files('/output')`.
+/// (`export_new_xlsx`, `export_filtered_xlsx`, `export_sheet_image`, or
+/// `combine_tables`/`reconcile_ledgers` with a non-`None` `report` target).
+/// Intentionally does NOT trigger on read-only probes such as `list_files('/output')`.
 fn script_requests_disk_export(code: &str) -> bool {
     use ruff_python_ast::visitor::{Visitor, walk_expr, walk_stmt};
     use ruff_python_ast::{Expr, ExprCall};
@@ -1571,10 +1821,7 @@ fn script_requests_disk_export(code: &str) -> bool {
         fn inspect_call(&mut self, call: &ExprCall) {
             if let Expr::Name(name) = call.func.as_ref() {
                 match name.id.as_str() {
-                    "export_new_xlsx"
-                    | "export_filtered_xlsx"
-                    | "export_sheet_image"
-                    | "export_sheet_images" => {
+                    "export_new_xlsx" | "export_filtered_xlsx" | "export_sheet_image" => {
                         self.found = true;
                         return;
                     }
@@ -1604,18 +1851,6 @@ fn script_requests_disk_export(code: &str) -> bool {
                                 && Self::is_non_none(&kw.value)
                         });
                         if has_pos || has_kw {
-                            self.found = true;
-                            return;
-                        }
-                    }
-                    "settle_accounts" => {
-                        let has_kw = call.arguments.keywords.iter().any(|kw| {
-                            kw.arg
-                                .as_ref()
-                                .is_some_and(|id| matches!(id.as_str(), "report" | "output"))
-                                && Self::is_non_none(&kw.value)
-                        });
-                        if has_kw {
                             self.found = true;
                             return;
                         }
@@ -1664,7 +1899,6 @@ fn script_requests_disk_export(code: &str) -> bool {
         "export_new_xlsx",
         "export_filtered_xlsx",
         "export_sheet_image",
-        "export_sheet_images",
     ];
     DIRECT_EXPORTS.iter().any(|name| code.contains(name))
 }
@@ -2244,16 +2478,73 @@ fn parse_workbook_patch(args: &JsonValue) -> Result<WorkbookPatch, String> {
         }
     });
 
-    let allow_private_parts_consent =
-        opt_bool(obj, "allow_private_parts_consent")?.unwrap_or(false);
-
     Ok(WorkbookPatch {
         summary,
         ops,
         expected_revision: None,
         bound_sheets: Vec::new(),
-        allow_private_parts_consent,
     })
+}
+
+fn rich_runs_schema() -> JsonValue {
+    json!({
+        "type": "array",
+        "description": "单元格内字符级多色/多样式富文本分段（与 formula 互斥），每段含 text 及可选 color_hex/bold/italic/underline/strikethrough/vert_align/size/font",
+        "items": {
+            "type": "object",
+            "properties": {
+                "text": {"type": "string"},
+                "color_hex": {"type": "string"},
+                "bold": {"type": "boolean"},
+                "italic": {"type": "boolean"},
+                "underline": {"type": "boolean"},
+                "strikethrough": {"type": "boolean"},
+                "vert_align": {"type": "string", "enum": ["normal", "superscript", "subscript"]},
+                "size": {"type": "number", "minimum": 1, "maximum": 409},
+                "font": {"type": "string"}
+            },
+            "required": ["text"]
+        }
+    })
+}
+
+fn insert_style_schema_props(props: &mut serde_json::Map<String, JsonValue>) {
+    let str_schema = json!({"type": "string"});
+    let bool_schema = json!({"type": "boolean"});
+    for (k, v) in [
+        ("format", str_schema.clone()),
+        ("font", str_schema.clone()),
+        ("size", json!({"type": "number", "minimum": 0, "maximum": 409})),
+        ("fill_hex", json!({"type": ["string", "null"]})),
+        ("fill_pattern", json!({"description": "图案填充 {kind, fg_hex} 或 null/\"none\" 清除"})),
+        ("font_hex", str_schema.clone()),
+        ("bold", bool_schema.clone()),
+        ("italic", bool_schema.clone()),
+        ("underline", bool_schema.clone()),
+        ("double_underline", bool_schema.clone()),
+        ("accounting_underline", bool_schema.clone()),
+        ("strikethrough", bool_schema.clone()),
+        ("vert_align", json!({"type": "string", "enum": ["normal", "superscript", "subscript"]})),
+        ("rotation", json!({"type": "integer", "minimum": -90, "maximum": 90})),
+        ("vertical_text", bool_schema.clone()),
+        ("halign", json!({"type": "string", "enum": ["general", "left", "center", "right", "center_across", "distributed"]})),
+        ("valign", json!({"type": "string", "enum": ["general", "top", "middle", "bottom"]})),
+        ("wrap", bool_schema.clone()),
+        ("shrink_to_fit", bool_schema.clone()),
+        ("indent", json!({"type": "integer", "minimum": 0, "maximum": 15})),
+        ("borders", json!({"type": "string", "enum": ["all", "outer", "none"]})),
+        ("border_style", str_schema.clone()),
+        ("border_color", str_schema),
+        ("border_left", json!({"description": "线型字符串或 {style, color_hex}"})),
+        ("border_right", json!({"description": "线型字符串或 {style, color_hex}"})),
+        ("border_top", json!({"description": "线型字符串或 {style, color_hex}"})),
+        ("border_bottom", json!({"description": "线型字符串或 {style, color_hex}"})),
+        ("diagonal", json!({"description": "{up?, down?, style?, color_hex?} 或 null/\"none\" 清除"})),
+        ("locked", bool_schema.clone()),
+        ("hidden", bool_schema),
+    ] {
+        props.insert(k.to_owned(), v);
+    }
 }
 
 fn parse_patch_op(val: &JsonValue) -> Result<PatchOp, String> {
@@ -2274,6 +2565,13 @@ fn parse_patch_op(val: &JsonValue) -> Result<PatchOp, String> {
         "pivot" | "manage_pivot" => parse_pivot_op(obj),
         "layout" => parse_layout_op(obj),
         "insert_images" => parse_insert_images_op(obj),
+        "hyperlinks" => parse_hyperlinks_op(obj),
+        "table" => parse_table_op(obj),
+        "shape" => parse_shape_op(obj),
+        "sparkline" => parse_sparkline_op(obj),
+        "defined_names" => parse_defined_names_op(obj),
+        "manage_images" => parse_manage_images_op(obj),
+        "sheet_protection" => parse_sheet_protection_op(obj),
         other => Err(format!("未知补丁操作类型：{other}")),
     }
 }
@@ -2326,7 +2624,11 @@ fn parse_cell_target(
 fn parse_cell_patch(val: &JsonValue) -> Result<CellPatch, String> {
     let obj = expect_object(val)?;
     let (cell, address) = parse_cell_target(obj)?;
-    let value = match obj.get("value") {
+    let embed_image_id = opt_non_empty_str(obj, "embed_image_id")?;
+    if embed_image_id.is_some() {
+        return Err("内嵌图片请使用 insert_images 或 run_python(wb_insert_images)".to_owned());
+    }
+    let mut value = match obj.get("value") {
         None => None,
         Some(v) => Some(parse_cell_input_value(v)?),
     };
@@ -2340,6 +2642,36 @@ fn parse_cell_patch(val: &JsonValue) -> Result<CellPatch, String> {
         return Err("同一单元格不能同时指定非空 value 和 formula".to_owned());
     }
 
+    let rich_runs = match obj.get("rich_runs").or_else(|| obj.get("runs")) {
+        None | Some(JsonValue::Null) => None,
+        Some(v) => {
+            if formula.is_some() {
+                return Err("同一单元格不能同时指定 rich_runs 和 formula".to_owned());
+            }
+            let core_runs = crate::ai_agent::style::parse_rich_runs_json(v)?;
+            let concat = sheetcore::richtext::runs_text(&core_runs);
+            if let Some(ref existing_val) = value {
+                match existing_val {
+                    CellInputValue::Empty => {}
+                    CellInputValue::Text(s) if *s == concat => {}
+                    _ => {
+                        return Err(
+                            "同时指定 value 与 rich_runs 时，value 必须等于 rich_runs 拼接后的文本"
+                                .to_owned(),
+                        );
+                    }
+                }
+            }
+            value = Some(CellInputValue::Text(concat));
+            Some(
+                core_runs
+                    .iter()
+                    .map(RichRunPatch::from_core)
+                    .collect::<Vec<_>>(),
+            )
+        }
+    };
+
     let style = if let Some(style_val) = obj.get("style") {
         if style_val.is_null() {
             StylePatch::default()
@@ -2350,15 +2682,14 @@ fn parse_cell_patch(val: &JsonValue) -> Result<CellPatch, String> {
         parse_style_patch(obj)?
     };
 
-    let embed_image_id = opt_non_empty_str(obj, "embed_image_id")?;
-
     Ok(CellPatch {
         cell,
         coord: Some(address),
         value,
         formula,
+        rich_runs,
         style,
-        embed_image_id,
+        embed_image_id: None,
     })
 }
 
@@ -2392,56 +2723,88 @@ fn parse_cell_input_value(v: &JsonValue) -> Result<CellInputValue, String> {
 }
 
 fn parse_style_patch(obj: &serde_json::Map<String, JsonValue>) -> Result<StylePatch, String> {
-    let bold = opt_bool(obj, "bold")?;
-    let italic = opt_bool(obj, "italic")?;
-    let format = opt_non_empty_str(obj, "format")?;
-
-    let fill_rgb = if let Some(val) = obj.get("fill_rgb") {
-        Some(parse_optional_rgb_clearable(val, "fill_rgb")?)
-    } else if let Some(val) = obj.get("fill_hex") {
-        Some(parse_optional_rgb_clearable(val, "fill_hex")?)
+    let val = JsonValue::Object(obj.clone());
+    let spec = crate::ai_agent::style::AiStyleSpec::parse_fields(&val)?;
+    let fill_rgb = if spec.clear_fill {
+        Some(None)
     } else {
-        None
+        spec.fill_rgb.map(Some)
     };
-
-    let font_rgb = if let Some(val) = obj.get("font_rgb")
-        && !val.is_null()
-    {
-        Some(parse_rgb_value(val, "font_rgb")?)
-    } else if let Some(val) = obj.get("font_hex")
-        && !val.is_null()
-    {
-        Some(parse_rgb_value(val, "font_hex")?)
+    let fill_pattern = if spec.clear_fill_pattern {
+        Some(None)
     } else {
-        None
+        spec.fill_pattern
+            .map(|p| Some(FillPatternPatch { kind: p.kind, fg: p.fg }))
     };
-
-    let halign = match opt_non_empty_str(obj, "halign")?.as_deref() {
-        None => None,
-        Some("general") => Some(HorizontalAlign::General),
-        Some("left") => Some(HorizontalAlign::Left),
-        Some("center") => Some(HorizontalAlign::Center),
-        Some("right") => Some(HorizontalAlign::Right),
-        Some("justify") => Some(HorizontalAlign::Justify),
-        Some(other) => return Err(format!("无效水平对齐方式 halign：{other}")),
+    let halign = spec.halign.map(|h| match h {
+        1 => HorizontalAlign::Left,
+        2 => HorizontalAlign::Center,
+        3 => HorizontalAlign::Right,
+        4 => HorizontalAlign::CenterAcross,
+        5 => HorizontalAlign::Distributed,
+        _ => HorizontalAlign::General,
+    });
+    let valign = spec.valign.map(|v| match v {
+        1 => VerticalAlign::Top,
+        2 => VerticalAlign::Middle,
+        3 => VerticalAlign::Bottom,
+        _ => VerticalAlign::General,
+    });
+    let borders = spec.borders.map(|b| match b {
+        crate::ai_agent::style::AiBorderMode::All => BorderPreset::All,
+        crate::ai_agent::style::AiBorderMode::Outer => BorderPreset::Outer,
+        crate::ai_agent::style::AiBorderMode::None => BorderPreset::None,
+    });
+    let map_side = |b: Option<sheetcore::style::Border>| {
+        b.map(|bd| BorderSidePatch {
+            style: bd.style,
+            color: bd.color,
+        })
     };
-
-    let borders = match opt_non_empty_str(obj, "borders")?.as_deref() {
-        None => None,
-        Some("all") => Some(BorderPreset::All),
-        Some("outer") => Some(BorderPreset::Outer),
-        Some("none") => Some(BorderPreset::None),
-        Some(other) => return Err(format!("无效边框预设 borders：{other}")),
+    let diagonal = if spec.clear_diagonal {
+        Some(None)
+    } else {
+        spec.diagonal.map(|d| {
+            Some(DiagonalBorderPatch {
+                style: d.style,
+                color: d.color,
+                up: d.up,
+                down: d.down,
+            })
+        })
     };
-
     Ok(StylePatch {
-        bold,
-        italic,
+        font: spec.font,
+        size: spec.size,
+        bold: spec.bold,
+        italic: spec.italic,
+        underline: spec.underline,
+        double_underline: spec.double_underline,
+        accounting_underline: spec.accounting_underline,
+        strikethrough: spec.strikethrough,
+        vert_align: spec.vert_align,
+        rotation: spec.rotation,
+        vertical_text: spec.vertical_text,
         fill_rgb,
-        font_rgb,
-        format,
+        fill_pattern,
+        font_rgb: spec.font_rgb,
+        clear_font_rgb: spec.clear_font_color,
+        format: spec.format,
         halign,
+        valign,
+        wrap: spec.wrap,
+        shrink_to_fit: spec.shrink_to_fit,
+        indent: spec.indent,
         borders,
+        border_style: spec.border_style,
+        border_color: spec.border_color,
+        border_left: map_side(spec.border_left),
+        border_right: map_side(spec.border_right),
+        border_top: map_side(spec.border_top),
+        border_bottom: map_side(spec.border_bottom),
+        diagonal,
+        locked: spec.locked,
+        hidden: spec.hidden,
     })
 }
 
@@ -2480,28 +2843,57 @@ fn parse_manage_sheet_op(obj: &serde_json::Map<String, JsonValue>) -> Result<Pat
     let action_str = opt_non_empty_str(obj, "action")?
         .or(opt_non_empty_str(obj, "op")?)
         .filter(|s| s != "manage_sheet")
-        .ok_or_else(|| "缺少工作表操作 action/op（create | switch | rename）".to_owned())?;
+        .ok_or_else(|| {
+            "缺少工作表操作 action/op（create | switch | rename | delete | duplicate | move | hide | unhide | very_hidden | tab_color）"
+                .to_owned()
+        })?;
     let action = match action_str.as_str() {
         "create" => SheetOpKind::Create,
         "switch" => SheetOpKind::Switch,
         "rename" => SheetOpKind::Rename,
+        "delete" => SheetOpKind::Delete,
+        "duplicate" | "copy" => SheetOpKind::Duplicate,
+        "move" => SheetOpKind::Move,
+        "hide" => SheetOpKind::Hide,
+        "unhide" | "show" => SheetOpKind::Unhide,
+        "very_hidden" => SheetOpKind::VeryHidden,
+        "tab_color" => SheetOpKind::TabColor,
         other => return Err(format!("无效工作表操作：{other}")),
     };
     let name = match (action, obj.get("name")) {
         // 指向已有工作表时按原文传，新名称才去掉首尾空格。
-        (SheetOpKind::Switch | SheetOpKind::Rename, Some(JsonValue::String(s))) if !s.is_empty() => {
-            s.clone()
-        }
+        (SheetOpKind::Create, _) => req_non_empty_str(obj, "name")?,
+        (_, Some(JsonValue::String(s))) if !s.is_empty() => s.clone(),
         _ => req_non_empty_str(obj, "name")?,
     };
     let new_name = opt_non_empty_str(obj, "new_name")?;
     if action == SheetOpKind::Rename && new_name.is_none() {
         return Err("重命名工作表时必须提供 new_name".to_owned());
     }
+    let to_index = if let Some(idx) = opt_usize(obj, "to_index")? {
+        Some(idx)
+    } else if let Some(pos) = opt_usize(obj, "position")? {
+        Some(pos.saturating_sub(1))
+    } else {
+        None
+    };
+    if action == SheetOpKind::Move && to_index.is_none() {
+        return Err("移动工作表时必须提供 to_index（0-based）或 position（1-based）".to_owned());
+    }
+    let tab_color = if let Some(val) = obj.get("tab_color").or_else(|| obj.get("color_hex")) {
+        Some(parse_optional_rgb_clearable(val, "tab_color")?)
+    } else {
+        None
+    };
+    if action == SheetOpKind::TabColor && tab_color.is_none() {
+        return Err("设置标签色时必须提供 tab_color（#RRGGBB 或 null）".to_owned());
+    }
     Ok(PatchOp::ManageSheet {
         action,
         name,
         new_name,
+        to_index,
+        tab_color,
     })
 }
 
@@ -2509,24 +2901,60 @@ fn parse_data_operation_op(obj: &serde_json::Map<String, JsonValue>) -> Result<P
     let sheet = opt_sheet_name(obj)?;
     let range = opt_non_empty_str(obj, "range")?.unwrap_or_default();
     let key_column = opt_non_empty_str(obj, "key_column")?;
-    let action_str = opt_non_empty_str(obj, "action")?
-        .or(opt_non_empty_str(obj, "op")?)
-        .filter(|s| s != "data_operation")
+    let op_field = opt_non_empty_str(obj, "op")?.filter(|s| s != "data_operation");
+    let used_op_field = op_field.is_some();
+    let action_str = op_field
+        .or(opt_non_empty_str(obj, "action")?)
         .ok_or_else(|| "缺少数据操作 action/op".to_owned())?;
     let action = match action_str.as_str() {
         "sort_asc" => DataOpKind::SortAsc,
         "sort_desc" => DataOpKind::SortDesc,
+        "multi_sort" => DataOpKind::MultiSort,
         "highlight_duplicates" => DataOpKind::HighlightDuplicates,
         "deduplicate" => DataOpKind::Deduplicate,
         "merge_same" => DataOpKind::MergeSame,
+        "merge_cells" | "merge" => DataOpKind::MergeCells,
+        "merge_across" => DataOpKind::MergeAcross,
+        "merge_contents" => DataOpKind::MergeContents,
+        "unmerge_cells" | "unmerge" => DataOpKind::UnmergeCells,
+        "unmerge_and_fill" => DataOpKind::UnmergeAndFill,
         "clear_contents" => DataOpKind::ClearContents,
+        "clear_formats" => DataOpKind::ClearFormats,
+        "clear_all" => DataOpKind::ClearAll,
+        "text_to_columns" => DataOpKind::TextToColumns,
+        "flash_fill" => DataOpKind::FlashFill,
+        "find_replace" => DataOpKind::FindReplace,
+        "fill_blanks" => DataOpKind::FillBlanks,
+        "subtotal" => DataOpKind::Subtotal,
         other => return Err(format!("无效数据操作：{other}")),
     };
+    let mut opt_map = serde_json::Map::new();
+    if let Some(JsonValue::Object(nested)) = obj.get("options") {
+        for (k, v) in nested {
+            opt_map.insert(k.clone(), v.clone());
+        }
+    }
+    for (k, v) in obj {
+        if matches!(
+            k.as_str(),
+            "op" | "sheet" | "range" | "key_column" | "options" | "expected_revision"
+        ) {
+            continue;
+        }
+        // Preserve nested sub-action (e.g. `data_operation(op="subtotal", action="remove")`)
+        // when `op` already supplied the outer DataOpKind.
+        if k == "action" && !used_op_field {
+            continue;
+        }
+        opt_map.insert(k.clone(), v.clone());
+    }
+    let options = (!opt_map.is_empty()).then_some(JsonValue::Object(opt_map));
     Ok(PatchOp::DataOperation {
         sheet,
         range,
         action,
         key_column,
+        options,
     })
 }
 
@@ -2546,15 +2974,31 @@ fn parse_comments_op(obj: &serde_json::Map<String, JsonValue>) -> Result<PatchOp
         let action = match action_str.as_str() {
             "set" => CommentActionKind::Set,
             "reply" => CommentActionKind::Reply,
+            "edit_reply" => CommentActionKind::EditReply,
+            "delete_reply" => CommentActionKind::DeleteReply,
             "resolve" => CommentActionKind::Resolve,
             "reopen" => CommentActionKind::Reopen,
             "delete" => CommentActionKind::Delete,
+            "pin" => CommentActionKind::Pin,
+            "unpin" => CommentActionKind::Unpin,
             other => return Err(format!("ops[{idx}] 无效批注操作：{other}")),
         };
         let (cell, _) = parse_cell_target(m)?;
         let text = opt_non_empty_str(m, "text")?;
-        if matches!(action, CommentActionKind::Set | CommentActionKind::Reply) && text.is_none() {
-            return Err(format!("ops[{idx}] 新建或回复批注时必须提供 text"));
+        if matches!(
+            action,
+            CommentActionKind::Set | CommentActionKind::Reply | CommentActionKind::EditReply
+        ) && text.is_none()
+        {
+            return Err(format!("ops[{idx}] 新建、回复或编辑回复时必须提供 text"));
+        }
+        let reply_index = opt_usize(m, "reply_index")?;
+        if matches!(
+            action,
+            CommentActionKind::EditReply | CommentActionKind::DeleteReply
+        ) && reply_index.is_none()
+        {
+            return Err(format!("ops[{idx}] 编辑或删除单条回复时必须提供 0-based reply_index"));
         }
         let author = opt_non_empty_str(m, "author")?;
         let threaded = opt_bool(m, "threaded")?.unwrap_or(false);
@@ -2564,6 +3008,7 @@ fn parse_comments_op(obj: &serde_json::Map<String, JsonValue>) -> Result<PatchOp
             text,
             author,
             threaded,
+            reply_index,
         });
     }
     Ok(PatchOp::Comments { sheet, ops })
@@ -2580,6 +3025,14 @@ fn parse_structure_op(obj: &serde_json::Map<String, JsonValue>) -> Result<PatchO
         "delete_rows" => StructureOpKind::DeleteRows,
         "insert_columns" => StructureOpKind::InsertColumns,
         "delete_columns" => StructureOpKind::DeleteColumns,
+        "group_rows" => StructureOpKind::GroupRows,
+        "ungroup_rows" => StructureOpKind::UngroupRows,
+        "group_columns" => StructureOpKind::GroupColumns,
+        "ungroup_columns" => StructureOpKind::UngroupColumns,
+        "shift_cells_right" => StructureOpKind::ShiftCellsRight,
+        "shift_cells_down" => StructureOpKind::ShiftCellsDown,
+        "shift_cells_left" => StructureOpKind::ShiftCellsLeft,
+        "shift_cells_up" => StructureOpKind::ShiftCellsUp,
         other => return Err(format!("无效结构操作：{other}")),
     };
     Ok(PatchOp::Structure {
@@ -2587,6 +3040,23 @@ fn parse_structure_op(obj: &serde_json::Map<String, JsonValue>) -> Result<PatchO
         range,
         action,
     })
+}
+
+fn parse_filter_cmp_op(raw: &str) -> Result<FilterCompareOp, String> {
+    match raw {
+        "equal" | "eq" => Ok(FilterCompareOp::Equal),
+        "not_equal" | "ne" => Ok(FilterCompareOp::NotEqual),
+        "greater" | "gt" => Ok(FilterCompareOp::Greater),
+        "greater_equal" | "ge" => Ok(FilterCompareOp::GreaterEqual),
+        "less" | "lt" => Ok(FilterCompareOp::Less),
+        "less_equal" | "le" => Ok(FilterCompareOp::LessEqual),
+        "contains" => Ok(FilterCompareOp::Contains),
+        "not_contains" => Ok(FilterCompareOp::NotContains),
+        "begins" | "begins_with" => Ok(FilterCompareOp::Begins),
+        "ends" | "ends_with" => Ok(FilterCompareOp::Ends),
+        "between" => Ok(FilterCompareOp::Between),
+        other => Err(format!("无效筛选比较运算符：{other}")),
+    }
 }
 
 fn parse_filter_op(obj: &serde_json::Map<String, JsonValue>) -> Result<PatchOp, String> {
@@ -2598,6 +3068,7 @@ fn parse_filter_op(obj: &serde_json::Map<String, JsonValue>) -> Result<PatchOp, 
     };
     let operation = req_non_empty_str(spec_obj, "operation")?;
     let spec = match operation.as_str() {
+        "enable" => FilterOpSpec::Enable,
         "values" => {
             let column = req_non_empty_str(spec_obj, "column")?;
             let values = req_string_array(spec_obj, "values")?;
@@ -2605,30 +3076,71 @@ fn parse_filter_op(obj: &serde_json::Map<String, JsonValue>) -> Result<PatchOp, 
         }
         "compare" => {
             let column = req_non_empty_str(spec_obj, "column")?;
-            let operator = match req_non_empty_str(spec_obj, "operator")?.as_str() {
-                "equal" => FilterCompareOp::Equal,
-                "not_equal" => FilterCompareOp::NotEqual,
-                "greater" => FilterCompareOp::Greater,
-                "greater_equal" => FilterCompareOp::GreaterEqual,
-                "less" => FilterCompareOp::Less,
-                "less_equal" => FilterCompareOp::LessEqual,
-                "contains" => FilterCompareOp::Contains,
-                "begins" => FilterCompareOp::Begins,
-                "ends" => FilterCompareOp::Ends,
-                "between" => FilterCompareOp::Between,
-                other => return Err(format!("无效筛选比较运算符：{other}")),
-            };
+            let operator = parse_filter_cmp_op(&req_non_empty_str(spec_obj, "operator")?)?;
             let value = req_str_allow_empty(spec_obj, "value")?;
             let second = opt_non_empty_str(spec_obj, "second")?;
             if operator == FilterCompareOp::Between && second.is_none() {
                 return Err("between 筛选必须提供 second".to_owned());
             }
+            let operator2 = opt_non_empty_str(spec_obj, "operator2")?
+                .map(|s| parse_filter_cmp_op(&s))
+                .transpose()?;
+            let value2 = spec_obj
+                .get("value2")
+                .and_then(JsonValue::as_str)
+                .map(str::to_owned);
+            let and_op = opt_bool(spec_obj, "and_op")?;
             FilterOpSpec::Compare {
                 column,
                 operator,
                 value,
                 second,
+                operator2,
+                value2,
+                and_op,
             }
+        }
+        "color" => {
+            let column = req_non_empty_str(spec_obj, "column")?;
+            let fill_rgb = if let Some(v) = spec_obj.get("fill_hex").or_else(|| spec_obj.get("fill_rgb")) {
+                Some(parse_optional_rgb_clearable(v, "fill_hex")?)
+            } else {
+                None
+            };
+            let font_rgb = opt_rgb_field(spec_obj, "font_hex")?
+                .or(opt_rgb_field(spec_obj, "font_rgb")?);
+            if fill_rgb.is_none() && font_rgb.is_none() {
+                return Err("color 筛选需要提供 fill_hex 或 font_hex".to_owned());
+            }
+            FilterOpSpec::Color {
+                column,
+                fill_rgb,
+                font_rgb,
+            }
+        }
+        "top" => {
+            let column = req_non_empty_str(spec_obj, "column")?;
+            let top = opt_bool(spec_obj, "top")?.unwrap_or(true);
+            let count = opt_usize(spec_obj, "count")?.unwrap_or(10);
+            if count == 0 {
+                return Err("top 筛选的 count 必须大于 0".to_owned());
+            }
+            let percent = opt_bool(spec_obj, "percent")?.unwrap_or(false);
+            FilterOpSpec::Top {
+                column,
+                top,
+                count,
+                percent,
+            }
+        }
+        "dynamic" => {
+            let column = req_non_empty_str(spec_obj, "column")?;
+            let dynamic = opt_non_empty_str(spec_obj, "dynamic")?
+                .or(opt_non_empty_str(spec_obj, "filter")?)
+                .or(opt_non_empty_str(spec_obj, "period")?)
+                .or(opt_non_empty_str(spec_obj, "operator")?)
+                .ok_or_else(|| "dynamic 筛选缺少 dynamic 类型参数".to_owned())?;
+            FilterOpSpec::Dynamic { column, dynamic }
         }
         "clear_column" => FilterOpSpec::ClearColumn {
             column: req_non_empty_str(spec_obj, "column")?,
@@ -2647,16 +3159,40 @@ fn parse_cf_op(obj: &serde_json::Map<String, JsonValue>) -> Result<PatchOp, Stri
         None => obj,
     };
     let operation = req_non_empty_str(spec_obj, "operation")?;
+    let has_extended = spec_obj.keys().any(|k| {
+        !matches!(
+            k.as_str(),
+            "op" | "sheet" | "range" | "operation" | "low_color" | "mid_color" | "high_color" | "expected_revision"
+        )
+    });
     let spec = match operation.as_str() {
-        "color_scale" => ConditionalFormatSpec::ColorScale {
+        "color_scale" if !has_extended => ConditionalFormatSpec::ColorScale {
             low_color: opt_rgb_field(spec_obj, "low_color")?,
             mid_color: opt_rgb_field(spec_obj, "mid_color")?,
             high_color: opt_rgb_field(spec_obj, "high_color")?,
         },
-        "data_bar" => ConditionalFormatSpec::DataBar {
+        "data_bar" if !has_extended => ConditionalFormatSpec::DataBar {
             high_color: opt_rgb_field(spec_obj, "high_color")?,
         },
         "clear" => ConditionalFormatSpec::Clear,
+        "clear_sheet" => ConditionalFormatSpec::ClearSheet,
+        "color_scale"
+        | "data_bar"
+        | "icon_set"
+        | "cell_is"
+        | "text_match"
+        | "time_period"
+        | "blanks"
+        | "not_blanks"
+        | "errors"
+        | "not_errors"
+        | "duplicate"
+        | "unique"
+        | "top"
+        | "bottom"
+        | "above_average"
+        | "below_average"
+        | "formula" => ConditionalFormatSpec::Rule(JsonValue::Object(spec_obj.clone())),
         other => return Err(format!("无效条件格式操作：{other}")),
     };
     Ok(PatchOp::ConditionalFormat { sheet, range, spec })
@@ -2672,7 +3208,18 @@ fn parse_validation_op(obj: &serde_json::Map<String, JsonValue>) -> Result<Patch
     let kind = req_non_empty_str(spec_obj, "kind")?;
     if !matches!(
         kind.as_str(),
-        "list" | "whole" | "decimal" | "date" | "time" | "textLength" | "custom" | "clear"
+        "list"
+            | "whole"
+            | "decimal"
+            | "date"
+            | "time"
+            | "textLength"
+            | "text_length"
+            | "custom"
+            | "any"
+            | "none"
+            | "cascade"
+            | "clear"
     ) {
         return Err(format!("无效数据验证类型 kind：{kind}"));
     }
@@ -2680,6 +3227,25 @@ fn parse_validation_op(obj: &serde_json::Map<String, JsonValue>) -> Result<Patch
         None | Some(JsonValue::Null) => None,
         Some(_) => Some(req_string_array(spec_obj, "items")?),
     };
+    let mut extra_map = serde_json::Map::new();
+    for (k, v) in spec_obj {
+        if !matches!(
+            k.as_str(),
+            "op" | "sheet"
+                | "range"
+                | "kind"
+                | "operator"
+                | "formula1"
+                | "formula2"
+                | "items"
+                | "allow_blank"
+                | "multi_select"
+                | "expected_revision"
+        ) {
+            extra_map.insert(k.clone(), v.clone());
+        }
+    }
+    let extra = (!extra_map.is_empty()).then_some(JsonValue::Object(extra_map));
     let spec = ValidationSpec {
         kind,
         operator: opt_non_empty_str(spec_obj, "operator")?,
@@ -2688,8 +3254,58 @@ fn parse_validation_op(obj: &serde_json::Map<String, JsonValue>) -> Result<Patch
         items,
         allow_blank: opt_bool(spec_obj, "allow_blank")?,
         multi_select: opt_bool(spec_obj, "multi_select")?,
+        extra,
     };
     Ok(PatchOp::Validation { sheet, range, spec })
+}
+
+fn is_supported_chart_kind(k: &str) -> bool {
+    matches!(
+        k,
+        "column"
+            | "column_stacked"
+            | "columnStacked"
+            | "column_stacked_100"
+            | "columnStacked100"
+            | "bar"
+            | "bar_stacked"
+            | "barStacked"
+            | "bar_stacked_100"
+            | "barStacked100"
+            | "line"
+            | "line_stacked"
+            | "lineStacked"
+            | "area"
+            | "area_stacked"
+            | "areaStacked"
+            | "area_stacked_100"
+            | "areaStacked100"
+            | "pie"
+            | "doughnut"
+            | "scatter"
+            | "bubble"
+            | "radar"
+            | "combo"
+            | "waterfall"
+            | "funnel"
+            | "treemap"
+            | "histogram"
+            | "box_whisker"
+            | "boxWhisker"
+    )
+}
+
+fn extract_chart_options(spec_obj: &serde_json::Map<String, JsonValue>) -> Option<JsonValue> {
+    let mut m = serde_json::Map::new();
+    for (k, v) in spec_obj {
+        if !matches!(
+            k.as_str(),
+            "op" | "sheet" | "range" | "operation" | "kind" | "title" | "target" | "expected_revision"
+        ) {
+            m.insert(k.clone(), v.clone());
+        }
+    }
+    (!m.is_empty()).then_some(JsonValue::Object(m))
 }
 
 fn parse_chart_op(obj: &serde_json::Map<String, JsonValue>) -> Result<PatchOp, String> {
@@ -2702,26 +3318,21 @@ fn parse_chart_op(obj: &serde_json::Map<String, JsonValue>) -> Result<PatchOp, S
     let operation = req_non_empty_str(spec_obj, "operation")?;
     let spec = match operation.as_str() {
         "create" => {
-            let kind = req_non_empty_str(spec_obj, "kind")?;
-            if !matches!(
-                kind.as_str(),
-                "column" | "bar" | "line" | "area" | "pie" | "scatter"
-            ) {
+            let kind = opt_non_empty_str(spec_obj, "kind")?.unwrap_or_else(|| "column".to_owned());
+            if !is_supported_chart_kind(&kind) {
                 return Err(format!("无效图表类型 kind：{kind}"));
             }
             ChartOpSpec::Create {
                 kind,
                 title: opt_non_empty_str(spec_obj, "title")?,
+                options: extract_chart_options(spec_obj),
             }
         }
         "update" => {
             let target = req_non_empty_str(spec_obj, "target")?;
             let kind = opt_non_empty_str(spec_obj, "kind")?;
             if let Some(ref k) = kind
-                && !matches!(
-                    k.as_str(),
-                    "column" | "bar" | "line" | "area" | "pie" | "scatter"
-                )
+                && !is_supported_chart_kind(k)
             {
                 return Err(format!("无效图表类型 kind：{k}"));
             }
@@ -2729,6 +3340,7 @@ fn parse_chart_op(obj: &serde_json::Map<String, JsonValue>) -> Result<PatchOp, S
                 target,
                 kind,
                 title: opt_non_empty_str(spec_obj, "title")?,
+                options: extract_chart_options(spec_obj),
             }
         }
         "delete" => ChartOpSpec::Delete {
@@ -2749,39 +3361,60 @@ fn parse_pivot_op(obj: &serde_json::Map<String, JsonValue>) -> Result<PatchOp, S
     let operation = req_non_empty_str(spec_obj, "operation")?;
     let spec = match operation.as_str() {
         "create" => {
-            let group_column = opt_usize(spec_obj, "group_column")?
-                .filter(|&v| v >= 1)
-                .ok_or_else(|| "创建透视表必须提供从 1 开始的 group_column".to_owned())?;
-            let value_column = opt_usize(spec_obj, "value_column")?
-                .filter(|&v| v >= 1)
-                .ok_or_else(|| "创建透视表必须提供从 1 开始的 value_column".to_owned())?;
-            let destination = req_non_empty_str(spec_obj, "destination")?;
-            let aggregation = opt_non_empty_str(spec_obj, "aggregation")?;
-            if let Some(ref agg) = aggregation
-                && !matches!(
-                    agg.as_str(),
-                    "sum"
-                        | "count"
-                        | "average"
-                        | "min"
-                        | "max"
-                        | "product"
-                        | "count_numbers"
-                        | "stddev"
-                        | "stddevp"
-                        | "var"
-                        | "varp"
-                )
-            {
-                return Err(format!("无效透视表聚合方式：{agg}"));
-            }
-            PivotOpSpec::Create {
-                group_column,
-                value_column,
-                aggregation,
-                destination,
+            let is_rich = spec_obj.contains_key("row_columns")
+                || spec_obj.contains_key("col_columns")
+                || spec_obj.contains_key("filter_columns")
+                || spec_obj.contains_key("values")
+                || spec_obj.contains_key("destination_sheet")
+                || spec_obj.contains_key("new_sheet")
+                || spec_obj.contains_key("name")
+                || spec_obj.contains_key("layout")
+                || spec_obj.contains_key("subtotals")
+                || spec_obj.contains_key("row_grand_totals")
+                || spec_obj.contains_key("col_grand_totals")
+                || spec_obj.contains_key("style_name")
+                || spec_obj.contains_key("banded_rows")
+                || spec_obj.contains_key("banded_cols")
+                || spec_obj.contains_key("repeat_labels");
+            if is_rich {
+                PivotOpSpec::CreateRich(JsonValue::Object(spec_obj.clone()))
+            } else {
+                let group_column = opt_usize(spec_obj, "group_column")?
+                    .filter(|&v| v >= 1)
+                    .ok_or_else(|| "创建透视表必须提供从 1 开始的 group_column 或 row_columns".to_owned())?;
+                let value_column = opt_usize(spec_obj, "value_column")?
+                    .filter(|&v| v >= 1)
+                    .ok_or_else(|| "创建透视表必须提供从 1 开始的 value_column 或 values".to_owned())?;
+                let destination = req_non_empty_str(spec_obj, "destination")?;
+                let aggregation = opt_non_empty_str(spec_obj, "aggregation")?;
+                if let Some(ref agg) = aggregation
+                    && !matches!(
+                        agg.as_str(),
+                        "sum"
+                            | "count"
+                            | "average"
+                            | "min"
+                            | "max"
+                            | "product"
+                            | "count_numbers"
+                            | "stddev"
+                            | "stddevp"
+                            | "var"
+                            | "varp"
+                    )
+                {
+                    return Err(format!("无效透视表聚合方式：{agg}"));
+                }
+                PivotOpSpec::Create {
+                    group_column,
+                    value_column,
+                    aggregation,
+                    destination,
+                }
             }
         }
+        "update" => PivotOpSpec::Update(JsonValue::Object(spec_obj.clone())),
+        "add_slicer" => PivotOpSpec::AddSlicer(JsonValue::Object(spec_obj.clone())),
         "refresh" => PivotOpSpec::Refresh,
         "delete" => PivotOpSpec::Delete,
         other => return Err(format!("无效透视表操作：{other}")),
@@ -2789,17 +3422,118 @@ fn parse_pivot_op(obj: &serde_json::Map<String, JsonValue>) -> Result<PatchOp, S
     Ok(PatchOp::Pivot { sheet, range, spec })
 }
 
+fn parse_axis_indices(
+    val: Option<&JsonValue>,
+    is_col: bool,
+    field: &str,
+) -> Result<Vec<u32>, String> {
+    let Some(val) = val else {
+        return Ok(Vec::new());
+    };
+    if val.is_null() {
+        return Ok(Vec::new());
+    }
+    let arr = val.as_array().ok_or_else(|| format!("{field} 必须是数组"))?;
+    let limit = if is_col {
+        crate::ai_sandbox::host_ops::MAX_COL_1BASED
+    } else {
+        crate::ai_sandbox::host_ops::MAX_ROW_1BASED
+    };
+    let mut out = Vec::with_capacity(arr.len());
+    for (i, item) in arr.iter().enumerate() {
+        if let Some(n) = item.as_i64() {
+            if !(0..limit).contains(&n) {
+                return Err(format!("{field}[{i}] 索引超出范围"));
+            }
+            out.push(n as u32);
+        } else if is_col
+            && let Some(s) = item.as_str()
+            && let Some((_, c)) = crate::ai_agent::checked_address(&format!("{}1", s.trim()))
+        {
+            out.push(c);
+        } else {
+            return Err(format!("{field}[{i}] 索引无效"));
+        }
+    }
+    Ok(out)
+}
+
 fn parse_layout_op(obj: &serde_json::Map<String, JsonValue>) -> Result<PatchOp, String> {
     let sheet = opt_sheet_name(obj)?;
     let row_heights = parse_axis_sizes(obj.get("row_heights"), "row", "row_heights")?;
     let col_widths = parse_axis_sizes(obj.get("col_widths"), "col", "col_widths")?;
-    if row_heights.is_empty() && col_widths.is_empty() {
-        return Err("layout 至少需要提供 row_heights 或 col_widths".to_owned());
+    let autofit_cols = parse_axis_indices(obj.get("autofit_cols"), true, "autofit_cols")?;
+    let autofit_rows = parse_axis_indices(obj.get("autofit_rows"), false, "autofit_rows")?;
+    let hide_rows = parse_axis_indices(obj.get("hide_rows"), false, "hide_rows")?;
+    let unhide_rows = parse_axis_indices(obj.get("unhide_rows"), false, "unhide_rows")?;
+    let hide_cols = parse_axis_indices(obj.get("hide_cols"), true, "hide_cols")?;
+    let unhide_cols = parse_axis_indices(obj.get("unhide_cols"), true, "unhide_cols")?;
+    let freeze = match obj.get("freeze") {
+        None => None,
+        Some(JsonValue::Null) => Some(None),
+        Some(JsonValue::String(s)) if s.trim().is_empty() || s.eq_ignore_ascii_case("none") => {
+            Some(None)
+        }
+        Some(JsonValue::String(s)) => {
+            let (r, c) = crate::ai_agent::checked_address(s.trim())
+                .ok_or_else(|| format!("freeze 单元格地址无效：{s}"))?;
+            Some(Some((r, c)))
+        }
+        Some(JsonValue::Array(pair)) if pair.len() == 2 => {
+            let r = pair[0]
+                .as_u64()
+                .and_then(|v| u32::try_from(v).ok())
+                .filter(|&v| i64::from(v) < crate::ai_sandbox::host_ops::MAX_ROW_1BASED)
+                .ok_or_else(|| "freeze 行索引无效".to_owned())?;
+            let c = pair[1]
+                .as_u64()
+                .and_then(|v| u32::try_from(v).ok())
+                .filter(|&v| i64::from(v) < crate::ai_sandbox::host_ops::MAX_COL_1BASED)
+                .ok_or_else(|| "freeze 列索引无效".to_owned())?;
+            Some(Some((r, c)))
+        }
+        Some(_) => return Err("freeze 需为 A1 单元格地址、[row, col] 或 null".to_owned()),
+    };
+    let view = match obj.get("view") {
+        None | Some(JsonValue::Null) => None,
+        Some(v) if v.is_object() => Some(v.clone()),
+        Some(_) => return Err("view 必须是 JSON 对象".to_owned()),
+    };
+    let page_setup = match obj.get("page_setup") {
+        None | Some(JsonValue::Null) => None,
+        Some(v) if v.is_object() => Some(v.clone()),
+        Some(_) => return Err("page_setup 必须是 JSON 对象".to_owned()),
+    };
+    if row_heights.is_empty()
+        && col_widths.is_empty()
+        && autofit_cols.is_empty()
+        && autofit_rows.is_empty()
+        && hide_rows.is_empty()
+        && unhide_rows.is_empty()
+        && hide_cols.is_empty()
+        && unhide_cols.is_empty()
+        && freeze.is_none()
+        && view.is_none()
+        && page_setup.is_none()
+    {
+        return Err(
+            "layout 至少需要提供 row_heights、col_widths、autofit_*、hide/unhide_*、freeze、view 或 page_setup"
+                .to_owned(),
+        );
     }
     Ok(PatchOp::Layout {
         sheet,
         row_heights,
         col_widths,
+        autofit_cols,
+        autofit_rows,
+        hide_rows,
+        unhide_rows,
+        hide_cols,
+        unhide_cols,
+        freeze,
+        view,
+        page_setup,
     })
 }
 
@@ -2868,8 +3602,8 @@ fn parse_insert_images_op(obj: &serde_json::Map<String, JsonValue>) -> Result<Pa
             Some(v) => Some(
                 v.as_u64()
                     .and_then(|n| u32::try_from(n).ok())
-                    .filter(|&n| n >= 16)
-                    .ok_or_else(|| format!("items[{i}] max_dim_px 无效"))?,
+                    .filter(|&n| (16..=4096).contains(&n))
+                    .ok_or_else(|| format!("items[{i}] max_dim_px 必须在 16..=4096 之间"))?,
             ),
         };
         items.push(ImageInsertSpec {
@@ -2880,6 +3614,92 @@ fn parse_insert_images_op(obj: &serde_json::Map<String, JsonValue>) -> Result<Pa
         });
     }
     Ok(PatchOp::InsertImages { sheet, items })
+}
+
+fn parse_hyperlinks_op(obj: &serde_json::Map<String, JsonValue>) -> Result<PatchOp, String> {
+    let sheet = opt_sheet_name(obj)?;
+    let arr = obj
+        .get("ops")
+        .and_then(JsonValue::as_array)
+        .ok_or_else(|| "hyperlinks 缺少 ops 数组".to_owned())?;
+    if arr.is_empty() || arr.len() > 500 {
+        return Err("hyperlinks.ops 数量需在 1..=500 之间".to_owned());
+    }
+    Ok(PatchOp::Hyperlinks {
+        sheet,
+        ops: arr.clone(),
+    })
+}
+
+fn strip_outer_patch_op(obj: &serde_json::Map<String, JsonValue>) -> JsonValue {
+    let mut map = obj.clone();
+    map.remove("op");
+    JsonValue::Object(map)
+}
+
+fn parse_table_op(obj: &serde_json::Map<String, JsonValue>) -> Result<PatchOp, String> {
+    let sheet = opt_sheet_name(obj)?;
+    let range = opt_non_empty_str(obj, "range")?.unwrap_or_default();
+    let spec = match obj.get("spec") {
+        Some(v) if v.is_object() => v.clone(),
+        Some(_) => return Err("table.spec 必须是对象".to_owned()),
+        None => strip_outer_patch_op(obj),
+    };
+    Ok(PatchOp::Table { sheet, range, spec })
+}
+
+fn parse_shape_op(obj: &serde_json::Map<String, JsonValue>) -> Result<PatchOp, String> {
+    let sheet = opt_sheet_name(obj)?;
+    let spec = match obj.get("spec") {
+        Some(v) if v.is_object() => v.clone(),
+        Some(_) => return Err("shape.spec 必须是对象".to_owned()),
+        None => strip_outer_patch_op(obj),
+    };
+    Ok(PatchOp::Shape { sheet, spec })
+}
+
+fn parse_sparkline_op(obj: &serde_json::Map<String, JsonValue>) -> Result<PatchOp, String> {
+    let sheet = opt_sheet_name(obj)?;
+    let spec = match obj.get("spec") {
+        Some(v) if v.is_object() => v.clone(),
+        Some(_) => return Err("sparkline.spec 必须是对象".to_owned()),
+        None => strip_outer_patch_op(obj),
+    };
+    Ok(PatchOp::Sparkline { sheet, spec })
+}
+
+fn parse_defined_names_op(obj: &serde_json::Map<String, JsonValue>) -> Result<PatchOp, String> {
+    let ops = if let Some(arr) = obj.get("ops").and_then(JsonValue::as_array) {
+        if arr.is_empty() || arr.len() > 200 {
+            return Err("defined_names.ops 数量需在 1..=200 之间".to_owned());
+        }
+        arr.clone()
+    } else if obj.contains_key("action") || obj.contains_key("name") {
+        vec![strip_outer_patch_op(obj)]
+    } else {
+        return Err("defined_names 缺少 ops 数组或 action/name".to_owned());
+    };
+    Ok(PatchOp::DefinedNames { ops })
+}
+
+fn parse_manage_images_op(obj: &serde_json::Map<String, JsonValue>) -> Result<PatchOp, String> {
+    let sheet = opt_sheet_name(obj)?;
+    let spec = match obj.get("spec") {
+        Some(v) if v.is_object() => v.clone(),
+        Some(_) => return Err("manage_images.spec 必须是对象".to_owned()),
+        None => strip_outer_patch_op(obj),
+    };
+    Ok(PatchOp::ManageImages { sheet, spec })
+}
+
+fn parse_sheet_protection_op(obj: &serde_json::Map<String, JsonValue>) -> Result<PatchOp, String> {
+    let sheet = opt_sheet_name(obj)?;
+    let spec = match obj.get("spec") {
+        Some(v) if v.is_object() => v.clone(),
+        Some(_) => return Err("sheet_protection.spec 必须是对象".to_owned()),
+        None => strip_outer_patch_op(obj),
+    };
+    Ok(PatchOp::SheetProtection { sheet, spec })
 }
 
 fn parse_slice_spec(val: &JsonValue) -> Result<SliceSpec, String> {

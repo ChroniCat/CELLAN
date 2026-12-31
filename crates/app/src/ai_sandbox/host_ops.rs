@@ -78,6 +78,7 @@ pub struct CommitReceipt {
     pub pending_room_tx: Option<u64>,
     pub pending_room_sheet: Option<u64>,
     pub pending_canvas_objects: bool,
+    pub pending_conditional_paste: bool,
     pub stats: HostBridgeStats,
     pub active_sheet: String,
     pub created_sheets: Vec<String>,
@@ -102,11 +103,15 @@ struct StagedCellEdit {
     cell: Option<Cell>,
     /// When `Some(id)`, this cell write references a staged `fit="embed"` `DISPIMG` asset.
     embed_image_id: Option<String>,
+    /// Optional character-level rich text runs matching `cell`'s literal text.
+    rich_runs: Option<Vec<sheetcore::richtext::RichRun>>,
     format: Option<String>,
     bold: Option<bool>,
     /// `None` = leave unchanged, `Some(None)` = clear fill, `Some(Some(rgb))` = set fill.
     fill: Option<Option<[u8; 3]>>,
     font: Option<[u8; 3]>,
+    /// Extended 24-field cell style delta (italic, underline, font family/size, alignment, borders, etc.).
+    style_ext: crate::ai_agent::style::AiStyleSpec,
 }
 
 impl StagedCellEdit {
@@ -115,28 +120,71 @@ impl StagedCellEdit {
             || self.bold.is_some()
             || self.fill.is_some()
             || self.font.is_some()
+            || !self.style_ext.is_empty()
     }
 
-    fn merge_from(&mut self, next: StagedCellEdit) {
+    fn clear_shadowed_ext(&mut self) {
+        if self.format.is_some() {
+            self.style_ext.format = None;
+        }
+        if self.bold.is_some() {
+            self.style_ext.bold = None;
+        }
+        if self.fill.is_some() {
+            self.style_ext.clear_fill = false;
+            self.style_ext.fill_rgb = None;
+        }
+        if self.font.is_some() {
+            self.style_ext.clear_font_color = false;
+            self.style_ext.font_rgb = None;
+        }
+    }
+
+    fn merge_from(&mut self, mut next: StagedCellEdit) {
+        self.clear_shadowed_ext();
+        next.clear_shadowed_ext();
         if let Some(cell) = next.cell {
             self.cell = Some(cell);
             self.embed_image_id = next.embed_image_id;
+            self.rich_runs = next.rich_runs;
         }
+        let next_ext_format = next.style_ext.format.is_some();
+        let next_ext_bold = next.style_ext.bold.is_some();
+        let next_ext_fill = next.style_ext.clear_fill || next.style_ext.fill_rgb.is_some();
+        let next_ext_font = next.style_ext.clear_font_color || next.style_ext.font_rgb.is_some();
+
+        self.style_ext.merge_from(next.style_ext);
+
         if let Some(format) = next.format {
             self.format = Some(format);
+            self.style_ext.format = None;
+        } else if next_ext_format {
+            self.format = None;
         }
         if let Some(bold) = next.bold {
             self.bold = Some(bold);
+            self.style_ext.bold = None;
+        } else if next_ext_bold {
+            self.bold = None;
         }
         if let Some(fill) = next.fill {
             self.fill = Some(fill);
+            self.style_ext.clear_fill = false;
+            self.style_ext.fill_rgb = None;
+        } else if next_ext_fill {
+            self.fill = None;
         }
         if let Some(font) = next.font {
             self.font = Some(font);
+            self.style_ext.clear_font_color = false;
+            self.style_ext.font_rgb = None;
+        } else if next_ext_font {
+            self.font = None;
         }
     }
 
     fn apply_style(&self, st: &mut sheetcore::style::CellStyle) {
+        self.style_ext.apply_with_edges(st, [true, true, true, true]);
         if let Some(fmt) = &self.format {
             st.format.clone_from(fmt);
         }
@@ -504,10 +552,11 @@ impl StagedWorkbookPatch {
     pub(crate) fn requires_room_receipt(&self) -> bool {
         !self.sheet_ops.is_empty()
             || self.pictures.values().any(|pics| !pics.is_empty())
-            || self
-                .cell_edits
-                .values()
-                .any(|edits| edits.values().any(|e| e.embed_image_id.is_some()))
+            || self.cell_edits.values().any(|edits| {
+                edits
+                    .values()
+                    .any(|e| e.embed_image_id.is_some() || e.rich_runs.is_some())
+            })
     }
 
     pub(crate) fn requested_sheet_switch(&self) -> bool {
@@ -611,6 +660,21 @@ impl StagedWorkbookPatch {
 
         // Cell batches are checked below with their actual per-cell permissions,
         // before any live tab, style, content or undo changes.
+        for (&si, edits) in &self.cell_edits {
+            if si < orig_count
+                && app
+                    .wb
+                    .sheet(si)
+                    .protection
+                    .as_ref()
+                    .is_some_and(|p| p.sheet)
+                && edits
+                    .values()
+                    .any(|e| e.style_ext.locked.is_some() || e.style_ext.hidden.is_some())
+            {
+                return Err("工作表已受保护，不能更改单元格锁定或隐藏公式属性".into());
+            }
+        }
         let has_row_heights = self.row_heights.values().any(|rows| !rows.is_empty());
         let has_col_widths = self.col_widths.values().any(|cols| !cols.is_empty());
         if (has_row_heights || has_col_widths) && app.doc.collab.room_lost {
@@ -762,6 +826,118 @@ impl StagedWorkbookPatch {
             })
     }
 
+    fn build_rich_sheet_paste(
+        sheet: &Sheet,
+        base_styles: &sheetcore::style::StyleTable,
+        styles: &mut sheetcore::style::StyleTable,
+        si: usize,
+        edits: Vec<((u32, u32), StagedCellEdit)>,
+        defer_style_intern: bool,
+    ) -> Result<
+        Option<(
+            sheetcore::tx::SheetPasteIntent,
+            crate::tx_exec::AccessRequirements,
+            (usize, u32, u32),
+        )>,
+        String,
+    > {
+        let base_style_count = base_styles.len();
+        let mut room_sim_styles = defer_style_intern.then(|| base_styles.clone());
+        let mut intent = sheetcore::tx::SheetPasteIntent::new(si);
+        let mut req = crate::tx_exec::AccessRequirements::for_sheet(si);
+        intent.writes.reserve(edits.len());
+        for ((r, c), edit) in edits {
+            let style = if edit.has_style() {
+                let sid = sheet.style_of(r, c);
+                let mut st = styles.get(sid).clone();
+                edit.apply_style(&mut st);
+                let nsid = styles
+                    .try_intern_derived(sid, st)
+                    .ok_or_else(|| "工作簿格式数量已达上限，未写入本次修改".to_owned())?;
+                if nsid == sid {
+                    None
+                } else if !defer_style_intern || usize::from(nsid) < base_style_count {
+                    Some(sheetcore::tx::PasteStyleWrite::Id(nsid))
+                } else {
+                    let resolved_st = styles.get(nsid).clone();
+                    let quote_prefix = styles.quote_of(nsid);
+                    if let Some(sim) = room_sim_styles.as_mut() {
+                        sim.try_intern_with_ext(
+                            resolved_st.clone(),
+                            sheetcore::style_theme::XfTheme::default(),
+                            None,
+                            quote_prefix,
+                        )
+                        .ok_or_else(|| "工作簿格式数量已达上限，未写入本次修改".to_owned())?;
+                    }
+                    Some(sheetcore::tx::PasteStyleWrite::Style {
+                        style: resolved_st,
+                        quote_prefix,
+                    })
+                }
+            } else {
+                None
+            };
+            let rich = match edit.rich_runs {
+                Some(runs) => sheetcore::tx::PasteRichWrite::Set(runs),
+                None if edit.cell.is_some() => sheetcore::tx::PasteRichWrite::Clear,
+                None => sheetcore::tx::PasteRichWrite::Preserve,
+            };
+            let writes_rich = matches!(rich, sheetcore::tx::PasteRichWrite::Set(_));
+            if edit.cell.is_none() && style.is_none() && !writes_rich {
+                continue;
+            }
+            if edit.cell.is_some() {
+                req.content_cells.push((r, c));
+            }
+            if style.is_some() || writes_rich {
+                req.format_cell_coords.push((r, c));
+            }
+            intent.writes.push(sheetcore::tx::PasteCellWrite {
+                row: r,
+                col: c,
+                cell: edit.cell,
+                dynamic: None,
+                style,
+                rich,
+            });
+        }
+        let Some(first) = intent.writes.first() else {
+            return Ok(None);
+        };
+        let focus = (si, first.row, first.col);
+        Ok(Some((intent, req, focus)))
+    }
+
+    fn resolve_paste_formula_sources(
+        app: &SheetApp,
+        intent: &mut sheetcore::tx::SheetPasteIntent,
+        in_room: bool,
+    ) -> Result<Option<crate::clipboard::cross_book::CrossBookPasteSession>, String> {
+        let mut sources: Option<crate::clipboard::cross_book::CrossBookPasteSession> = None;
+        for write in &mut intent.writes {
+            if let Some(formula) = write
+                .cell
+                .as_mut()
+                .and_then(|c| c.formula.as_mut())
+                .filter(|f| f.contains('[') && f.contains('!'))
+            {
+                let session = sources.get_or_insert_with(|| app.cross_book_session_for_xmlss());
+                *formula = session.normalize_input_formula(formula).into();
+            }
+        }
+        let sources = sources.filter(|s| s.has_staged_links());
+        if let Some(source) = &sources
+            && in_room
+            && source.adds_books(app.wb.links.len())
+        {
+            return Err(
+                "共享工作簿中请先通过粘贴或直接输入登记外部链接，再让 AI 写入公式。".into(),
+            );
+        }
+        Ok(sources)
+    }
+
     /// Atomically validate and commit all staged mutations onto `app` on the UI thread.
     ///
     /// Returns [`CommitReceipt`] with all `undo_ids` created under a single
@@ -779,6 +955,7 @@ impl StagedWorkbookPatch {
                 pending_room_tx: None,
                 pending_room_sheet: None,
                 pending_canvas_objects: false,
+                pending_conditional_paste: false,
                 stats: self.stats,
                 active_sheet,
                 created_sheets: Vec::new(),
@@ -797,6 +974,8 @@ impl StagedWorkbookPatch {
         let mut image_sheets = BTreeSet::new();
         let mut styles = app.wb.styles.clone();
         let mut batches = Vec::new();
+        let mut rich_pastes = Vec::new();
+        let in_room = app.net.is_some() || app.doc.collab.room_lost;
         for (si, edits) in self.cell_edits {
             for id in edits.values().filter_map(|edit| edit.embed_image_id.as_ref()) {
                 let asset = self.cell_images.get(id).ok_or("单元格图片数据缺失，已取消本次操作")?;
@@ -806,10 +985,194 @@ impl StagedWorkbookPatch {
                 image_sheets.insert(si);
                 images.entry(id.clone()).or_insert_with(|| asset.clone());
             }
-            if let Some(batch) = Self::prepare_cell_edits_batch(
-                app, planned_tabs.as_ref(), &mut styles, si, edits.into_iter().collect(), "AI Python 脚本写入",
-            )? {
-                batches.push(batch);
+            let has_rich = edits.values().any(|edit| edit.rich_runs.is_some());
+            if !has_rich {
+                if let Some(batch) = Self::prepare_cell_edits_batch(
+                    app, planned_tabs.as_ref(), &mut styles, si, edits.into_iter().collect(), "AI Python 脚本写入",
+                )? {
+                    batches.push(batch);
+                }
+            } else {
+                let (embed_edits, rich_edits): (Vec<_>, Vec<_>) = edits
+                    .into_iter()
+                    .partition(|(_, edit)| edit.embed_image_id.is_some());
+                if !embed_edits.is_empty()
+                    && let Some(batch) = Self::prepare_cell_edits_batch(
+                        app,
+                        planned_tabs.as_ref(),
+                        &mut styles,
+                        si,
+                        embed_edits,
+                        "AI Python 脚本写入",
+                    )?
+                {
+                    batches.push(batch);
+                }
+                if !rich_edits.is_empty() {
+                    let (paste_opt, sheet_protected) = {
+                        let sheet = app
+                            .wb
+                            .sheets
+                            .get(si)
+                            .or_else(|| planned_tabs.as_ref().and_then(|wb| wb.sheets.get(si)))
+                            .ok_or_else(|| "写入目标工作表不存在".to_owned())?;
+                        (
+                            Self::build_rich_sheet_paste(
+                                sheet,
+                                &app.wb.styles,
+                                &mut styles,
+                                si,
+                                rich_edits,
+                                in_room,
+                            )?,
+                            sheet.protection.is_some(),
+                        )
+                    };
+                    if let Some((intent, req, focus)) = paste_opt {
+                        if let Err(msg) = crate::doc_io::xls_bounds_guard::check_sheet_paste(
+                            &app.wb,
+                            &intent,
+                            "AI Python 脚本写入",
+                        ) {
+                            return Err(msg);
+                        }
+                        if si < app.wb.sheets.len() {
+                            app.preflight_access(&req, "AI Python 脚本写入").map_err(|e| match e {
+                                sheetcore::tx::TxError::CollabRejected
+                                | sheetcore::tx::TxError::WriteBlocked
+                                    if !app.status.is_empty() =>
+                                {
+                                    app.status.clone()
+                                }
+                                other => other.message().to_owned(),
+                            })?;
+                        } else {
+                            if in_room || sheet_protected {
+                                return Err("写入目标工作表不存在".into());
+                            }
+                            if !app.write_preflight_on(app.sheet_idx, &[], "AI Python 脚本写入") {
+                                return Err(if app.status.is_empty() {
+                                    "当前状态不允许写入工作簿".into()
+                                } else {
+                                    app.status.clone()
+                                });
+                            }
+                        }
+                        rich_pastes.push((intent, req, focus));
+                    }
+                }
+            }
+        }
+        if !rich_pastes.is_empty() && in_room {
+            let has_other_writes = rich_pastes.len() != 1
+                || !batches.is_empty()
+                || !image_sheets.is_empty()
+                || !self.sheet_ops.is_empty()
+                || self.pictures.values().any(|pics| !pics.is_empty())
+                || self.row_heights.values().any(|rows| !rows.is_empty())
+                || self.col_widths.values().any(|cols| !cols.is_empty());
+            if has_other_writes {
+                return Err(
+                    "协作模式下请按工作表单独写入富文本单元格，图片、行高列宽和工作表操作请分开执行。本次未写入。"
+                        .into(),
+                );
+            }
+            let (mut intent, req, focus) = rich_pastes.pop().unwrap();
+            if intent.sheet != app.sheet_idx {
+                return Err(
+                    "协作模式下请先切换到目标工作表再写入富文本单元格，本次未写入。".into(),
+                );
+            }
+            let sources = Self::resolve_paste_formula_sources(app, &mut intent, true)?;
+            let queued_before = app.last_forward_paste_tx();
+            match app.execute_sheet_paste_with_sources(
+                intent,
+                &req,
+                "AI Python 脚本写入",
+                focus,
+                sources,
+            ) {
+                Ok(crate::tx_exec::ValuesBatchOutcome::QueuedInRoom) => {
+                    let pending_room_tx = app
+                        .last_forward_paste_tx()
+                        .filter(|&id| Some(id) != queued_before);
+                    let pending_room_sheet = pending_room_tx
+                        .and_then(|_| self.final_active_sheet.map(|si| app.wb.sheet(si).identity));
+                    if pending_room_tx.is_none()
+                        && let Some(si) = self.final_active_sheet
+                        && !app.switch_sheet_view(si)
+                    {
+                        return Err("无法切换目标工作表，已保留当前视图".into());
+                    }
+                    return Ok(CommitReceipt {
+                        undo_ids: Vec::new(),
+                        pending_room_tx,
+                        pending_room_sheet,
+                        pending_canvas_objects: false,
+                        pending_conditional_paste: pending_room_tx.is_some(),
+                        stats: self.stats,
+                        active_sheet: app.wb.sheet(app.sheet_idx).name.clone(),
+                        created_sheets: Vec::new(),
+                        renamed_sheets: Vec::new(),
+                        exported_files: self.exported_files,
+                        output_root: self.output_root,
+                        mutated_workbook: false,
+                    });
+                }
+                Ok(crate::tx_exec::ValuesBatchOutcome::NoOp) => {
+                    if let Some(si) = self.final_active_sheet
+                        && !app.switch_sheet_view(si)
+                    {
+                        return Err("无法切换目标工作表，已保留当前视图".into());
+                    }
+                    return Ok(CommitReceipt {
+                        undo_ids: Vec::new(),
+                        pending_room_tx: None,
+                        pending_room_sheet: None,
+                        pending_canvas_objects: false,
+                        pending_conditional_paste: false,
+                        stats: self.stats,
+                        active_sheet: app.wb.sheet(app.sheet_idx).name.clone(),
+                        created_sheets: Vec::new(),
+                        renamed_sheets: Vec::new(),
+                        exported_files: self.exported_files,
+                        output_root: self.output_root,
+                        mutated_workbook: false,
+                    });
+                }
+                Ok(crate::tx_exec::ValuesBatchOutcome::Committed(outcome)) => {
+                    if let Some(si) = self.final_active_sheet
+                        && !app.switch_sheet_view(si)
+                    {
+                        return Err("无法切换目标工作表，已保留当前视图".into());
+                    }
+                    return Ok(CommitReceipt {
+                        undo_ids: (outcome.entry_id > 0)
+                            .then_some(outcome.entry_id)
+                            .into_iter()
+                            .collect(),
+                        pending_room_tx: None,
+                        pending_room_sheet: None,
+                        pending_canvas_objects: false,
+                        pending_conditional_paste: false,
+                        stats: self.stats,
+                        active_sheet: app.wb.sheet(app.sheet_idx).name.clone(),
+                        created_sheets: Vec::new(),
+                        renamed_sheets: Vec::new(),
+                        exported_files: self.exported_files,
+                        output_root: self.output_root,
+                        mutated_workbook: outcome.entry_id > 0,
+                    });
+                }
+                Err(
+                    sheetcore::tx::TxError::CollabRejected
+                    | sheetcore::tx::TxError::WriteBlocked,
+                ) if !app.status.is_empty() => {
+                    return Err(app.status.clone());
+                }
+                Err(err) => {
+                    return Err(err.message().to_owned());
+                }
             }
         }
         if let Some(&destination) = image_sheets.first()
@@ -839,6 +1202,7 @@ impl StagedWorkbookPatch {
                 pending_room_tx,
                 pending_room_sheet,
                 pending_canvas_objects: false,
+                pending_conditional_paste: false,
                 stats: self.stats,
                 active_sheet: app.wb.sheet(app.sheet_idx).name.clone(),
                 created_sheets: Vec::new(),
@@ -912,6 +1276,7 @@ impl StagedWorkbookPatch {
                 pending_room_tx,
                 pending_room_sheet: None,
                 pending_canvas_objects: false,
+                pending_conditional_paste: false,
                 stats: self.stats,
                 active_sheet,
                 created_sheets,
@@ -958,6 +1323,7 @@ impl StagedWorkbookPatch {
                 pending_room_tx: Some(tx_id),
                 pending_room_sheet,
                 pending_canvas_objects: true,
+                pending_conditional_paste: false,
                 stats: self.stats,
                 active_sheet: app.wb.sheet(app.sheet_idx).name.clone(),
                 created_sheets: Vec::new(),
@@ -1039,6 +1405,35 @@ impl StagedWorkbookPatch {
                 }
             } else {
                 mutated |= app.commit_sandbox_image_batches(batches, images)?;
+            }
+            for (mut intent, req, focus) in rich_pastes {
+                let sources = Self::resolve_paste_formula_sources(app, &mut intent, false)?;
+                match app.execute_sheet_paste_with_sources(
+                    intent,
+                    &req,
+                    "AI Python 脚本写入",
+                    focus,
+                    sources,
+                ) {
+                    Ok(crate::tx_exec::ValuesBatchOutcome::Committed(outcome)) => {
+                        if outcome.entry_id > 0 {
+                            mutated = true;
+                        }
+                    }
+                    Ok(crate::tx_exec::ValuesBatchOutcome::NoOp) => {}
+                    Ok(crate::tx_exec::ValuesBatchOutcome::QueuedInRoom) => {
+                        return Err("协作模式下富文本写入需要单独提交".into());
+                    }
+                    Err(
+                        sheetcore::tx::TxError::CollabRejected
+                        | sheetcore::tx::TxError::WriteBlocked,
+                    ) if !app.status.is_empty() => {
+                        return Err(app.status.clone());
+                    }
+                    Err(err) => {
+                        return Err(err.message().to_owned());
+                    }
+                }
             }
 
             Ok((created_sheets, renamed_sheets, mutated))
@@ -1202,6 +1597,7 @@ impl StagedWorkbookPatch {
             pending_room_tx: None,
             pending_room_sheet: None,
             pending_canvas_objects: false,
+            pending_conditional_paste: false,
             stats: self.stats,
             active_sheet,
             created_sheets,
@@ -1625,10 +2021,11 @@ impl WorkbookBridge {
         match val {
             None | Some(JsonValue::Null) => Ok(None),
             Some(JsonValue::String(s)) => {
-                if allow_clear && s.trim().is_empty() {
+                let trimmed = s.trim();
+                if allow_clear && (trimmed.is_empty() || trimmed.eq_ignore_ascii_case("none")) {
                     return Ok(Some(None));
                 }
-                parse_hex_rgb(s)
+                parse_hex_rgb(trimmed)
                     .map(|rgb| Some(Some(rgb)))
                     .ok_or_else(|| {
                         HostResponse::value_error(format!(
@@ -1640,6 +2037,125 @@ impl WorkbookBridge {
                 "{field} must be a #RRGGBB string or None"
             ))),
         }
+    }
+
+    fn parse_optional_font_hex(
+        val: Option<&JsonValue>,
+    ) -> Result<(bool, Option<[u8; 3]>), HostResponse> {
+        match val {
+            None | Some(JsonValue::Null) => Ok((false, None)),
+            Some(JsonValue::String(s)) => {
+                let trimmed = s.trim();
+                if trimmed.is_empty()
+                    || trimmed.eq_ignore_ascii_case("auto")
+                    || trimmed.eq_ignore_ascii_case("default")
+                {
+                    return Ok((true, None));
+                }
+                parse_hex_rgb(trimmed)
+                    .map(|rgb| (false, Some(rgb)))
+                    .ok_or_else(|| {
+                        HostResponse::value_error(
+                            "font_hex must be a #RRGGBB hex color string or 'auto'",
+                        )
+                    })
+            }
+            Some(_) => Err(HostResponse::type_error(
+                "font_hex must be a #RRGGBB string or None",
+            )),
+        }
+    }
+
+    fn normalize_host_format(raw: Option<String>) -> Option<String> {
+        raw.map(|s| {
+            if s.trim().is_empty() || s.trim().eq_ignore_ascii_case("general") {
+                String::new()
+            } else {
+                s
+            }
+        })
+    }
+
+    fn parse_host_extended_style<'a>(
+        entries: impl Iterator<Item = (&'a String, &'a JsonValue)>,
+    ) -> Result<crate::ai_agent::style::AiStyleSpec, HostResponse> {
+        const EXT_STYLE_KEYS: &[&str] = &[
+            "font",
+            "font_family",
+            "font_name",
+            "size",
+            "font_size",
+            "italic",
+            "underline",
+            "double_underline",
+            "accounting_underline",
+            "strikethrough",
+            "vert_align",
+            "rotation",
+            "text_rotation",
+            "vertical_text",
+            "fill_rgb",
+            "fill_pattern",
+            "font_rgb",
+            "halign",
+            "valign",
+            "wrap",
+            "wrap_text",
+            "shrink_to_fit",
+            "indent",
+            "borders",
+            "border_style",
+            "border_color",
+            "border_color_hex",
+            "border_hex",
+            "border_left",
+            "border_right",
+            "border_top",
+            "border_bottom",
+            "diagonal",
+            "locked",
+            "hidden",
+        ];
+        let mut filtered = serde_json::Map::new();
+        for (k, v) in entries {
+            if k == "style" {
+                match v {
+                    JsonValue::Null => continue,
+                    JsonValue::Object(nested) => {
+                        let mut clean_nested = serde_json::Map::new();
+                        for (nk, nv) in nested {
+                            if nv.is_null()
+                                && matches!(
+                                    nk.as_str(),
+                                    "fill_hex" | "fill_rgb" | "fill_pattern" | "diagonal"
+                                )
+                            {
+                                continue;
+                            }
+                            clean_nested.insert(nk.clone(), nv.clone());
+                        }
+                        filtered.insert("style".to_owned(), JsonValue::Object(clean_nested));
+                    }
+                    _ => {
+                        return Err(HostResponse::type_error("style must be a dict or None"));
+                    }
+                }
+                continue;
+            }
+            if !EXT_STYLE_KEYS.contains(&k.as_str()) {
+                continue;
+            }
+            // In Python host calls, `None` means "leave unchanged" rather than clearing.
+            if v.is_null() {
+                continue;
+            }
+            filtered.insert(k.clone(), v.clone());
+        }
+        if filtered.is_empty() {
+            return Ok(crate::ai_agent::style::AiStyleSpec::default());
+        }
+        crate::ai_agent::style::AiStyleSpec::parse_fields(&JsonValue::Object(filtered))
+            .map_err(HostResponse::value_error)
     }
 
     fn apply_staged_cell(&mut self, si: usize, r: u32, c: u32, edit: StagedCellEdit) {
@@ -1656,6 +2172,11 @@ impl WorkbookBridge {
             edit.apply_style(&mut st);
             let nsid = self.working_wb.styles.intern_derived(sid, st);
             self.working_wb.sheet_mut(si).set_style(r, c, nsid);
+        }
+        if let Some(ref runs) = edit.rich_runs {
+            self.working_wb.sheets[si].rich.insert((r, c), runs.clone());
+        } else if edit.cell.is_some() {
+            self.working_wb.sheets[si].rich.remove(&(r, c));
         }
         self.cell_edits
             .entry(si)
@@ -2046,7 +2567,7 @@ impl WorkbookBridge {
             Err(e) => return e,
         };
         let format = match Self::parse_optional_str_param(req, 5, "format") {
-            Ok(s) => s,
+            Ok(s) => Self::normalize_host_format(s),
             Err(e) => return e,
         };
         let bold = match Self::parse_optional_bool_param(req, 6, "bold") {
@@ -2057,36 +2578,84 @@ impl WorkbookBridge {
             Ok(f) => f,
             Err(e) => return e,
         };
-        let font = match Self::parse_optional_hex_rgb(req.param(8, "font_hex"), "font_hex", false) {
-            Ok(f) => f.flatten(),
+        let (clear_font_color, font) =
+            match Self::parse_optional_font_hex(req.param(8, "font_hex")) {
+                Ok(f) => f,
+                Err(e) => return e,
+            };
+        let mut style_ext = match Self::parse_host_extended_style(req.kwargs.iter()) {
+            Ok(s) => s,
             Err(e) => return e,
         };
+        if clear_font_color {
+            style_ext.clear_font_color = true;
+            style_ext.font_rgb = None;
+        }
 
         let val_param = req.param(2, "value");
-        let has_style = format.is_some() || bold.is_some() || fill.is_some() || font.is_some();
-        let cell = match formula {
-            Some(f) => Some(Cell {
-                value: Value::Empty,
-                formula: Some(f.into()),
-            }),
-            None => match val_param {
-                Some(JsonValue::Null) if has_style => None,
-                Some(v) => Some(Cell {
-                    value: json_to_cell_value(v),
+        let rich_val = req
+            .kwargs
+            .get("rich_runs")
+            .filter(|v| !v.is_null())
+            .or_else(|| req.kwargs.get("runs").filter(|v| !v.is_null()));
+        let has_style = format.is_some()
+            || bold.is_some()
+            || fill.is_some()
+            || font.is_some()
+            || !style_ext.is_empty();
+        let (cell, rich_runs) = if let Some(rv) = rich_val {
+            if formula.is_some() {
+                return HostResponse::value_error("rich_runs cannot be combined with formula");
+            }
+            let runs = match crate::ai_agent::style::parse_rich_runs_json(rv) {
+                Ok(r) => r,
+                Err(e) => return HostResponse::value_error(e),
+            };
+            let concat = sheetcore::richtext::runs_text(&runs);
+            if let Some(v) = val_param
+                && !v.is_null()
+                && v.as_str() != Some(concat.as_str())
+            {
+                return HostResponse::value_error(
+                    "rich_runs concatenated text does not match value",
+                );
+            }
+            (
+                Some(Cell {
+                    value: Value::Text(concat.into()),
                     formula: None,
                 }),
-                None => None,
-            },
+                Some(runs),
+            )
+        } else {
+            let cell = match formula {
+                Some(f) => Some(Cell {
+                    value: Value::Empty,
+                    formula: Some(f.into()),
+                }),
+                None => match val_param {
+                    Some(JsonValue::Null) if has_style => None,
+                    Some(v) => Some(Cell {
+                        value: json_to_cell_value(v),
+                        formula: None,
+                    }),
+                    None => None,
+                },
+            };
+            (cell, None)
         };
 
-        let edit = StagedCellEdit {
+        let mut edit = StagedCellEdit {
             cell,
             embed_image_id: None,
+            rich_runs,
             format,
             bold,
             fill,
             font,
+            style_ext,
         };
+        edit.clear_shadowed_ext();
         if edit.cell.is_none() && !edit.has_style() {
             return HostResponse::ok_none();
         }
@@ -2179,7 +2748,7 @@ impl WorkbookBridge {
             };
             let format = match obj.get("format") {
                 None | Some(JsonValue::Null) => None,
-                Some(JsonValue::String(s)) => Some(s.clone()),
+                Some(JsonValue::String(s)) => Self::normalize_host_format(Some(s.clone())),
                 Some(_) => {
                     return HostResponse::type_error(format!(
                         "edits[{idx}].format must be a string"
@@ -2199,28 +2768,75 @@ impl WorkbookBridge {
                 Ok(f) => f,
                 Err(e) => return e,
             };
-            let font = match Self::parse_optional_hex_rgb(obj.get("font_hex"), "font_hex", false) {
-                Ok(f) => f.flatten(),
+            let (clear_font_color, font) = match Self::parse_optional_font_hex(obj.get("font_hex"))
+            {
+                Ok(f) => f,
                 Err(e) => return e,
             };
-            let cell = match formula {
-                Some(f) => Some(Cell {
-                    value: Value::Empty,
-                    formula: Some(f.into()),
-                }),
-                None => obj.get("value").map(|v| Cell {
-                    value: json_to_cell_value(v),
-                    formula: None,
-                }),
+            let mut style_ext = match Self::parse_host_extended_style(obj.iter()) {
+                Ok(s) => s,
+                Err(e) => return e,
             };
-            let edit = StagedCellEdit {
+            if clear_font_color {
+                style_ext.clear_font_color = true;
+                style_ext.font_rgb = None;
+            }
+            let rich_val = obj
+                .get("rich_runs")
+                .filter(|v| !v.is_null())
+                .or_else(|| obj.get("runs").filter(|v| !v.is_null()));
+            let (cell, rich_runs) = if let Some(rv) = rich_val {
+                if formula.is_some() {
+                    return HostResponse::value_error(format!(
+                        "edits[{idx}]: rich_runs cannot be combined with formula"
+                    ));
+                }
+                let runs = match crate::ai_agent::style::parse_rich_runs_json(rv) {
+                    Ok(r) => r,
+                    Err(e) => {
+                        return HostResponse::value_error(format!("edits[{idx}].rich_runs: {e}"));
+                    }
+                };
+                let concat = sheetcore::richtext::runs_text(&runs);
+                if let Some(v) = obj.get("value")
+                    && !v.is_null()
+                    && v.as_str() != Some(concat.as_str())
+                {
+                    return HostResponse::value_error(format!(
+                        "edits[{idx}]: rich_runs concatenated text does not match value"
+                    ));
+                }
+                (
+                    Some(Cell {
+                        value: Value::Text(concat.into()),
+                        formula: None,
+                    }),
+                    Some(runs),
+                )
+            } else {
+                let cell = match formula {
+                    Some(f) => Some(Cell {
+                        value: Value::Empty,
+                        formula: Some(f.into()),
+                    }),
+                    None => obj.get("value").map(|v| Cell {
+                        value: json_to_cell_value(v),
+                        formula: None,
+                    }),
+                };
+                (cell, None)
+            };
+            let mut edit = StagedCellEdit {
                 cell,
                 embed_image_id: None,
+                rich_runs,
                 format,
                 bold,
                 fill,
                 font,
+                style_ext,
             };
+            edit.clear_shadowed_ext();
             if edit.cell.is_some() || edit.has_style() {
                 parsed.push((si, r, c, edit));
             }

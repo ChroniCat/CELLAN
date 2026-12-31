@@ -494,20 +494,43 @@ pub enum ReadQuery {
     InspectSheet {
         sheet: Option<String>,
         range: Option<String>,
+        #[serde(default)]
+        include_styles: bool,
+        #[serde(default)]
+        include_rich: bool,
+        #[serde(default)]
+        include_meta: bool,
+    },
+    InspectSheetObjects {
+        sheet: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        kinds: Option<Vec<String>>,
     },
     ProfileColumns {
         sheet: Option<String>,
         range: String,
         exact: bool,
         header: bool,
+        #[serde(default)]
+        skip_hidden: bool,
     },
     SearchCells {
         query: String,
         sheet: Option<String>,
+        #[serde(default)]
+        skip_hidden: bool,
+        #[serde(default)]
+        match_case: bool,
+        #[serde(default)]
+        whole_cell: bool,
+        #[serde(default)]
+        offset: usize,
     },
     EvalPreview {
         formula: String,
         sheet: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        at_cell: Option<String>,
     },
     InspectComments {
         sheet: Option<String>,

@@ -38,12 +38,12 @@ pub mod tools;
 pub mod traits;
 
 pub use patch::{
-    BorderPreset, CellCoord, CellInputValue, CellPatch, CellRect, ChartOpSpec,
+    BorderPreset, BorderSidePatch, CellCoord, CellInputValue, CellPatch, CellRect, ChartOpSpec,
     CollabDeliveryStatus, CommentActionKind, CommentPatchOp, ConditionalFormatSpec, DataOpKind,
-    FilterCompareOp, FilterOpSpec, HorizontalAlign, ImageFitMode, ImageInsertSpec,
-    PatchCommitReceipt, PatchCommitStats, PatchDiffEntry, PatchOp, PatchPreview, PendingRoomTxKind,
-    PivotOpSpec, SheetOpKind, SheetPatchPreview, StructureOpKind, StylePatch, ValidationSpec,
-    WorkbookPatch,
+    DiagonalBorderPatch, FillPatternPatch, FilterCompareOp, FilterOpSpec, HorizontalAlign,
+    ImageFitMode, ImageInsertSpec, PatchCommitReceipt, PatchCommitStats, PatchDiffEntry, PatchOp,
+    PatchPreview, PendingRoomTxKind, PivotOpSpec, RichRunPatch, SheetOpKind, SheetPatchPreview,
+    StructureOpKind, StylePatch, ValidationSpec, VerticalAlign, WorkbookPatch,
 };
 pub use protocol::{
     AgentItem, ApprovalDecision, ApprovalId, ApprovalPolicy, ApprovalRequest, ApprovalRule,

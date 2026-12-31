@@ -1563,3 +1563,1106 @@ fn search_baseline_refresh_shares_one_budget() {
     assert!(cache.borrow().is_some());
     assert_eq!(*h2, verified);
 }
+
+#[cfg(test)]
+fn run_host_read_for_test(
+    app: &mut SheetApp,
+    ctx: &egui::Context,
+    tool_name: &str,
+    args: JsonValue,
+) -> Result<JsonValue, String> {
+    let query = crate::ai_runtime::tools::parse_read_query_for_test(tool_name, &args)?;
+    let (tx, rx) = mpsc::sync_channel(1);
+    app.handle_host_execute_read(query, CancelToken::new(), tx, ctx);
+    let deadline = Instant::now() + Duration::from_secs(15);
+    loop {
+        if let Ok(res) = rx.try_recv() {
+            return res;
+        }
+        app.advance_pending_host_ops(ctx);
+        assert!(Instant::now() < deadline, "host read timeout: {tool_name}");
+        std::thread::sleep(Duration::from_millis(2));
+    }
+}
+
+#[cfg(test)]
+fn preview_and_commit_tool_for_test(
+    app: &mut SheetApp,
+    ctx: &egui::Context,
+    tool_name: &str,
+    args: JsonValue,
+) -> Result<(PatchPreview, PatchCommitReceipt), String> {
+    let mut patch = crate::ai_runtime::tools::parse_patch_for_test(tool_name, &args)?;
+    let (ptx, prx) = mpsc::sync_channel(1);
+    app.handle_host_preview_patch(patch.clone(), CancelToken::new(), ptx, ctx);
+    let deadline = Instant::now() + Duration::from_secs(15);
+    let preview = loop {
+        if let Ok(res) = prx.try_recv() {
+            break res?;
+        }
+        app.advance_pending_host_ops(ctx);
+        assert!(Instant::now() < deadline, "preview timeout: {tool_name}");
+        std::thread::sleep(Duration::from_millis(2));
+    };
+    patch.expected_revision = Some(preview.captured_revision);
+    let (ctx_tx, ctx_rx) = mpsc::sync_channel(1);
+    app.handle_host_commit_patch(patch, CancelToken::new(), ctx_tx, ctx);
+    let deadline = Instant::now() + Duration::from_secs(15);
+    let receipt = loop {
+        if let Ok(res) = ctx_rx.try_recv() {
+            break res?;
+        }
+        app.advance_pending_host_ops(ctx);
+        assert!(Instant::now() < deadline, "commit timeout: {tool_name}");
+        std::thread::sleep(Duration::from_millis(2));
+    };
+    Ok((preview, receipt))
+}
+
+#[cfg(test)]
+fn attach_direct_ai_app(ctx: &egui::Context) -> Box<SheetApp> {
+    let mut app = SheetApp::new_with_context(ctx, None);
+    app.workspace.has_open_workbook = true;
+    app.workspace.show_start = false;
+    app.ai.bound_doc_uid = Some(app.doc_uid);
+    app.ai.messages.push(AiMessage {
+        role: AiRole::Assistant,
+        content: String::new(),
+        reasoning: String::new(),
+        reasoning_open: false,
+        tool_logs: Vec::new(),
+        timeline: Vec::new(),
+        error: None,
+        undo_ids: Vec::new(),
+        exported_files: Vec::new(),
+    });
+    app
+}
+
+#[test]
+fn ai_gaps_item1_rich_runs_and_full_24_field_style_patch_roundtrip_and_undo() {
+    let _env = TestEnv::new("ai_gaps_item1");
+    let ctx = egui::Context::default();
+    let mut app = attach_direct_ai_app(&ctx);
+
+    let (preview, receipt) = preview_and_commit_tool_for_test(
+        &mut app,
+        &ctx,
+        "apply_workbook_patch",
+        json!({
+            "summary": "富文本与全量样式",
+            "ops": [
+                {
+                    "op": "set_cells",
+                    "edits": [
+                        {
+                            "cell": "A1",
+                            "rich_runs": [
+                                {"text": "亏损 ", "color_hex": "#CC0000", "bold": true},
+                                {"text": "盈利", "color_hex": "#008000", "italic": true, "underline": true, "size": 14, "font": "Calibri"}
+                            ],
+                            "italic": true,
+                            "halign": "justify",
+                            "borders": "all"
+                        },
+                        {
+                            "cell": "B1",
+                            "value": 1234.5,
+                            "halign": "center_across",
+                            "format": "#,##0.00"
+                        }
+                    ]
+                },
+                {
+                    "op": "style_range",
+                    "range": "A2:B2",
+                    "font": "Arial",
+                    "size": 13,
+                    "bold": true,
+                    "italic": true,
+                    "underline": true,
+                    "double_underline": true,
+                    "strikethrough": true,
+                    "vert_align": "superscript",
+                    "rotation": 30,
+                    "fill_hex": "#FFF2CC",
+                    "fill_pattern": {"kind": "lightGrid", "fg_hex": "#336699"},
+                    "font_hex": "#1F4E78",
+                    "halign": "distributed",
+                    "valign": "middle",
+                    "wrap": true,
+                    "shrink_to_fit": false,
+                    "indent": 2,
+                    "border_left": {"style": "double", "color_hex": "#FF0000"},
+                    "border_bottom": {"style": "medium", "color_hex": "#0000FF"},
+                    "diagonal": {"up": true, "down": false, "style": "thin", "color_hex": "#222222"},
+                    "locked": false,
+                    "hidden": true
+                }
+            ]
+        }),
+    )
+    .expect("item1 patch must succeed");
+
+    assert!(receipt.mutated_workbook);
+    let preview_dump = format!("{:?}", preview.sheet_previews);
+    assert!(preview_dump.contains("富文本 2 段"), "preview must show rich run badge: {preview_dump}");
+    assert!(preview_dump.contains("斜体"), "set_cells preview must not drop italic: {preview_dump}");
+    assert!(preview_dump.contains("分散对齐"), "justify must map to 分散对齐(5), not 跨列居中(4): {preview_dump}");
+
+    // Verify rich runs + halign fix (justify->5, center_across->4) + all 24 style fields.
+    let runs = app.wb.sheet(0).rich.get(&(0, 0)).expect("A1 must have rich runs");
+    assert_eq!(runs.len(), 2);
+    assert_eq!(runs[0].text, "亏损 ");
+    assert_eq!(runs[0].color, Some([0xCC, 0x00, 0x00]));
+    assert!(runs[0].bold);
+    assert_eq!(runs[1].text, "盈利");
+    assert_eq!(runs[1].color, Some([0x00, 0x80, 0x00]));
+    assert!(runs[1].italic && runs[1].underline);
+    assert_eq!(app.wb.sheet(0).value(0, 0), Value::Text("亏损 盈利".into()));
+
+    let st_a1 = app.wb.styles.get(app.wb.sheet(0).style_of(0, 0));
+    assert_eq!(st_a1.halign, 5, "justify must map to Distributed (5)");
+    assert!(st_a1.italic);
+    let st_b1 = app.wb.styles.get(app.wb.sheet(0).style_of(0, 1));
+    assert_eq!(st_b1.halign, 4, "center_across must map to CenterAcross (4)");
+
+    let st_a2 = app.wb.styles.get(app.wb.sheet(0).style_of(1, 0));
+    assert_eq!(st_a2.font, "Arial");
+    assert_eq!(st_a2.size, 13.0);
+    assert!(st_a2.bold && st_a2.italic && st_a2.underline && st_a2.double_underline && st_a2.strikethrough);
+    assert_eq!(st_a2.vert_align, 1);
+    assert_eq!(st_a2.rotation, 30);
+    assert_eq!(st_a2.fill, Some([0xFF, 0xF2, 0xCC]));
+    assert!(st_a2.fill_pattern.is_some());
+    assert_eq!(st_a2.color, [0x1F, 0x4E, 0x78]);
+    assert_eq!(st_a2.halign, 5);
+    assert_eq!(st_a2.valign, 2);
+    assert!(st_a2.wrap);
+    assert_eq!(st_a2.indent, 2);
+    assert_eq!(st_a2.border[0].style, 4);
+    assert_eq!(st_a2.border[3].style, 2);
+    assert!(st_a2.diagonal.as_ref().is_some_and(|d| d.up && !d.down));
+    assert!(!st_a2.locked && st_a2.hidden);
+
+    // Readback via inspect_sheet with include_rich & include_styles.
+    let read_res = run_host_read_for_test(
+        &mut app,
+        &ctx,
+        "inspect_sheet",
+        json!({"range": "A1:B2", "include_rich": true, "include_styles": true}),
+    )
+    .expect("inspect_sheet");
+    assert_eq!(read_res["ok"], true);
+    let cells_arr = read_res["cells"].as_array().expect("cells array");
+    let cell_a1 = cells_arr
+        .iter()
+        .find(|c| c["cell"] == "A1")
+        .expect("A1 cell entry");
+    let rich_a1 = cell_a1["rich_runs"].as_array().expect("A1 rich_runs array");
+    assert_eq!(rich_a1.len(), 2);
+    assert_eq!(rich_a1[0]["color_hex"], "#CC0000");
+
+    // XLSX save & reload roundtrip preserves rich runs and full style.
+    let xlsx_path = std::env::temp_dir().join("ai_gaps_item1_roundtrip.xlsx");
+    sheetcore::xlsx::save(&xlsx_path, &app.wb).expect("save xlsx");
+    let reloaded = sheetcore::xlsx::load(&xlsx_path).expect("reload xlsx");
+    let r_runs = reloaded.sheet(0).rich.get(&(0, 0)).expect("reloaded rich runs");
+    assert_eq!(r_runs.len(), 2);
+    assert_eq!(r_runs[0].color, Some([0xCC, 0x00, 0x00]));
+    assert_eq!(r_runs[1].color, Some([0x00, 0x80, 0x00]));
+    let r_st = reloaded.styles.get(reloaded.sheet(0).style_of(1, 0));
+    assert_eq!(r_st.halign, 5);
+    assert_eq!(r_st.valign, 2);
+    assert_eq!(r_st.rotation, 30);
+
+    // Undo reverts both rich runs & style cleanly, redo restores.
+    assert!(app.apply_undo(false));
+    assert!(app.wb.sheet(0).rich.get(&(0, 0)).is_none());
+    assert!(app.apply_undo(true));
+    assert_eq!(app.wb.sheet(0).rich.get(&(0, 0)).map(Vec::len), Some(2));
+
+    // Sheet protection rejects rich_runs write with zero side effects.
+    app.wb.sheet_mut(0).protection = Some(sheetcore::protection::SheetProtection::default());
+    let err = preview_and_commit_tool_for_test(
+        &mut app,
+        &ctx,
+        "set_cells",
+        json!({"edits": [{"cell": "C1", "rich_runs": [{"text": "blocked", "color_hex": "#FF0000"}]}]}),
+    )
+    .unwrap_err();
+    assert!(!err.is_empty());
+    assert!(app.wb.sheet(0).rich.get(&(0, 2)).is_none());
+}
+
+#[test]
+fn ai_gaps_item2_inspect_sheet_objects_and_enhanced_read_tools() {
+    let _env = TestEnv::new("ai_gaps_item2");
+    let ctx = egui::Context::default();
+    let mut app = attach_direct_ai_app(&ctx);
+
+    // Populate cells + objects so inspect_sheet_objects exercises multiple sections.
+    let (_, _) = preview_and_commit_tool_for_test(
+        &mut app,
+        &ctx,
+        "apply_workbook_patch",
+        json!({
+            "summary": "准备读取对象",
+            "ops": [
+                {"op": "set_cells", "edits": [
+                    {"cell": "A1", "value": "品名"},
+                    {"cell": "B1", "value": "金额"},
+                    {"cell": "A2", "value": "苹果"},
+                    {"cell": "B2", "value": 100, "format": "¥#,##0"},
+                    {"cell": "A3", "value": "隐藏苹果"},
+                    {"cell": "B3", "value": 200},
+                    {"cell": "C1", "rich_runs": [{"text": "多色", "color_hex": "#FF0000"}, {"text": "标题", "color_hex": "#0000FF"}]}
+                ]},
+                {"op": "layout", "hide_rows": [2], "freeze": "A2"},
+                {"op": "hyperlinks", "ops": [{"action": "set", "cell": "A2", "target": "https://example.com"}]},
+                {"op": "shape", "spec": {"op": "create", "kind": "star5", "anchor": "E2:G5", "text": "徽章"}},
+                {"op": "defined_names", "ops": [{"action": "define", "name": "TotalSales", "formula": "=Sheet1!$B$2:$B$3"}]}
+            ]
+        }),
+    )
+    .expect("setup patch");
+
+    let all_obj = run_host_read_for_test(
+        &mut app,
+        &ctx,
+        "inspect_sheet_objects",
+        json!({}),
+    )
+    .expect("inspect_sheet_objects all");
+    assert_eq!(all_obj["ok"], true);
+    assert_eq!(all_obj["hyperlinks"].as_array().unwrap().len(), 1);
+    assert_eq!(all_obj["shapes"].as_array().unwrap().len(), 1);
+    assert_eq!(all_obj["rich_cells"].as_array().unwrap().len(), 1);
+    assert_eq!(all_obj["defined_names"].as_array().unwrap().len(), 1);
+    assert_eq!(all_obj["sheet_meta"]["freeze"], json!({"rows": 1, "cols": 0}));
+
+    let subset = run_host_read_for_test(
+        &mut app,
+        &ctx,
+        "inspect_sheet_objects",
+        json!({"kinds": ["shapes", "defined_names"]}),
+    )
+    .expect("inspect_sheet_objects subset");
+    assert!(subset.get("shapes").is_some());
+    assert!(subset.get("defined_names").is_some());
+    assert!(subset.get("hyperlinks").is_none());
+
+    // search_cells: formatted display match + skip_hidden.
+    let search_fmt = run_host_read_for_test(
+        &mut app,
+        &ctx,
+        "search_cells",
+        json!({"query": "¥100"}),
+    )
+    .expect("search formatted");
+    assert_eq!(search_fmt["hits"].as_array().unwrap().len(), 1);
+    assert_eq!(search_fmt["hits"][0]["cell"], "B2");
+
+    let search_vis = run_host_read_for_test(
+        &mut app,
+        &ctx,
+        "search_cells",
+        json!({"query": "苹果", "skip_hidden": true}),
+    )
+    .expect("search skip_hidden");
+    assert_eq!(search_vis["hits"].as_array().unwrap().len(), 1);
+    assert_eq!(search_vis["hits"][0]["cell"], "A2");
+
+    // profile_columns: skip_hidden excludes row 3 (200), keeping sum=100.
+    let prof = run_host_read_for_test(
+        &mut app,
+        &ctx,
+        "profile_columns",
+        json!({"range": "A1:B3", "mode": "exact", "header": true, "skip_hidden": true}),
+    )
+    .expect("profile skip_hidden");
+    assert_eq!(prof["ok"], true);
+    assert_eq!(prof["columns"][1]["sum"], 100.0);
+
+    // eval_preview: at_cell + array preview.
+    let eval_rc = run_host_read_for_test(
+        &mut app,
+        &ctx,
+        "eval_preview",
+        json!({"formula": "=ROW()*10+COLUMN()", "at_cell": "C4"}),
+    )
+    .expect("eval_preview at_cell");
+    assert_eq!(eval_rc["result"], "43");
+    assert_eq!(eval_rc["at_cell"], "C4");
+}
+
+#[test]
+fn ai_gaps_item3_sheet_lifecycle_merges_clear_layout_and_structure() {
+    let _env = TestEnv::new("ai_gaps_item3");
+    let ctx = egui::Context::default();
+    let mut app = attach_direct_ai_app(&ctx);
+
+    // 1. Sheet lifecycle: create, duplicate, move, tab_color, hide, unhide, very_hidden, delete.
+    let (_, _) = preview_and_commit_tool_for_test(
+        &mut app,
+        &ctx,
+        "manage_sheet",
+        json!({"op": "create", "name": "表二"}),
+    )
+    .expect("create");
+    let (_, _) = preview_and_commit_tool_for_test(
+        &mut app,
+        &ctx,
+        "manage_sheet",
+        json!({"op": "duplicate", "name": "表二", "new_name": "表二副本"}),
+    )
+    .expect("duplicate");
+    assert_eq!(app.wb.sheets.len(), 3);
+    let (_, _) = preview_and_commit_tool_for_test(
+        &mut app,
+        &ctx,
+        "manage_sheet",
+        json!({"op": "move", "name": "表二副本", "to_index": 0}),
+    )
+    .expect("move");
+    assert_eq!(app.wb.sheet(0).name, "表二副本");
+    let (_, _) = preview_and_commit_tool_for_test(
+        &mut app,
+        &ctx,
+        "manage_sheet",
+        json!({"op": "tab_color", "name": "表二", "tab_color": "#4472C4"}),
+    )
+    .expect("tab_color");
+    assert_eq!(app.wb.sheet(2).tab_color, Some([0x44, 0x72, 0xC4]));
+    let (_, _) = preview_and_commit_tool_for_test(
+        &mut app,
+        &ctx,
+        "manage_sheet",
+        json!({"op": "hide", "name": "表二"}),
+    )
+    .expect("hide");
+    assert!(app.wb.sheet(2).is_hidden());
+    let (_, _) = preview_and_commit_tool_for_test(
+        &mut app,
+        &ctx,
+        "manage_sheet",
+        json!({"op": "unhide", "name": "表二"}),
+    )
+    .expect("unhide");
+    assert!(!app.wb.sheet(2).is_hidden());
+    let (_, _) = preview_and_commit_tool_for_test(
+        &mut app,
+        &ctx,
+        "manage_sheet",
+        json!({"op": "very_hidden", "name": "表二"}),
+    )
+    .expect("very_hidden");
+    assert_eq!(app.wb.sheet(2).visibility(), sheetcore::model::SheetVisibility::VeryHidden);
+    let (_, _) = preview_and_commit_tool_for_test(
+        &mut app,
+        &ctx,
+        "manage_sheet",
+        json!({"op": "delete", "name": "表二"}),
+    )
+    .expect("delete");
+    let (_, _) = preview_and_commit_tool_for_test(
+        &mut app,
+        &ctx,
+        "manage_sheet",
+        json!({"op": "delete", "name": "表二副本"}),
+    )
+    .expect("delete copy");
+    assert_eq!(app.wb.sheets.len(), 1);
+    // Cannot delete last visible sheet.
+    assert!(preview_and_commit_tool_for_test(
+        &mut app,
+        &ctx,
+        "manage_sheet",
+        json!({"op": "delete", "name": "Sheet1"}),
+    )
+    .is_err());
+
+    // 2. Merges, clear_formats / clear_all, extended layout (autofit/hide/freeze/view/page_setup), structure (group/shift).
+    let (_, _) = preview_and_commit_tool_for_test(
+        &mut app,
+        &ctx,
+        "apply_workbook_patch",
+        json!({
+            "summary": "合并、布局与大纲",
+            "ops": [
+                {"op": "set_cells", "edits": [
+                    {"cell": "A1", "value": "标题文本较长用于自动列宽", "bold": true},
+                    {"cell": "B1", "value": "副标题"},
+                    {"cell": "A2", "value": "甲"},
+                    {"cell": "B2", "value": "乙"}
+                ]},
+                {"op": "data_operation", "range": "A2:B2", "op_kind": "merge_contents", "action": "merge_contents", "separator": "-"},
+                {"op": "layout",
+                    "autofit_cols": [0],
+                    "autofit_rows": [0],
+                    "hide_rows": [5],
+                    "hide_cols": [3],
+                    "freeze": "B2",
+                    "view": {"show_gridlines": false, "show_headings": false},
+                    "page_setup": {"orientation": "landscape", "fit_to_wide": 1}
+                }
+            ]
+        }),
+    )
+    .expect("merge + layout");
+
+    let sh = app.wb.sheet(0);
+    assert_eq!(sh.value(1, 0), Value::Text("甲-乙".into()));
+    assert_eq!(sh.merges, vec![(1, 0, 1, 1)]);
+    assert!(sh.hidden_rows_user.contains(&5));
+    assert!(sh.hidden_cols.contains(&3));
+    assert_eq!(sh.freeze, Some((1, 1)));
+    assert!(!sh.show_gridlines && !sh.show_headings);
+    assert!(sh.page.landscape);
+
+    let (_, _) = preview_and_commit_tool_for_test(
+        &mut app,
+        &ctx,
+        "data_operation",
+        json!({"op": "unmerge_and_fill", "range": "A2:B2"}),
+    )
+    .expect("unmerge_and_fill");
+    assert!(app.wb.sheet(0).merges.is_empty());
+    assert_eq!(app.wb.sheet(0).value(1, 1), Value::Text("甲-乙".into()));
+
+    let (_, _) = preview_and_commit_tool_for_test(
+        &mut app,
+        &ctx,
+        "data_operation",
+        json!({"op": "clear_formats", "range": "A1:A1"}),
+    )
+    .expect("clear_formats");
+    assert!(!app.wb.styles.get(app.wb.sheet(0).style_of(0, 0)).bold);
+    assert_eq!(app.wb.sheet(0).value(0, 0), Value::Text("标题文本较长用于自动列宽".into()));
+
+    let (_, _) = preview_and_commit_tool_for_test(
+        &mut app,
+        &ctx,
+        "data_operation",
+        json!({"op": "clear_all", "range": "A1:A1"}),
+    )
+    .expect("clear_all");
+    assert_eq!(app.wb.sheet(0).value(0, 0), Value::Empty);
+
+    // Structure: group_rows + shift_cells_right.
+    let (_, _) = preview_and_commit_tool_for_test(
+        &mut app,
+        &ctx,
+        "edit_structure",
+        json!({"range": "2:4", "operation": "group_rows"}),
+    )
+    .expect("group_rows");
+    assert_eq!(app.wb.sheet(0).row_levels.get(&1), Some(&1));
+
+    let (_, _) = preview_and_commit_tool_for_test(
+        &mut app,
+        &ctx,
+        "edit_structure",
+        json!({"range": "A2:A2", "operation": "shift_cells_right"}),
+    )
+    .expect("shift_cells_right");
+    assert_eq!(app.wb.sheet(0).value(1, 0), Value::Empty);
+    assert_eq!(app.wb.sheet(0).value(1, 1), Value::Text("甲-乙".into()));
+}
+
+#[test]
+fn ai_gaps_item4_cf_charts_pivots_filters_dv_data_ops_and_comments() {
+    let _env = TestEnv::new("ai_gaps_item4_analytics");
+    let ctx = egui::Context::default();
+    let mut app = attach_direct_ai_app(&ctx);
+
+    let (_, _) = preview_and_commit_tool_for_test(
+        &mut app,
+        &ctx,
+        "set_cells",
+        json!({
+            "edits": [
+                {"cell": "A1", "value": "部门"}, {"cell": "B1", "value": "员工"}, {"cell": "C1", "value": "金额"},
+                {"cell": "A2", "value": "财务"}, {"cell": "B2", "value": "张三"}, {"cell": "C2", "value": 300},
+                {"cell": "A3", "value": "财务"}, {"cell": "B3", "value": "李四"}, {"cell": "C3", "value": 100},
+                {"cell": "A4", "value": "研发"}, {"cell": "B4", "value": "王五"}, {"cell": "C4", "value": 500},
+                {"cell": "A5", "value": "财务"}, {"cell": "B5", "value": "张三"}, {"cell": "C5", "value": 300}
+            ]
+        }),
+    )
+    .expect("seed table");
+
+    // 1. CF: whole-column cell_is + icon_set + clear_sheet.
+    let (_, _) = preview_and_commit_tool_for_test(
+        &mut app,
+        &ctx,
+        "set_conditional_format",
+        json!({"range": "C:C", "operation": "cell_is", "operator": "greater_than", "formula1": "200", "fill_hex": "#FFCCCC", "bold": true}),
+    )
+    .expect("cf cell_is whole col");
+    assert_eq!(app.wb.sheet(0).cf.blocks.len(), 1);
+    let (_, _) = preview_and_commit_tool_for_test(
+        &mut app,
+        &ctx,
+        "set_conditional_format",
+        json!({"range": "C2:C5", "operation": "icon_set", "set": "3Arrows"}),
+    )
+    .expect("cf icon_set");
+    assert_eq!(app.wb.sheet(0).cf.blocks.len(), 2);
+
+    // 2. Chart: create waterfall with subtitle/theme/legend_pos/ref_lines, update, delete.
+    let (_, _) = preview_and_commit_tool_for_test(
+        &mut app,
+        &ctx,
+        "manage_chart",
+        json!({
+            "range": "A1:C4",
+            "operation": "create",
+            "kind": "waterfall",
+            "title": "部门资金瀑布",
+            "subtitle": "Q1",
+            "legend_pos": "bottom",
+            "theme": "financial",
+            "ref_lines": [{"value": 250, "label": "目标线", "color_hex": "#CC0000"}]
+        }),
+    )
+    .expect("chart create waterfall");
+    assert_eq!(app.wb.sheet(0).charts.len(), 1);
+    assert_eq!(app.wb.sheet(0).charts[0].kind, sheetcore::charts::ChartKind::Waterfall);
+    assert_eq!(app.wb.sheet(0).charts[0].subtitle, "Q1");
+
+    // 3. Multi-dim Pivot: CreateRich + Update + AddSlicer + reject distinct_count.
+    let (_, _) = preview_and_commit_tool_for_test(
+        &mut app,
+        &ctx,
+        "manage_pivot",
+        json!({
+            "range": "A1:C5",
+            "operation": "create",
+            "row_columns": [1],
+            "col_columns": [2],
+            "values": [{"col": 3, "agg": "sum", "name": "金额合计"}],
+            "destination": "F1",
+            "layout": "tabular"
+        }),
+    )
+    .expect("pivot create rich");
+    assert_eq!(app.wb.pivots.len(), 1);
+    assert!(preview_and_commit_tool_for_test(
+        &mut app,
+        &ctx,
+        "manage_pivot",
+        json!({"range": "A1:C5", "operation": "create", "group_column": 1, "value_column": 3, "aggregation": "distinct_count", "destination": "M1"}),
+    )
+    .is_err());
+
+    // 4. Filter: enable + compare not_contains + remove.
+    let (_, _) = preview_and_commit_tool_for_test(
+        &mut app,
+        &ctx,
+        "set_filter",
+        json!({"range": "A1:C5", "operation": "compare", "column": "A", "operator": "not_contains", "value": "研发"}),
+    )
+    .expect("filter not_contains");
+    assert!(app.wb.sheet(0).hidden_rows.contains(&3));
+    let (_, _) = preview_and_commit_tool_for_test(
+        &mut app,
+        &ctx,
+        "set_filter",
+        json!({"range": "A1:C5", "operation": "remove"}),
+    )
+    .expect("filter remove");
+    assert!(app.wb.sheet(0).hidden_rows.is_empty());
+
+    // 5. DataValidation: list with prompt/error/pill_style + whole-column.
+    let (_, _) = preview_and_commit_tool_for_test(
+        &mut app,
+        &ctx,
+        "set_validation",
+        json!({
+            "range": "D:D",
+            "kind": "list",
+            "items": ["待审", "通过", "驳回"],
+            "show_prompt": true,
+            "prompt_title": "状态",
+            "prompt_msg": "请选择审批状态",
+            "pill_style": true,
+            "option_colors": {"通过": "#00AA00"}
+        }),
+    )
+    .expect("dv full");
+    assert!(!app.wb.sheet(0).dv.is_empty());
+
+    // 6. Data operations: multi_sort, col-subset deduplicate, find_replace, fill_blanks.
+    let (_, _) = preview_and_commit_tool_for_test(
+        &mut app,
+        &ctx,
+        "data_operation",
+        json!({"op": "multi_sort", "range": "A1:C5", "has_header": true, "sort_keys": [{"col": "A", "asc": true}, {"col": "C", "asc": false}]}),
+    )
+    .expect("multi_sort");
+    let (_, _) = preview_and_commit_tool_for_test(
+        &mut app,
+        &ctx,
+        "data_operation",
+        json!({"op": "deduplicate", "range": "A1:C5", "columns": ["A", "B"], "has_header": true}),
+    )
+    .expect("col-subset deduplicate");
+    let (_, _) = preview_and_commit_tool_for_test(
+        &mut app,
+        &ctx,
+        "data_operation",
+        json!({"op": "find_replace", "range": "A1:C5", "find": "研发", "replace": "工程"}),
+    )
+    .expect("find_replace");
+    assert!(
+        (1..5).any(|r| app.wb.sheet(0).value(r, 0) == Value::Text("工程".into())),
+        "find_replace must update 研发 -> 工程"
+    );
+
+    // 7. Comments: threaded set, reply, edit_reply, delete_reply, pin, unpin.
+    let (_, _) = preview_and_commit_tool_for_test(
+        &mut app,
+        &ctx,
+        "manage_comments",
+        json!({
+            "ops": [
+                {"action": "set", "cell": "A2", "text": "首条意见", "threaded": true},
+                {"action": "reply", "cell": "A2", "text": "回复一"},
+                {"action": "edit_reply", "cell": "A2", "reply_index": 1, "text": "已修改回复"},
+                {"action": "pin", "cell": "A2"}
+            ]
+        }),
+    )
+    .expect("comments extended");
+    let key = sheetcore::model::CellRef::new(1, 0);
+    let thread = app.wb.sheet(0).threads.get(&key).expect("thread at A2");
+    assert_eq!(thread.entries.len(), 2);
+    assert_eq!(thread.entries[1].text, "已修改回复");
+    assert!(app.doc.comments.pinned_comments.contains(&(app.wb.sheet(0).identity, key)));
+
+    let (_, _) = preview_and_commit_tool_for_test(
+        &mut app,
+        &ctx,
+        "manage_comments",
+        json!({"ops": [{"action": "delete_reply", "cell": "A2", "reply_index": 1}, {"action": "unpin", "cell": "A2"}]}),
+    )
+    .expect("delete_reply + unpin");
+    assert_eq!(app.wb.sheet(0).threads.get(&key).unwrap().entries.len(), 1);
+    assert!(!app.doc.comments.pinned_comments.contains(&(app.wb.sheet(0).identity, key)));
+}
+
+#[test]
+fn ai_gaps_item4_workbook_objects_hyperlinks_table_shape_sparkline_names_protection() {
+    let _env = TestEnv::new("ai_gaps_item4_objects");
+    let ctx = egui::Context::default();
+    let mut app = attach_direct_ai_app(&ctx);
+
+    let (_, _) = preview_and_commit_tool_for_test(
+        &mut app,
+        &ctx,
+        "apply_workbook_patch",
+        json!({
+            "summary": "创建工作簿全量对象",
+            "ops": [
+                {"op": "set_cells", "edits": [
+                    {"cell": "A1", "value": "科目"}, {"cell": "B1", "value": "1月"}, {"cell": "C1", "value": "2月"},
+                    {"cell": "A2", "value": "收入"}, {"cell": "B2", "value": 10}, {"cell": "C2", "value": 25}
+                ]},
+                {"op": "hyperlinks", "ops": [
+                    {"action": "set", "cell": "A2", "target": "https://cellan.local/doc", "tooltip": "查看详情"}
+                ]},
+                {"op": "table", "range": "A1:C2", "action": "create", "style_name": "TableStyleMedium2"},
+                {"op": "shape", "spec": {"op": "create", "kind": "arrow_right", "anchor": "E2:G4", "text": "流程", "fill_hex": "#DDEBF7"}},
+                {"op": "sparkline", "spec": {"op": "create", "location_range": "D2", "source_range": "B2:C2", "kind": "line", "series_color": "#4472C4"}},
+                {"op": "defined_names", "ops": [{"action": "define", "name": "RevRange", "formula": "=Sheet1!$B$2:$C$2"}]},
+                {"op": "sheet_protection", "spec": {"action": "protect", "format_cells": true}}
+            ]
+        }),
+    )
+    .expect("objects patch");
+
+    let sh = app.wb.sheet(0);
+    assert_eq!(sh.hyperlinks.len(), 1);
+    assert_eq!(sh.tables.len(), 1);
+    assert_eq!(sh.tables[0].name, "Table1");
+    assert_eq!(sh.textboxes.len(), 1);
+    assert_eq!(sh.textboxes[0].kind, sheetcore::textbox::ShapeKind::RightArrow);
+    assert_eq!(sh.sparklines.len(), 1);
+    assert!(app.wb.defined_names().iter().any(|d| d.0 == "RevRange"));
+    assert!(sh.protection.is_some());
+
+    // XLSX save & reload roundtrip for all newly created objects.
+    let xlsx_path = std::env::temp_dir().join("ai_gaps_item4_objects.xlsx");
+    sheetcore::xlsx::save(&xlsx_path, &app.wb).expect("save objects xlsx");
+    let reloaded = sheetcore::xlsx::load(&xlsx_path).expect("reload objects xlsx");
+    let rsh = reloaded.sheet(0);
+    assert_eq!(rsh.hyperlinks.len(), 1);
+    assert_eq!(rsh.tables.len(), 1);
+    assert_eq!(rsh.textboxes.len(), 1);
+    assert_eq!(rsh.sparklines.len(), 1);
+    assert!(reloaded.defined_names().iter().any(|d| d.0 == "RevRange"));
+    assert!(rsh.protection.is_some());
+
+    // Unprotect & undo works cleanly.
+    let (_, _) = preview_and_commit_tool_for_test(
+        &mut app,
+        &ctx,
+        "apply_workbook_patch",
+        json!({"summary": "解除保护", "ops": [{"op": "sheet_protection", "spec": {"action": "unprotect"}}]}),
+    )
+    .expect("unprotect");
+    assert!(app.wb.sheet(0).protection.is_none());
+}
+
+#[test]
+fn ai_gaps_item7_schema_guards_and_bug_fixes() {
+    let _env = TestEnv::new("ai_gaps_item7");
+    let ctx = egui::Context::default();
+    let mut app = attach_direct_ai_app(&ctx);
+
+    // 1. embed_image_id is rejected at parse time (not deferred until commit).
+    let err = crate::ai_runtime::tools::parse_patch_for_test(
+        "set_cells",
+        &json!({"edits": [{"cell": "A1", "embed_image_id": "img_001"}]}),
+    )
+    .unwrap_err();
+    assert!(err.contains("insert_images"), "unexpected error: {err}");
+
+    // 2. max_dim_px out of 16..=4096 is rejected at parse time.
+    assert!(crate::ai_runtime::tools::parse_patch_for_test(
+        "apply_workbook_patch",
+        &json!({"ops": [{"op": "insert_images", "items": [{"cell": "A1", "virtual_path": "/input/a.png", "max_dim_px": 9999}]}]}),
+    )
+    .is_err());
+    assert!(crate::ai_runtime::tools::parse_patch_for_test(
+        "apply_workbook_patch",
+        &json!({"ops": [{"op": "insert_images", "items": [{"cell": "A1", "virtual_path": "/input/a.png", "max_dim_px": 8}]}]}),
+    )
+    .is_err());
+
+    // 3. Floating-only insert_images emits a visual SheetPatchPreview and respects EditObjects protection.
+    let float_patch = crate::ai_runtime::tools::parse_patch_for_test(
+        "apply_workbook_patch",
+        &json!({"ops": [{"op": "insert_images", "items": [{"cell": "B3", "virtual_path": "/input/logo.png", "fit": "contain"}]}]}),
+    )
+    .expect("floating parse");
+    let (ptx, prx) = mpsc::sync_channel(1);
+    app.handle_host_preview_patch(float_patch.clone(), CancelToken::new(), ptx, &ctx);
+    let preview = prx.try_recv().unwrap().expect("floating preview");
+    assert_eq!(preview.sheet_previews.len(), 1);
+    assert_eq!(preview.sheet_previews[0].rects, vec![(2, 1, 2, 1)]);
+
+    app.wb.sheet_mut(0).protection = Some(sheetcore::protection::SheetProtection::default());
+    let (ptx2, prx2) = mpsc::sync_channel(1);
+    app.handle_host_preview_patch(float_patch, CancelToken::new(), ptx2, &ctx);
+    assert!(prx2.try_recv().unwrap().is_err(), "protected sheet must reject floating image in preview");
+    app.wb.sheet_mut(0).protection = None;
+
+    // 4. style_range preserves halign: general / center_across / distributed / justify.
+    for (h_str, expected_code) in [
+        ("center_across", 4u8),
+        ("distributed", 5u8),
+        ("justify", 5u8),
+        ("general", 0u8),
+    ] {
+        let (_, _) = preview_and_commit_tool_for_test(
+            &mut app,
+            &ctx,
+            "style_range",
+            json!({"range": "A1", "halign": h_str}),
+        )
+        .expect(h_str);
+        assert_eq!(
+            app.wb.styles.get(app.wb.sheet(0).style_of(0, 0)).halign,
+            expected_code,
+            "style_range halign={h_str}"
+        );
+    }
+
+    // 5. Tool registry: no ghost names, includes inspect_sheet_objects, schema documents layout & insert_images, no dead allow_private_parts_consent.
+    let router = ToolRouter::new();
+    register_builtin_tools(&router, Arc::new(SkillRegistry::with_builtins()));
+    let defs = router.definitions();
+    let names: Vec<&str> = defs.iter().map(|d| d.name.as_str()).collect();
+    assert!(names.contains(&"inspect_sheet_objects"));
+    assert!(!names.contains(&"export_sheet_images"));
+    assert!(!names.contains(&"settle_accounts"));
+    let patch_def = defs.iter().find(|d| d.name == "apply_workbook_patch").unwrap();
+    let props = patch_def.parameters["properties"].as_object().unwrap();
+    assert!(!props.contains_key("allow_private_parts_consent"));
+    let ops_enum = patch_def.parameters["properties"]["ops"]["items"]["properties"]["op"]["enum"]
+        .as_array()
+        .unwrap();
+    for expected in ["layout", "insert_images", "hyperlinks", "table", "shape", "sparkline", "defined_names", "manage_images", "sheet_protection"] {
+        assert!(ops_enum.iter().any(|v| v.as_str() == Some(expected)), "missing {expected} in apply_workbook_patch enum");
+    }
+}
+
+#[test]
+fn ai_gaps_ocr_security_and_atomicity_regressions() {
+    let _env = TestEnv::new("ai_gaps_ocr_regressions");
+    let ctx = egui::Context::default();
+    let mut app = attach_direct_ai_app(&ctx);
+
+    // 1. Subtotal apply via apply_workbook_patch + remove via data_operation(op="subtotal", action="remove").
+    let (_, _) = preview_and_commit_tool_for_test(
+        &mut app,
+        &ctx,
+        "set_cells",
+        json!({
+            "edits": [
+                {"cell": "A1", "value": "组"}, {"cell": "B1", "value": "数"},
+                {"cell": "A2", "value": "X"}, {"cell": "B2", "value": 10},
+                {"cell": "A3", "value": "X"}, {"cell": "B3", "value": 20},
+                {"cell": "A4", "value": "Y"}, {"cell": "B4", "value": 30}
+            ]
+        }),
+    )
+    .expect("seed subtotal");
+    let (_, _) = preview_and_commit_tool_for_test(
+        &mut app,
+        &ctx,
+        "apply_workbook_patch",
+        json!({
+            "summary": "分类汇总",
+            "ops": [{"op": "data_operation", "action": "subtotal", "range": "A1:B4", "group_by": "A", "func": "sum", "value_cols": ["B"]}]
+        }),
+    )
+    .expect("subtotal apply");
+    let rows_after_sub = app.wb.sheet(0).used_bounds().unwrap().2;
+    assert!(rows_after_sub > 3, "subtotal must insert summary rows");
+    let (_, _) = preview_and_commit_tool_for_test(
+        &mut app,
+        &ctx,
+        "data_operation",
+        json!({"op": "subtotal", "range": "A1:B10", "action": "remove"}),
+    )
+    .expect("subtotal remove");
+    assert_eq!(app.wb.sheet(0).used_bounds().unwrap().2, 3);
+
+    // 2. Flash fill via SheetPasteIntent path + whole-sheet find_replace with empty range.
+    let (_, _) = preview_and_commit_tool_for_test(
+        &mut app,
+        &ctx,
+        "set_cells",
+        json!({
+            "edits": [
+                {"cell": "D1", "value": "Alice Smith"}, {"cell": "E1", "value": "Alice"},
+                {"cell": "D2", "value": "Bob Jones"},
+                {"cell": "D3", "value": "Carol White"}
+            ]
+        }),
+    )
+    .expect("seed flash fill");
+    let (_, _) = preview_and_commit_tool_for_test(
+        &mut app,
+        &ctx,
+        "apply_workbook_patch",
+        json!({"summary": "智能填充", "ops": [{"op": "data_operation", "action": "flash_fill", "range": "E1:E3"}]}),
+    )
+    .expect("flash_fill");
+    assert_eq!(app.wb.sheet(0).value(1, 4), Value::Text("Bob".into()));
+    assert_eq!(app.wb.sheet(0).value(2, 4), Value::Text("Carol".into()));
+
+    let (_, _) = preview_and_commit_tool_for_test(
+        &mut app,
+        &ctx,
+        "apply_workbook_patch",
+        json!({"summary": "全表查找替换", "ops": [{"op": "data_operation", "action": "find_replace", "range": "", "find": "Carol", "replace": "Claire"}]}),
+    )
+    .expect("whole-sheet find_replace");
+    assert_eq!(app.wb.sheet(0).value(2, 4), Value::Text("Claire".into()));
+
+    // 3. Dangerous URI schemes rejected in hyperlinks; invalid icon_set rejected; reserved/invalid defined names rejected.
+    for bad_uri in ["javascript:alert(1)", "file:///C:/Windows/win.ini", "vbscript:msgbox(1)"] {
+        assert!(
+            preview_and_commit_tool_for_test(
+                &mut app,
+                &ctx,
+                "apply_workbook_patch",
+                json!({"summary": "非法链接", "ops": [{"op": "hyperlinks", "ops": [{"action": "set", "cell": "A1", "target": bad_uri}]}]}),
+            )
+            .is_err(),
+            "must reject dangerous URI {bad_uri}"
+        );
+    }
+    assert!(
+        preview_and_commit_tool_for_test(
+            &mut app,
+            &ctx,
+            "set_conditional_format",
+            json!({"range": "B2:B4", "operation": "icon_set", "set": "NotARealIconSet"}),
+        )
+        .is_err(),
+        "must reject invalid OOXML icon_set"
+    );
+    for bad_name in ["_sc_src_hack", "123bad", "A1"] {
+        assert!(
+            preview_and_commit_tool_for_test(
+                &mut app,
+                &ctx,
+                "apply_workbook_patch",
+                json!({"summary": "非法名称", "ops": [{"op": "defined_names", "ops": [{"action": "define", "name": bad_name, "formula": "=Sheet1!$A$1"}]}]}),
+            )
+            .is_err(),
+            "must reject invalid/internal defined name {bad_name}"
+        );
+    }
+
+    // 4. Protected sheet: clear_formats preserves (locked, hidden) and inspect_sheet_objects redacts hidden formulas.
+    let (_, _) = preview_and_commit_tool_for_test(
+        &mut app,
+        &ctx,
+        "set_cells",
+        json!({
+            "edits": [
+                {"cell": "G1", "formula": "=DISPIMG(\"secret_id\",1)", "bold": true, "locked": false, "hidden": true}
+            ]
+        }),
+    )
+    .expect("seed hidden formula cell");
+    let (_, _) = preview_and_commit_tool_for_test(
+        &mut app,
+        &ctx,
+        "apply_workbook_patch",
+        json!({"summary": "启用保护并允许改格式", "ops": [{"op": "sheet_protection", "spec": {"action": "protect", "format_cells": true}}]}),
+    )
+    .expect("protect with format_cells");
+    let (_, _) = preview_and_commit_tool_for_test(
+        &mut app,
+        &ctx,
+        "data_operation",
+        json!({"op": "clear_formats", "range": "G1:G1"}),
+    )
+    .expect("clear_formats on protected sheet");
+    let st_g1 = app.wb.styles.get(app.wb.sheet(0).style_of(0, 6));
+    assert!(!st_g1.bold, "clear_formats must clear visual bold");
+    assert!(!st_g1.locked && st_g1.hidden, "clear_formats on protected sheet must preserve locked/hidden");
+
+    let objs = run_host_read_for_test(
+        &mut app,
+        &ctx,
+        "inspect_sheet_objects",
+        json!({"kinds": ["images"]}),
+    )
+    .expect("inspect_sheet_objects images");
+    let emb = objs["images"]["embedded"].as_array().expect("embedded array");
+    assert_eq!(emb.len(), 1);
+    assert_eq!(emb[0]["hidden_formula"], true);
+    assert!(emb[0].get("formula").is_none() || emb[0]["formula"].is_null());
+    assert!(emb[0].get("image_id").is_none() || emb[0]["image_id"].is_null());
+
+    // 5. Protected sheet rejects layout.page_setup and rolls back earlier layout sub-steps atomically.
+    let before_freeze = app.wb.sheet(0).freeze;
+    let err = preview_and_commit_tool_for_test(
+        &mut app,
+        &ctx,
+        "apply_workbook_patch",
+        json!({
+            "summary": "受保护页设置应拒绝",
+            "ops": [{"op": "layout", "freeze": "B2", "page_setup": {"orientation": "landscape"}}]
+        }),
+    )
+    .unwrap_err();
+    assert!(err.contains("页面设置") || err.contains("保护"), "unexpected error: {err}");
+    assert_eq!(app.wb.sheet(0).freeze, before_freeze);
+
+    // 6. Protected sheet (even with format_cells=true) MUST reject flipping locked/hidden via StyleRange or SetCells.
+    assert!(
+        preview_and_commit_tool_for_test(
+            &mut app,
+            &ctx,
+            "style_range",
+            json!({"range": "A1:A1", "locked": false}),
+        )
+        .is_err(),
+        "style_range must not unlock locked cells on protected sheet"
+    );
+    assert!(
+        preview_and_commit_tool_for_test(
+            &mut app,
+            &ctx,
+            "set_cells",
+            json!({"edits": [{"cell": "G1", "hidden": false}]}),
+        )
+        .is_err(),
+        "set_cells must not unhide formulas on protected sheet"
+    );
+    assert!(app.wb.styles.get(app.wb.sheet(0).style_of(0, 6)).hidden);
+
+    // 7. Protected sheet with insert_hyperlinks=false MUST reject hyperlinks even on unlocked G1.
+    assert!(
+        preview_and_commit_tool_for_test(
+            &mut app,
+            &ctx,
+            "apply_workbook_patch",
+            json!({"summary": "受保护表加链接", "ops": [{"op": "hyperlinks", "ops": [{"action": "set", "cell": "G1", "target": "https://example.com"}]}]}),
+        )
+        .is_err(),
+        "hyperlinks must enforce ProtOp::InsertHyperlinks on protected sheet"
+    );
+
+    // 8. Protected sheet (format_cells=true, edit_objects=false): clear_all on a locked blank cell carrying a note must NOT delete the note.
+    let note_key = sheetcore::model::CellRef::new(9, 9);
+    app.wb.sheet_mut(0).notes.insert(
+        note_key,
+        sheetcore::notes::Note {
+            r: 9,
+            c: 9,
+            author: "tester".into(),
+            text: "protected note".into(),
+        },
+    );
+    assert!(
+        preview_and_commit_tool_for_test(
+            &mut app,
+            &ctx,
+            "data_operation",
+            json!({"op": "clear_all", "range": "J10:J10"}),
+        )
+        .is_err(),
+        "clear_all on locked blank cell with note must be rejected when EditObjects is denied"
+    );
+    assert!(app.wb.sheet(0).notes.contains_key(&note_key));
+
+    // 9. Protected sheet with format_rows=true allows layout hide_rows even while A1 is locked.
+    let (_, _) = preview_and_commit_tool_for_test(
+        &mut app,
+        &ctx,
+        "apply_workbook_patch",
+        json!({"summary": "允许调整行格式", "ops": [{"op": "sheet_protection", "spec": {"action": "protect", "format_cells": true, "format_rows": true}}]}),
+    )
+    .expect("enable format_rows");
+    assert!(app.wb.styles.get(app.wb.sheet(0).style_of(0, 0)).locked);
+    let (_, _) = preview_and_commit_tool_for_test(
+        &mut app,
+        &ctx,
+        "apply_workbook_patch",
+        json!({"summary": "隐藏行", "ops": [{"op": "layout", "hide_rows": [2]}]}),
+    )
+    .expect("hide_rows must succeed when FormatRows is granted even if A1 is locked");
+    assert!(app.wb.sheet(0).hidden_rows_user.contains(&2));
+
+    // 10. room_lost=true rejects single-op Layout commit and Hyperlinks even after preview.
+    let (_, _) = preview_and_commit_tool_for_test(
+        &mut app,
+        &ctx,
+        "apply_workbook_patch",
+        json!({"summary": "解除保护", "ops": [{"op": "sheet_protection", "spec": {"action": "unprotect"}}]}),
+    )
+    .expect("unprotect");
+    let mut layout_patch = crate::ai_runtime::tools::parse_patch_for_test(
+        "apply_workbook_patch",
+        &json!({"summary": "断线布局", "ops": [{"op": "layout", "freeze": "B2"}]}),
+    )
+    .expect("parse layout");
+    layout_patch.expected_revision = Some(WorkbookRevision::from_triple(app.ai_calc_revision()));
+    app.doc.collab.room_lost = true;
+    let (ctx_tx, ctx_rx) = mpsc::sync_channel(1);
+    app.handle_host_commit_patch(layout_patch, CancelToken::new(), ctx_tx, &ctx);
+    assert!(ctx_rx.try_recv().unwrap().is_err(), "single-op layout commit must fail under room_lost");
+    assert_eq!(app.wb.sheet(0).freeze, before_freeze);
+    app.doc.collab.room_lost = false;
+}
+

@@ -28,7 +28,8 @@ pub enum CellInputValue {
     Text(String),
 }
 
-/// Horizontal text alignment setting.
+/// Horizontal text alignment setting matching `sheetcore::style::CellStyle::halign`
+/// (`0` General, `1` Left, `2` Center, `3` Right, `4` CenterAcross, `5` Distributed).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum HorizontalAlign {
@@ -36,7 +37,22 @@ pub enum HorizontalAlign {
     Left,
     Center,
     Right,
-    Justify,
+    #[serde(alias = "centerContinuous")]
+    CenterAcross,
+    #[serde(alias = "justify")]
+    Distributed,
+}
+
+/// Vertical text alignment setting matching `sheetcore::style::CellStyle::valign`
+/// (`0` General, `1` Top, `2` Middle, `3` Bottom).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum VerticalAlign {
+    General,
+    Top,
+    #[serde(alias = "center")]
+    Middle,
+    Bottom,
 }
 
 /// High-level border preset supported by workbook style patches.
@@ -48,40 +64,193 @@ pub enum BorderPreset {
     None,
 }
 
+/// Single-side cell border specification (`style` matches OOXML `BORDER_NAMES` index `0..=13`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BorderSidePatch {
+    pub style: u8,
+    pub color: [u8; 3],
+}
+
+/// Diagonal cell border specification.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DiagonalBorderPatch {
+    pub style: String,
+    pub color: [u8; 3],
+    #[serde(default)]
+    pub up: bool,
+    #[serde(default)]
+    pub down: bool,
+}
+
+/// Simple pattern fill specification (`kind` `1..=17` matching `PATTERN_STYLES`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FillPatternPatch {
+    pub kind: u8,
+    pub fg: [u8; 3],
+}
+
+/// Single formatted character run for multi-style / multi-color cell rich text.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct RichRunPatch {
+    pub text: String,
+    #[serde(default)]
+    pub bold: bool,
+    #[serde(default)]
+    pub italic: bool,
+    #[serde(default)]
+    pub underline: bool,
+    #[serde(default)]
+    pub strikethrough: bool,
+    /// `0` = normal, `1` = superscript, `2` = subscript.
+    #[serde(default)]
+    pub vert_align: u8,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub color: Option<[u8; 3]>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub size: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub font: Option<String>,
+}
+
+impl RichRunPatch {
+    #[must_use]
+    pub fn to_core(&self) -> sheetcore::richtext::RichRun {
+        sheetcore::richtext::RichRun {
+            text: self.text.clone(),
+            bold: self.bold,
+            italic: self.italic,
+            underline: self.underline,
+            strikethrough: self.strikethrough,
+            vert_align: self.vert_align,
+            color: self.color,
+            size: self.size,
+            font: self.font.clone(),
+        }
+    }
+
+    #[must_use]
+    pub fn from_core(r: &sheetcore::richtext::RichRun) -> Self {
+        Self {
+            text: r.text.clone(),
+            bold: r.bold,
+            italic: r.italic,
+            underline: r.underline,
+            strikethrough: r.strikethrough,
+            vert_align: r.vert_align,
+            color: r.color,
+            size: r.size,
+            font: r.font.clone(),
+        }
+    }
+}
+
 /// Partial cell style delta (`None` fields remain unchanged).
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct StylePatch {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub font: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub size: Option<f32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub bold: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub italic: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub underline: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub double_underline: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub accounting_underline: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub strikethrough: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vert_align: Option<u8>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rotation: Option<i16>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vertical_text: Option<bool>,
     /// `None` = unchanged, `Some(None)` = clear fill, `Some(Some(rgb))` = set RGB fill.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fill_rgb: Option<Option<[u8; 3]>>,
+    /// `None` = unchanged, `Some(None)` = clear fill pattern, `Some(Some(p))` = set pattern.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fill_pattern: Option<Option<FillPatternPatch>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub font_rgb: Option<[u8; 3]>,
+    /// When true, resets font color to automatic default `[0, 0, 0]`.
+    #[serde(default)]
+    pub clear_font_rgb: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub format: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub halign: Option<HorizontalAlign>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub valign: Option<VerticalAlign>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wrap: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shrink_to_fit: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub indent: Option<u8>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub borders: Option<BorderPreset>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub border_style: Option<u8>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub border_color: Option<[u8; 3]>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub border_left: Option<BorderSidePatch>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub border_right: Option<BorderSidePatch>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub border_top: Option<BorderSidePatch>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub border_bottom: Option<BorderSidePatch>,
+    /// `None` = unchanged, `Some(None)` = clear diagonal border, `Some(Some(d))` = set diagonal.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub diagonal: Option<Option<DiagonalBorderPatch>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub locked: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hidden: Option<bool>,
 }
 
 impl StylePatch {
     #[must_use]
     pub fn is_empty(&self) -> bool {
-        self.bold.is_none()
+        self.font.is_none()
+            && self.size.is_none()
+            && self.bold.is_none()
             && self.italic.is_none()
+            && self.underline.is_none()
+            && self.double_underline.is_none()
+            && self.accounting_underline.is_none()
+            && self.strikethrough.is_none()
+            && self.vert_align.is_none()
+            && self.rotation.is_none()
+            && self.vertical_text.is_none()
             && self.fill_rgb.is_none()
+            && self.fill_pattern.is_none()
             && self.font_rgb.is_none()
+            && !self.clear_font_rgb
             && self.format.is_none()
             && self.halign.is_none()
+            && self.valign.is_none()
+            && self.wrap.is_none()
+            && self.shrink_to_fit.is_none()
+            && self.indent.is_none()
             && self.borders.is_none()
+            && self.border_left.is_none()
+            && self.border_right.is_none()
+            && self.border_top.is_none()
+            && self.border_bottom.is_none()
+            && self.diagonal.is_none()
+            && self.locked.is_none()
+            && self.hidden.is_none()
     }
 }
 
-/// Single cell value/formula/style mutation within [`PatchOp::SetCells`].
+/// Single cell value/formula/rich-text/style mutation within [`PatchOp::SetCells`].
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct CellPatch {
     /// A1 address (e.g. `"B2"`).
@@ -95,6 +264,9 @@ pub struct CellPatch {
     /// Formula write (leading `=` optional).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub formula: Option<String>,
+    /// Character-level multi-style / multi-color rich text runs (mutually exclusive with `formula`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rich_runs: Option<Vec<RichRunPatch>>,
     /// Optional style delta applied to this cell.
     #[serde(default)]
     pub style: StylePatch,
@@ -110,6 +282,13 @@ pub enum SheetOpKind {
     Create,
     Switch,
     Rename,
+    Delete,
+    Duplicate,
+    Move,
+    Hide,
+    Unhide,
+    VeryHidden,
+    TabColor,
 }
 
 /// Range-scoped data transformation operation kind.
@@ -118,10 +297,23 @@ pub enum SheetOpKind {
 pub enum DataOpKind {
     SortAsc,
     SortDesc,
+    MultiSort,
     HighlightDuplicates,
     Deduplicate,
     MergeSame,
+    MergeCells,
+    MergeAcross,
+    MergeContents,
+    UnmergeCells,
+    UnmergeAndFill,
     ClearContents,
+    ClearFormats,
+    ClearAll,
+    TextToColumns,
+    FlashFill,
+    FindReplace,
+    FillBlanks,
+    Subtotal,
 }
 
 /// Comment/thread mutation kind.
@@ -130,9 +322,13 @@ pub enum DataOpKind {
 pub enum CommentActionKind {
     Set,
     Reply,
+    EditReply,
+    DeleteReply,
     Resolve,
     Reopen,
     Delete,
+    Pin,
+    Unpin,
 }
 
 /// Single comment or threaded comment operation.
@@ -146,9 +342,11 @@ pub struct CommentPatchOp {
     pub author: Option<String>,
     #[serde(default)]
     pub threaded: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reply_index: Option<usize>,
 }
 
-/// Row/column structural shift operation kind.
+/// Row/column structural shift and outline grouping operation kind.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum StructureOpKind {
@@ -156,6 +354,14 @@ pub enum StructureOpKind {
     DeleteRows,
     InsertColumns,
     DeleteColumns,
+    GroupRows,
+    UngroupRows,
+    GroupColumns,
+    UngroupColumns,
+    ShiftCellsRight,
+    ShiftCellsDown,
+    ShiftCellsLeft,
+    ShiftCellsUp,
 }
 
 /// Comparison operator for [`FilterOpSpec::Compare`].
@@ -169,6 +375,7 @@ pub enum FilterCompareOp {
     Less,
     LessEqual,
     Contains,
+    NotContains,
     Begins,
     Ends,
     Between,
@@ -178,6 +385,7 @@ pub enum FilterCompareOp {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "operation", rename_all = "snake_case")]
 pub enum FilterOpSpec {
+    Enable,
     Values {
         column: String,
         values: Vec<String>,
@@ -188,6 +396,31 @@ pub enum FilterOpSpec {
         value: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         second: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        operator2: Option<FilterCompareOp>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        value2: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        and_op: Option<bool>,
+    },
+    Color {
+        column: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        fill_rgb: Option<Option<[u8; 3]>>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        font_rgb: Option<[u8; 3]>,
+    },
+    Top {
+        column: String,
+        #[serde(default = "default_true_bool")]
+        top: bool,
+        count: usize,
+        #[serde(default)]
+        percent: bool,
+    },
+    Dynamic {
+        column: String,
+        dynamic: String,
     },
     ClearColumn {
         column: String,
@@ -195,8 +428,12 @@ pub enum FilterOpSpec {
     Remove,
 }
 
+const fn default_true_bool() -> bool {
+    true
+}
+
 /// Declarative conditional formatting operation.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "operation", rename_all = "snake_case")]
 pub enum ConditionalFormatSpec {
     ColorScale {
@@ -212,12 +449,16 @@ pub enum ConditionalFormatSpec {
         high_color: Option<[u8; 3]>,
     },
     Clear,
+    ClearSheet,
+    /// Full rule specification covering all 12 `sheetcore::cf::CfKind` variants, custom DXF,
+    /// thresholds, 2-color scale, icon sets, formula rules, and `stop_if_true`.
+    Rule(JsonValue),
 }
 
 /// Declarative data validation specification.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct ValidationSpec {
-    /// `"list" | "whole" | "decimal" | "date" | "time" | "textLength" | "custom" | "clear"`.
+    /// `"list" | "whole" | "decimal" | "date" | "time" | "textLength" | "custom" | "any" | "cascade" | "clear"`.
     pub kind: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub operator: Option<String>,
@@ -231,16 +472,23 @@ pub struct ValidationSpec {
     pub allow_blank: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub multi_select: Option<bool>,
+    /// Extended DV options (`show_prompt`, `prompt_title`, `prompt_msg`, `show_error`,
+    /// `error_style`, `error_title`, `error_msg`, `show_dropdown`, `pill_style`,
+    /// `option_colors`, `cascade_clear`, and `cascade` wizard parameters).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub extra: Option<JsonValue>,
 }
 
 /// Declarative chart operation.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "operation", rename_all = "snake_case")]
 pub enum ChartOpSpec {
     Create {
         kind: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         title: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        options: Option<JsonValue>,
     },
     Update {
         target: String,
@@ -248,6 +496,8 @@ pub enum ChartOpSpec {
         kind: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         title: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        options: Option<JsonValue>,
     },
     Delete {
         target: String,
@@ -255,7 +505,7 @@ pub enum ChartOpSpec {
 }
 
 /// Declarative pivot table operation.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "operation", rename_all = "snake_case")]
 pub enum PivotOpSpec {
     Create {
@@ -265,6 +515,13 @@ pub enum PivotOpSpec {
         aggregation: Option<String>,
         destination: String,
     },
+    /// Multi-dimensional pivot creation (`row_columns`, `col_columns`, `filter_columns`,
+    /// multi `values` + `show_as`, `group_by`, `destination_sheet`/`new_sheet`, `layout`, etc.).
+    CreateRich(JsonValue),
+    /// Partial update of an existing pivot table.
+    Update(JsonValue),
+    /// Add a slicer or date timeline connected to an existing pivot table.
+    AddSlicer(JsonValue),
     Refresh,
     Delete,
 }
@@ -318,6 +575,10 @@ pub enum PatchOp {
         name: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         new_name: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        to_index: Option<usize>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        tab_color: Option<Option<[u8; 3]>>,
     },
     DataOperation {
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -326,6 +587,8 @@ pub enum PatchOp {
         action: DataOpKind,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         key_column: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        options: Option<JsonValue>,
     },
     Comments {
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -369,11 +632,64 @@ pub enum PatchOp {
         row_heights: Vec<(u32, f32)>,
         #[serde(default)]
         col_widths: Vec<(u32, f32)>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        autofit_cols: Vec<u32>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        autofit_rows: Vec<u32>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        hide_rows: Vec<u32>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        unhide_rows: Vec<u32>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        hide_cols: Vec<u32>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        unhide_cols: Vec<u32>,
+        /// `None` = unchanged, `Some(None)` = unfreeze, `Some(Some((row, col)))` = freeze at 0-based cell.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        freeze: Option<Option<(u32, u32)>>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        view: Option<JsonValue>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        page_setup: Option<JsonValue>,
     },
     InsertImages {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         sheet: Option<String>,
         items: Vec<ImageInsertSpec>,
+    },
+    Hyperlinks {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        sheet: Option<String>,
+        ops: Vec<JsonValue>,
+    },
+    Table {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        sheet: Option<String>,
+        range: String,
+        spec: JsonValue,
+    },
+    Shape {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        sheet: Option<String>,
+        spec: JsonValue,
+    },
+    Sparkline {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        sheet: Option<String>,
+        spec: JsonValue,
+    },
+    DefinedNames {
+        ops: Vec<JsonValue>,
+    },
+    ManageImages {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        sheet: Option<String>,
+        spec: JsonValue,
+    },
+    SheetProtection {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        sheet: Option<String>,
+        spec: JsonValue,
     },
 }
 
@@ -396,6 +712,13 @@ impl PatchOp {
             Self::Pivot { .. } => "manage_pivot",
             Self::Layout { .. } => "layout",
             Self::InsertImages { .. } => "insert_images",
+            Self::Hyperlinks { .. } => "hyperlinks",
+            Self::Table { .. } => "table",
+            Self::Shape { .. } => "shape",
+            Self::Sparkline { .. } => "sparkline",
+            Self::DefinedNames { .. } => "defined_names",
+            Self::ManageImages { .. } => "manage_images",
+            Self::SheetProtection { .. } => "sheet_protection",
         }
     }
 
@@ -404,17 +727,47 @@ impl PatchOp {
     pub fn static_risk_hint(&self) -> RiskLevel {
         match self {
             Self::ManageSheet {
-                action: SheetOpKind::Switch,
+                action: SheetOpKind::Delete,
                 ..
-            } => RiskLevel::ReversibleWrite,
+            } => RiskLevel::DestructiveOrExternal,
+            Self::ManageSheet {
+                action:
+                    SheetOpKind::Hide
+                    | SheetOpKind::VeryHidden
+                    | SheetOpKind::Move
+                    | SheetOpKind::Duplicate,
+                ..
+            } => RiskLevel::BulkOrStructural,
+            Self::ManageSheet { .. } => RiskLevel::ReversibleWrite,
             Self::DataOperation {
-                action: DataOpKind::ClearContents | DataOpKind::Deduplicate,
+                action:
+                    DataOpKind::ClearContents
+                    | DataOpKind::ClearFormats
+                    | DataOpKind::ClearAll
+                    | DataOpKind::Deduplicate
+                    | DataOpKind::FindReplace,
+                ..
+            } => RiskLevel::DestructiveOrExternal,
+            Self::DataOperation {
+                action:
+                    DataOpKind::TextToColumns
+                    | DataOpKind::Subtotal
+                    | DataOpKind::MergeCells
+                    | DataOpKind::MergeAcross
+                    | DataOpKind::MergeContents,
+                ..
+            } => RiskLevel::BulkOrStructural,
+            Self::ConditionalFormat {
+                spec: ConditionalFormatSpec::ClearSheet,
                 ..
             } => RiskLevel::DestructiveOrExternal,
             Self::Comments { ops, .. }
-                if ops
-                    .iter()
-                    .any(|o| o.action == CommentActionKind::Delete) =>
+                if ops.iter().any(|o| {
+                    matches!(
+                        o.action,
+                        CommentActionKind::Delete | CommentActionKind::DeleteReply
+                    )
+                }) =>
             {
                 RiskLevel::DestructiveOrExternal
             }
@@ -427,13 +780,73 @@ impl PatchOp {
                 ..
             } => RiskLevel::DestructiveOrExternal,
             Self::Structure {
-                action: StructureOpKind::DeleteRows | StructureOpKind::DeleteColumns,
+                action:
+                    StructureOpKind::DeleteRows
+                    | StructureOpKind::DeleteColumns
+                    | StructureOpKind::ShiftCellsLeft
+                    | StructureOpKind::ShiftCellsUp,
                 ..
             } => RiskLevel::DestructiveOrExternal,
             Self::Structure {
-                action: StructureOpKind::InsertRows | StructureOpKind::InsertColumns,
+                action:
+                    StructureOpKind::InsertRows
+                    | StructureOpKind::InsertColumns
+                    | StructureOpKind::GroupRows
+                    | StructureOpKind::UngroupRows
+                    | StructureOpKind::GroupColumns
+                    | StructureOpKind::UngroupColumns
+                    | StructureOpKind::ShiftCellsRight
+                    | StructureOpKind::ShiftCellsDown,
                 ..
             } => RiskLevel::BulkOrStructural,
+            Self::Table { spec, .. }
+                if spec
+                    .get("action")
+                    .or_else(|| spec.get("operation"))
+                    .or_else(|| spec.get("op"))
+                    .and_then(JsonValue::as_str)
+                    .map(|s| s.trim().to_ascii_lowercase())
+                    .is_some_and(|s| matches!(s.as_str(), "delete" | "convert_to_range")) =>
+            {
+                RiskLevel::DestructiveOrExternal
+            }
+            Self::Shape { spec, .. }
+                if spec
+                    .get("action")
+                    .or_else(|| spec.get("operation"))
+                    .or_else(|| spec.get("op"))
+                    .and_then(JsonValue::as_str)
+                    .map(|s| s.trim().to_ascii_lowercase())
+                    .is_some_and(|s| matches!(s.as_str(), "delete" | "remove")) =>
+            {
+                RiskLevel::DestructiveOrExternal
+            }
+            Self::Sparkline { spec, .. }
+                if spec
+                    .get("action")
+                    .or_else(|| spec.get("operation"))
+                    .or_else(|| spec.get("op"))
+                    .and_then(JsonValue::as_str)
+                    .map(|s| s.trim().to_ascii_lowercase())
+                    .is_some_and(|s| matches!(s.as_str(), "clear" | "delete" | "remove")) =>
+            {
+                RiskLevel::DestructiveOrExternal
+            }
+            Self::DefinedNames { ops }
+                if ops.iter().any(|o| {
+                    o.get("action")
+                        .or_else(|| o.get("operation"))
+                        .or_else(|| o.get("op"))
+                        .and_then(JsonValue::as_str)
+                        .map(|s| s.trim().to_ascii_lowercase())
+                        .is_some_and(|s| matches!(s.as_str(), "remove" | "delete"))
+                }) =>
+            {
+                RiskLevel::DestructiveOrExternal
+            }
+            Self::ManageImages { .. } | Self::SheetProtection { .. } => {
+                RiskLevel::DestructiveOrExternal
+            }
             _ => RiskLevel::ReversibleWrite,
         }
     }
@@ -450,8 +863,6 @@ pub struct WorkbookPatch {
     /// This binding is runtime authority and must never be supplied by the model.
     #[serde(skip)]
     pub bound_sheets: Vec<(String, u64)>,
-    #[serde(default)]
-    pub allow_private_parts_consent: bool,
 }
 
 impl WorkbookPatch {
@@ -462,7 +873,6 @@ impl WorkbookPatch {
             ops,
             expected_revision: None,
             bound_sheets: Vec::new(),
-            allow_private_parts_consent: false,
         }
     }
 

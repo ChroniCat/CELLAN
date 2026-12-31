@@ -906,8 +906,24 @@ pub(crate) fn set_rows_hidden_intervals_undoable(
     if raw_intervals.is_empty() {
         return;
     }
-    if host.edit_blocked() {
+    if host.waiting_for_shared_snapshot() {
         return;
+    }
+    {
+        let ctx = host.ctx_mut();
+        if ctx.collab.room_lost {
+            *ctx.status = "协作连接已中断，请重连后再隐藏或取消隐藏行".into();
+            return;
+        }
+        let si = *ctx.sheet_idx;
+        if ctx.net.as_ref().is_some_and(|n| n.sheet_position_pending(si)) {
+            *ctx.status = "正在等待宿主确认插删操作".into();
+            return;
+        }
+        if ctx.calc.deps_pending {
+            *ctx.status = "大型工作簿正在后台构建依赖图，请稍候再操作".into();
+            return;
+        }
     }
     if host.prot_denied(ProtOp::FormatRows, "隐藏或取消隐藏行") {
         return;
@@ -1139,8 +1155,24 @@ pub(crate) fn set_cols_hidden_intervals_undoable(
     if raw_intervals.is_empty() {
         return;
     }
-    if host.edit_blocked() {
+    if host.waiting_for_shared_snapshot() {
         return;
+    }
+    {
+        let ctx = host.ctx_mut();
+        if ctx.collab.room_lost {
+            *ctx.status = "协作连接已中断，请重连后再隐藏或取消隐藏列".into();
+            return;
+        }
+        let si = *ctx.sheet_idx;
+        if ctx.net.as_ref().is_some_and(|n| n.sheet_position_pending(si)) {
+            *ctx.status = "正在等待宿主确认插删操作".into();
+            return;
+        }
+        if ctx.calc.deps_pending {
+            *ctx.status = "大型工作簿正在后台构建依赖图，请稍候再操作".into();
+            return;
+        }
     }
     if host.prot_denied(ProtOp::FormatColumns, "隐藏或取消隐藏列") {
         return;

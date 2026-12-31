@@ -29,10 +29,12 @@ pub(crate) use markdown::{
     read_test_perf_counters as read_md_perf_counters,
     reset_test_perf_counters as reset_md_perf_counters,
 };
+mod ai_objects_ops;
 mod pasted_paths;
 mod attachment_batch;
 mod profile;
-mod style;
+mod sheet_objects_read;
+pub(crate) mod style;
 use style::{ai_style_modifier, AiStyleSpec, AI_STYLE_RANGE_MAX_CELLS};
 mod workbook_commands;
 #[cfg(test)]
@@ -2168,6 +2170,7 @@ impl SheetApp {
                     json!({"ok": true, "overview": build_workbook_context(self, sheet, selection)}),
                 )
             }
+            "inspect_sheet_objects" => self.tool_inspect_sheet_objects(&tc.arguments).into(),
             "inspect_sheet" | "search_cells" | "eval_preview" => {
                 let tc = tc.clone();
                 self.with_calculated_ai_view(ctx, Box::new(move |view| match tc.name.as_str() {
@@ -2529,12 +2532,210 @@ impl SheetApp {
         if keys.is_empty() {
             return Err(("写入失败".into(), json!({"ok": false, "error": "没有有效的单元格坐标"})));
         }
+        if self.wb.sheet(si).protection.as_ref().is_some_and(|p| p.sheet)
+            && parsed
+                .iter()
+                .any(|e| e.style.locked.is_some() || e.style.hidden.is_some())
+        {
+            return Err((
+                "写入被保护拒绝".into(),
+                json!({"ok": false, "error": "工作表已受保护，不能更改单元格锁定或隐藏公式属性"}),
+            ));
+        }
         if self.preflight_cell_write_access(
             si,
             "AI 写入单元格",
             parsed.iter().map(|e| ((e.row, e.col), e.cell.is_some(), e.has_style())),
         ).is_err() {
             return Err(("写入被保护/锁定拒绝".into(), json!({"ok": false, "error": self.status})));
+        }
+
+        let has_rich = parsed.iter().any(|e| e.rich_runs.is_some());
+        if has_rich {
+            if self.doc.collab.room_lost {
+                return Err((
+                    "写入失败".into(),
+                    json!({"ok": false, "error": "协作连接中断，重连后再写入富文本单元格"}),
+                ));
+            }
+            let base_style_count = self.wb.styles.len();
+            let defer_style_intern = self.net.is_some();
+            let mut staged_styles = self.wb.styles.clone();
+            let mut room_sim_styles = defer_style_intern.then(|| self.wb.styles.clone());
+            let mut intent = sheetcore::tx::SheetPasteIntent::new(si);
+            let mut req = crate::tx_exec::AccessRequirements::for_sheet(si);
+            let mut cell_map: std::collections::BTreeMap<
+                (u32, u32),
+                (
+                    Option<Cell>,
+                    Option<sheetcore::style::CellStyle>,
+                    sheetcore::tx::PasteRichWrite,
+                ),
+            > = std::collections::BTreeMap::new();
+            for edit in &parsed {
+                let (r, c) = (edit.row, edit.col);
+                let entry = cell_map.entry((r, c)).or_insert_with(|| {
+                    (None, None, sheetcore::tx::PasteRichWrite::Preserve)
+                });
+                if let Some(ref cell) = edit.cell {
+                    entry.0 = Some(cell.clone());
+                    req.content_cells.push((r, c));
+                    entry.2 = match &edit.rich_runs {
+                        Some(runs) => sheetcore::tx::PasteRichWrite::Set(runs.clone()),
+                        None => sheetcore::tx::PasteRichWrite::Clear,
+                    };
+                }
+                if edit.has_style() {
+                    let st = entry.1.get_or_insert_with(|| {
+                        let sid = self.wb.sheet(si).style_of(r, c);
+                        self.wb.styles.get(sid).clone()
+                    });
+                    edit.apply_style(st);
+                    req.format_cell_coords.push((r, c));
+                }
+                if edit.rich_runs.is_some() {
+                    req.format_cell_coords.push((r, c));
+                }
+            }
+            for ((r, c), (cell, style_opt, rich)) in cell_map {
+                let style = if let Some(st) = style_opt {
+                    let orig_sid = self.wb.sheet(si).style_of(r, c);
+                    let Some(nsid) = staged_styles.try_intern_derived(orig_sid, st) else {
+                        let reason = "工作簿格式数量已达上限，未写入本次修改";
+                        return Err((reason.into(), json!({"ok": false, "error": reason})));
+                    };
+                    if nsid == orig_sid {
+                        None
+                    } else if !defer_style_intern || usize::from(nsid) < base_style_count {
+                        Some(sheetcore::tx::PasteStyleWrite::Id(nsid))
+                    } else {
+                        let resolved_st = staged_styles.get(nsid).clone();
+                        let quote_prefix = staged_styles.quote_of(nsid);
+                        if let Some(sim) = room_sim_styles.as_mut()
+                            && sim
+                                .try_intern_with_ext(
+                                    resolved_st.clone(),
+                                    sheetcore::style_theme::XfTheme::default(),
+                                    None,
+                                    quote_prefix,
+                                )
+                                .is_none()
+                        {
+                            let reason = "工作簿格式数量已达上限，未写入本次修改";
+                            return Err((reason.into(), json!({"ok": false, "error": reason})));
+                        }
+                        Some(sheetcore::tx::PasteStyleWrite::Style {
+                            style: resolved_st,
+                            quote_prefix,
+                        })
+                    }
+                } else {
+                    None
+                };
+                if cell.is_none()
+                    && style.is_none()
+                    && !matches!(rich, sheetcore::tx::PasteRichWrite::Set(_))
+                {
+                    continue;
+                }
+                intent.writes.push(sheetcore::tx::PasteCellWrite {
+                    row: r,
+                    col: c,
+                    cell,
+                    dynamic: None,
+                    style,
+                    rich,
+                });
+            }
+            if intent.writes.is_empty() {
+                return Ok((
+                    WrittenCells {
+                        sheet_id: self.wb.sheet(si).identity,
+                        label: "写入 0 个单元格".into(),
+                        metadata: json!({"ok": true, "written": 0}),
+                        sample_limit: 12,
+                        keys: Vec::new(),
+                    },
+                    Vec::new(),
+                ));
+            }
+            let queued_before = self.last_forward_paste_tx();
+            let prev_styles = (!defer_style_intern)
+                .then(|| std::mem::replace(&mut self.wb.styles, staged_styles));
+            let paste_res =
+                self.execute_sheet_paste_edit(intent, &req, "AI 写入", (si, keys[0].0, keys[0].1));
+            match paste_res {
+                Ok(crate::tx_exec::ValuesBatchOutcome::Committed(_)) => {
+                    return Ok((
+                        WrittenCells {
+                            sheet_id: self.wb.sheet(si).identity,
+                            label: format!("写入 {} 个单元格", parsed.len()),
+                            metadata: json!({"ok": true, "written": parsed.len()}),
+                            sample_limit: 12,
+                            keys,
+                        },
+                        Vec::new(),
+                    ));
+                }
+                Ok(crate::tx_exec::ValuesBatchOutcome::NoOp) => {
+                    if let Some(ps) = prev_styles {
+                        self.wb.styles = ps;
+                    }
+                    return Ok((
+                        WrittenCells {
+                            sheet_id: self.wb.sheet(si).identity,
+                            label: "写入 0 个单元格".into(),
+                            metadata: json!({"ok": true, "written": 0}),
+                            sample_limit: 12,
+                            keys: Vec::new(),
+                        },
+                        Vec::new(),
+                    ));
+                }
+                Ok(crate::tx_exec::ValuesBatchOutcome::QueuedInRoom) => {
+                    if let Some(ps) = prev_styles {
+                        self.wb.styles = ps;
+                    }
+                    let tx_id = self
+                        .last_forward_paste_tx()
+                        .filter(|&x| Some(x) != queued_before);
+                    return Ok((
+                        WrittenCells {
+                            sheet_id: self.wb.sheet(si).identity,
+                            label: format!("写入 {} 个单元格（等待协作确认）", parsed.len()),
+                            metadata: json!({
+                                "ok": true,
+                                "written": parsed.len(),
+                                "pending_room_tx": tx_id,
+                                "pending_conditional_paste": true,
+                            }),
+                            sample_limit: 12,
+                            keys,
+                        },
+                        Vec::new(),
+                    ));
+                }
+                Err(
+                    sheetcore::tx::TxError::CollabRejected | sheetcore::tx::TxError::WriteBlocked,
+                ) => {
+                    if let Some(ps) = prev_styles {
+                        self.wb.styles = ps;
+                    }
+                    return Err((
+                        "写入被保护/锁定拒绝".into(),
+                        json!({"ok": false, "error": self.status}),
+                    ));
+                }
+                Err(err) => {
+                    if let Some(ps) = prev_styles {
+                        self.wb.styles = ps;
+                    }
+                    return Err((
+                        "写入失败".into(),
+                        json!({"ok": false, "error": err.message()}),
+                    ));
+                }
+            }
         }
 
         let original_styles = self.wb.styles.clone();
@@ -2823,6 +3024,14 @@ impl SheetApp {
             return Err(("设置样式失败".into(), json!({"ok": false, "error": "range 格式无效"})));
         };
         let style = AiStyleSpec::parse(args, rect)?;
+        if self.wb.sheet(si).protection.as_ref().is_some_and(|p| p.sheet)
+            && (style.locked.is_some() || style.hidden.is_some())
+        {
+            return Err((
+                "设置样式被保护拒绝".into(),
+                json!({"ok": false, "error": "工作表已受保护，不能更改单元格锁定或隐藏公式属性"}),
+            ));
+        }
         let (r1, c1, r2, c2) = rect;
         let visible_rects = {
             let scoped = AiSelectionScope::enter(self, si, r1, c1, r2, c2);
@@ -2923,6 +3132,14 @@ impl SheetApp {
         let Some(si) = self.wb.sheets.iter().position(|s| s.identity == prepared.sheet_id) else {
             return ("设置样式失败".into(), json!({"ok": false, "error": "目标工作表已变更"}));
         };
+        if self.wb.sheet(si).protection.as_ref().is_some_and(|p| p.sheet)
+            && (prepared.style.locked.is_some() || prepared.style.hidden.is_some())
+        {
+            return (
+                "设置样式被保护拒绝".into(),
+                json!({"ok": false, "error": "工作表已受保护，不能更改单元格锁定或隐藏公式属性"}),
+            );
+        }
         let (r1, c1, r2, c2) = prepared.rect;
         let span = range_label((r1, c1), (r2, c2));
         match prepared.payload {
@@ -3106,6 +3323,14 @@ impl SheetApp {
             Ok(spec) => spec,
             Err(error) => return error,
         };
+        if self.wb.sheet(si).protection.as_ref().is_some_and(|p| p.sheet)
+            && (spec.locked.is_some() || spec.hidden.is_some())
+        {
+            return (
+                "设置样式被保护拒绝".into(),
+                json!({"ok": false, "error": "工作表已受保护，不能更改单元格锁定或隐藏公式属性"}),
+            );
+        }
         let generation = self.doc_gen;
         let applied = {
             let scoped = AiSelectionScope::enter(self, si, r1, c1, r2, c2);
@@ -3279,16 +3504,8 @@ impl SheetApp {
             Ok(parsed) => parsed,
             Err(error) => return error,
         };
-        let coords: Vec<_> = parsed_ops.iter().map(|(_,r,c,_,_,_)| (*r,*c)).collect();
-        let touches_threads = parsed_ops.iter().any(|(action, r, c, _, _, threaded)| {
-            let key = sheetcore::model::CellRef::new(*r, *c);
-            match action.as_str() {
-                "set" => *threaded || self.wb.sheet(si).threads.contains_key(&key),
-                "delete" => self.wb.sheet(si).threads.contains_key(&key),
-                "reply" | "resolve" | "reopen" => true,
-                _ => false,
-            }
-        });
+        let coords = comment_plan::coords(&parsed_ops);
+        let touches_threads = comment_plan::touches_threads(self.wb.sheet(si), &parsed_ops);
         if !self.thread_change_allowed(touches_threads)
             || !self.preflight_comment_write_on(si, &coords, "AI 批量管理批注")
         {
@@ -3348,7 +3565,7 @@ impl SheetApp {
                 draft.threads.insert(sheetcore::model::CellRef::new(r, c), tc.clone());
             }
         }
-        let (applied, skipped, errors, removed) =
+        let (applied, skipped, errors, removed, pin_plan) =
             comment_plan::apply(&mut draft, parsed_ops, &default_author, &ts);
 
         let mut note_diffs = Vec::new();
@@ -3404,6 +3621,8 @@ impl SheetApp {
         }
 
         let mut unsent_cells: Vec<String> = Vec::new();
+        let mut unsent_set: std::collections::HashSet<(u32, u32)> =
+            std::collections::HashSet::new();
         if !note_diffs.is_empty() || !thread_diffs.is_empty() {
             let delegated_scope = self
                 .net
@@ -3412,6 +3631,7 @@ impl SheetApp {
             // Colleagues already have every cell sent before a failure: keep exactly those
             // locally and drop the rest, so that all copies stay the same.
             let unsent = self.send_comment_diffs_ordered(si, &note_diffs, &thread_diffs, true);
+            unsent_set = unsent.iter().copied().collect();
             unsent_cells = unsent.iter().map(|&(r, c)| cell_name(r, c)).collect();
             note_diffs.retain(|(pos, _, _)| !unsent.contains(pos));
             thread_diffs.retain(|(pos, _, _)| !unsent.contains(pos));
@@ -3445,6 +3665,23 @@ impl SheetApp {
                 Vec::new(),
             );
             drop(delegated_scope);
+        }
+
+        if !pin_plan.is_empty() {
+            for key in pin_plan.pin {
+                if !unsent_set.contains(&(key.row, key.col)) {
+                    let sh = self.wb.sheet(si);
+                    if sh.notes.contains_key(&key) || sh.threads.contains_key(&key) {
+                        self.doc.comments.pinned_comments.insert((sheet_id, key));
+                        self.doc.comments.hidden_in_show_all.remove(&(sheet_id, key));
+                    }
+                }
+            }
+            for key in pin_plan.unpin {
+                if !unsent_set.contains(&(key.row, key.col)) {
+                    self.doc.comments.pinned_comments.remove(&(sheet_id, key));
+                }
+            }
         }
 
         let sh_name = self.wb.sheet(si).name.clone();
@@ -3555,7 +3792,563 @@ impl SheetApp {
                     new_name, format!("重命名「{name}」→「{new_name}」"), "目标名称无效或重名",
                 )
             }
+            "delete" => {
+                if !self.can_change_sheets() {
+                    return ("删除工作表失败".into(), json!({"ok": false, "error": self.status}));
+                }
+                let Some(i) = self.resolve_sheet_index(Some(name)) else {
+                    return ("删除工作表失败".into(), json!({"ok": false, "error": "未找到工作表"}));
+                };
+                let visible_others = self
+                    .wb
+                    .sheets
+                    .iter()
+                    .enumerate()
+                    .filter(|&(idx, s)| idx != i && !s.is_hidden())
+                    .count();
+                if visible_others == 0 {
+                    return ("删除工作表失败".into(), json!({"ok": false, "error": "工作簿至少需要保留一张可见工作表"}));
+                }
+                let cur_name = self.wb.sheet(i).name.clone();
+                self.ai_submit_sheet_tab(
+                    sheetcore::tx::SheetTabIntent::Delete { index: i },
+                    &cur_name,
+                    format!("删除工作表「{cur_name}」"),
+                    "无法删除该工作表",
+                )
+            }
+            "duplicate" | "copy" => {
+                if !self.can_change_sheets() {
+                    return ("复制工作表失败".into(), json!({"ok": false, "error": self.status}));
+                }
+                let Some(i) = self.resolve_sheet_index(Some(name)) else {
+                    return ("复制工作表失败".into(), json!({"ok": false, "error": "未找到工作表"}));
+                };
+                let src_name = self.wb.sheet(i).name.clone();
+                let target_name = args
+                    .get("new_name")
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned)
+                    .unwrap_or_else(|| {
+                        let mut n = 2usize;
+                        loop {
+                            let suffix = format!(" ({n})");
+                            let max_base = 31usize.saturating_sub(suffix.chars().count());
+                            let base: String = src_name.chars().take(max_base).collect();
+                            let cand = format!("{base}{suffix}");
+                            if !self
+                                .wb
+                                .sheets
+                                .iter()
+                                .any(|s| s.name.eq_ignore_ascii_case(&cand))
+                            {
+                                break cand;
+                            }
+                            n += 1;
+                        }
+                    });
+                self.ai_submit_sheet_tab(
+                    sheetcore::tx::SheetTabIntent::Duplicate {
+                        from: i,
+                        to: i + 1,
+                        name: target_name.clone(),
+                    },
+                    &target_name,
+                    format!("复制工作表「{src_name}」→「{target_name}」"),
+                    "复制工作表失败或目标名称无效/重名",
+                )
+            }
+            "move" => {
+                if !self.can_change_sheets() {
+                    return ("移动工作表失败".into(), json!({"ok": false, "error": self.status}));
+                }
+                let Some(i) = self.resolve_sheet_index(Some(name)) else {
+                    return ("移动工作表失败".into(), json!({"ok": false, "error": "未找到工作表"}));
+                };
+                let Some(to) = args
+                    .get("to_index")
+                    .and_then(|v| v.as_u64())
+                    .and_then(|v| usize::try_from(v).ok())
+                    .or_else(|| {
+                        args.get("position")
+                            .and_then(|v| v.as_u64())
+                            .and_then(|v| usize::try_from(v).ok())
+                            .map(|p| p.saturating_sub(1))
+                    })
+                else {
+                    return ("移动工作表失败".into(), json!({"ok": false, "error": "缺少 to_index 或 position"}));
+                };
+                if to >= self.wb.sheets.len() {
+                    return (
+                        "移动工作表失败".into(),
+                        json!({"ok": false, "error": format!("目标位置 {to} 超出工作表数量 {}", self.wb.sheets.len())}),
+                    );
+                }
+                let cur_name = self.wb.sheet(i).name.clone();
+                if i == to {
+                    return (format!("工作表「{cur_name}」已在目标位置"), json!({"ok": true, "sheet": cur_name, "changed": false}));
+                }
+                self.ai_submit_sheet_tab(
+                    sheetcore::tx::SheetTabIntent::Move { from: i, to },
+                    &cur_name,
+                    format!("移动工作表「{cur_name}」至第 {} 位", to + 1),
+                    "移动工作表失败",
+                )
+            }
+            "hide" | "unhide" | "show" | "very_hidden" => {
+                if !self.can_change_sheets() {
+                    return ("调整工作表可见性失败".into(), json!({"ok": false, "error": self.status}));
+                }
+                let Some(i) = self.resolve_sheet_index(Some(name)) else {
+                    return ("调整工作表可见性失败".into(), json!({"ok": false, "error": "未找到工作表"}));
+                };
+                let visibility = match op {
+                    "hide" => sheetcore::model::SheetVisibility::Hidden,
+                    "very_hidden" => sheetcore::model::SheetVisibility::VeryHidden,
+                    _ => sheetcore::model::SheetVisibility::Visible,
+                };
+                if visibility != sheetcore::model::SheetVisibility::Visible {
+                    let visible_others = self
+                        .wb
+                        .sheets
+                        .iter()
+                        .enumerate()
+                        .filter(|&(idx, s)| idx != i && !s.is_hidden())
+                        .count();
+                    if visible_others == 0 {
+                        return ("隐藏工作表失败".into(), json!({"ok": false, "error": "工作簿至少需要保留一张可见工作表"}));
+                    }
+                }
+                let cur_name = self.wb.sheet(i).name.clone();
+                let verb = match visibility {
+                    sheetcore::model::SheetVisibility::Visible => "取消隐藏",
+                    sheetcore::model::SheetVisibility::Hidden => "隐藏",
+                    sheetcore::model::SheetVisibility::VeryHidden => "深度隐藏",
+                };
+                self.ai_submit_sheet_tab(
+                    sheetcore::tx::SheetTabIntent::Visibility { index: i, visibility },
+                    &cur_name,
+                    format!("{verb}工作表「{cur_name}」"),
+                    "调整工作表可见性失败",
+                )
+            }
+            "tab_color" => {
+                if self.doc.collab.room_lost {
+                    return ("设置标签色失败".into(), json!({"ok": false, "error": "协作连接中断，重连后再修改标签颜色"}));
+                }
+                if self.wb.protection.as_ref().is_some_and(|p| p.lock_structure) {
+                    return ("设置标签色失败".into(), json!({"ok": false, "error": "工作簿结构受保护，无法修改标签颜色"}));
+                }
+                let Some(i) = self.resolve_sheet_index(Some(name)) else {
+                    return ("设置标签色失败".into(), json!({"ok": false, "error": "未找到工作表"}));
+                };
+                let color_val = args.get("tab_color").or_else(|| args.get("color_hex"));
+                let after = match color_val {
+                    None | Some(JsonValue::Null) => None,
+                    Some(JsonValue::String(s))
+                        if s.trim().is_empty() || s.eq_ignore_ascii_case("none") =>
+                    {
+                        None
+                    }
+                    Some(JsonValue::String(s)) => match parse_hex_rgb(s) {
+                        Some(rgb) => Some(rgb),
+                        None => {
+                            return ("设置标签色失败".into(), json!({"ok": false, "error": "tab_color 应为 #RRGGBB 或 null"}));
+                        }
+                    },
+                    Some(_) => {
+                        return ("设置标签色失败".into(), json!({"ok": false, "error": "tab_color 应为 #RRGGBB 或 null"}));
+                    }
+                };
+                let cur_name = self.wb.sheet(i).name.clone();
+                let before = self.wb.sheet(i).tab_color;
+                match self.commit_peer_eq_meta(
+                    i,
+                    format!("AI 设置工作表「{cur_name}」标签颜色"),
+                    sheetcore::sync::SheetMetaKind::TabColor { before, after },
+                ) {
+                    Ok(changed) => (
+                        format!("设置「{cur_name}」标签颜色"),
+                        json!({"ok": true, "sheet": cur_name, "changed": changed}),
+                    ),
+                    Err(err) => ("设置标签色失败".into(), json!({"ok": false, "error": err})),
+                }
+            }
             _ => ("工作表操作失败".into(), json!({"ok": false, "error": "未知 op"})),
+        }
+    }
+
+    pub(crate) fn tool_inspect_sheet_objects(&self, args: &JsonValue) -> (String, JsonValue) {
+        let Some(si) = self.resolve_sheet_index(args.get("sheet").and_then(|v| v.as_str())) else {
+            return (
+                "读取工作表对象失败".into(),
+                json!({"ok": false, "error": "未找到指定工作表"}),
+            );
+        };
+        let kinds = match sheet_objects_read::parse_object_kinds(args) {
+            Ok(k) => k,
+            Err(err) => {
+                return (
+                    "读取工作表对象失败".into(),
+                    json!({"ok": false, "error": err}),
+                );
+            }
+        };
+        let val = sheet_objects_read::inspect_sheet_objects(&self.wb, si, kinds.as_deref());
+        let sh_name = self.wb.sheet(si).name.as_str();
+        (format!("读取工作表对象与元数据 · {sh_name}"), val)
+    }
+
+    fn ai_commit_sheet_paste_helper(
+        &mut self,
+        intent: sheetcore::tx::SheetPasteIntent,
+        label: &str,
+        focus: (usize, u32, u32),
+        edit_formats: bool,
+    ) -> Result<(bool, Option<u64>), String> {
+        if self.doc.collab.room_lost {
+            return Err("协作连接中断，重连后再执行该表格操作".into());
+        }
+        if !intent.hyperlinks.is_empty()
+            && self
+                .wb
+                .sheet(intent.sheet)
+                .protection
+                .as_ref()
+                .is_some_and(|p| !p.can(sheetcore::protection::ProtOp::InsertHyperlinks))
+        {
+            return Err("受保护工作表禁止插入或修改超链接".into());
+        }
+        if !intent.threads.is_empty() && !self.thread_change_allowed(true) {
+            return Err(if self.status.is_empty() {
+                "当前协作会话不支持修改线程批注".into()
+            } else {
+                self.status.clone()
+            });
+        }
+        let mut req = crate::tx_exec::AccessRequirements::for_sheet(intent.sheet);
+        if let Some((ref removed, ref added)) = intent.merges {
+            for &r in removed.iter().chain(added.iter()) {
+                req.content_rects.push(r);
+                req.format_cell_rects.push(r);
+            }
+        }
+        for w in &intent.writes {
+            if w.cell.is_some() {
+                req.content_cells.push((w.row, w.col));
+            }
+            if w.style.is_some() || !matches!(w.rich, sheetcore::tx::PasteRichWrite::Preserve) {
+                req.format_cell_coords.push((w.row, w.col));
+            }
+        }
+        for &(pos, _) in &intent.hyperlinks {
+            req.content_cells.push(pos);
+        }
+        for &(pos, _) in &intent.notes {
+            req.content_cells.push(pos);
+            req.edit_objects = true;
+        }
+        for &(pos, _) in &intent.threads {
+            req.content_cells.push(pos);
+            req.edit_objects = true;
+        }
+        if edit_formats {
+            req.format_cells = true;
+        }
+        let queued_before = self.last_forward_paste_tx();
+        match self.execute_sheet_paste_edit(intent, &req, label, focus) {
+            Ok(crate::tx_exec::ValuesBatchOutcome::Committed(_)) => Ok((true, None)),
+            Ok(crate::tx_exec::ValuesBatchOutcome::NoOp) => Ok((false, None)),
+            Ok(crate::tx_exec::ValuesBatchOutcome::QueuedInRoom) => {
+                let id = self.last_forward_paste_tx().filter(|&x| Some(x) != queued_before);
+                Ok((true, id))
+            }
+            Err(sheetcore::tx::TxError::CollabRejected | sheetcore::tx::TxError::WriteBlocked) => {
+                Err(if self.status.is_empty() {
+                    "操作被工作表保护或协作锁拒绝".into()
+                } else {
+                    self.status.clone()
+                })
+            }
+            Err(err) => Err(err.message().to_owned()),
+        }
+    }
+
+    fn ai_commit_cell_batch_helper(
+        &mut self,
+        intent: sheetcore::tx::CellBatchIntent,
+        label: &str,
+        focus: (usize, u32, u32),
+    ) -> Result<bool, String> {
+        if intent.is_empty() {
+            return Ok(false);
+        }
+        match self.execute_cell_batch_edit(intent, label, focus) {
+            Ok(outcome) => Ok(outcome.entry_id != 0),
+            Err(sheetcore::tx::TxError::CollabRejected | sheetcore::tx::TxError::WriteBlocked) => {
+                Err(if self.status.is_empty() {
+                    "操作被工作表保护或协作锁拒绝".into()
+                } else {
+                    self.status.clone()
+                })
+            }
+            Err(err) => Err(err.message().to_owned()),
+        }
+    }
+
+    pub(super) fn tool_ai_hyperlinks(&mut self, sheet: Option<&str>, ops: &[JsonValue]) -> (String, JsonValue) {
+        if self.doc.collab.room_lost {
+            return ("超链接操作失败".into(), json!({"ok": false, "error": "协作连接中断，重连后再管理超链接"}));
+        }
+        let Some(si) = self.resolve_sheet_index(sheet) else {
+            return ("超链接操作失败".into(), json!({"ok": false, "error": "未找到工作表"}));
+        };
+        if self
+            .wb
+            .sheet(si)
+            .protection
+            .as_ref()
+            .is_some_and(|p| !p.can(sheetcore::protection::ProtOp::InsertHyperlinks))
+        {
+            return ("超链接操作失败".into(), json!({"ok": false, "error": "受保护工作表禁止插入或修改超链接"}));
+        }
+        let (intent, _meta, summary) = match ai_objects_ops::plan_hyperlinks_paste(&self.wb, si, ops) {
+            Ok(v) => v,
+            Err(e) => return ("超链接操作失败".into(), json!({"ok": false, "error": e})),
+        };
+        let focus = intent
+            .hyperlinks
+            .first()
+            .map(|&((r, c), _)| (si, r, c))
+            .unwrap_or((si, 0, 0));
+        match self.ai_commit_sheet_paste_helper(intent, "AI 管理超链接", focus, false) {
+            Ok((changed, Some(tx_id))) => (summary.clone(), json!({"ok": true, "pending_room_tx": tx_id, "pending_conditional_paste": true, "summary": summary, "changed": changed})),
+            Ok((changed, None)) => (summary.clone(), json!({"ok": true, "summary": summary, "changed": changed})),
+            Err(e) => ("超链接操作失败".into(), json!({"ok": false, "error": e})),
+        }
+    }
+
+    pub(super) fn tool_ai_table(&mut self, sheet: Option<&str>, range: &str, spec: &JsonValue) -> (String, JsonValue) {
+        if self.doc.collab.room_lost {
+            return ("超级表操作失败".into(), json!({"ok": false, "error": "协作连接中断，重连后再管理超级表"}));
+        }
+        let Some(si) = self.resolve_sheet_index(sheet) else {
+            return ("超级表操作失败".into(), json!({"ok": false, "error": "未找到工作表"}));
+        };
+        let rect = if range.trim().is_empty() {
+            if si == self.sheet_idx {
+                self.sel_rect()
+            } else {
+                (0, 0, 0, 0)
+            }
+        } else {
+            match checked_ai_range(range) {
+                Some(r) => r,
+                None => return ("超级表操作失败".into(), json!({"ok": false, "error": "range 格式无效"})),
+            }
+        };
+        let (intents, summary) = match ai_objects_ops::plan_table_intents(&self.wb, si, rect, spec) {
+            Ok(v) => v,
+            Err(e) => return ("超级表操作失败".into(), json!({"ok": false, "error": e})),
+        };
+        if self.net.is_some() && intents.len() > 1 {
+            return (
+                "超级表操作失败".into(),
+                json!({"ok": false, "error": "协作模式下超级表请每次只提交单项修改（例如分开修改样式与汇总行）"}),
+            );
+        }
+        let mut any_changed = false;
+        for intent in intents {
+            match self.execute_table_intent_tracked(intent) {
+                Ok((_, Some(tx_id))) => {
+                    return (
+                        summary.clone(),
+                        json!({"ok": true, "pending_room_tx": tx_id, "pending_canvas_objects": true, "summary": summary}),
+                    );
+                }
+                Ok((changed, None)) => any_changed |= changed,
+                Err(e) => return ("超级表操作失败".into(), json!({"ok": false, "error": e})),
+            }
+        }
+        (summary.clone(), json!({"ok": true, "summary": summary, "changed": any_changed}))
+    }
+
+    pub(super) fn tool_ai_canvas_patch(
+        &mut self,
+        si: usize,
+        patch: sheetcore::tx::CanvasObjectsPatch,
+        label: &str,
+        summary: String,
+    ) -> (String, JsonValue) {
+        if self.doc.collab.room_lost {
+            return (
+                format!("{label}失败"),
+                json!({"ok": false, "error": "协作连接中断，重连后再编辑图形或图片"}),
+            );
+        }
+        if self.wb.sheet(si).protection.as_ref().is_some_and(|p| !p.can(sheetcore::protection::ProtOp::EditObjects)) {
+            return (format!("{label}失败"), json!({"ok": false, "error": "受保护工作表禁止编辑图形或对象"}));
+        }
+        if self.net.is_some() {
+            match self.submit_canvas_objects_in_room(patch) {
+                Ok(tx_id) => {
+                    return (
+                        summary.clone(),
+                        json!({"ok": true, "pending_room_tx": tx_id, "pending_canvas_objects": true, "summary": summary}),
+                    );
+                }
+                Err(err) => return (format!("{label}失败"), json!({"ok": false, "error": err})),
+            }
+        }
+        let focus = (si, self.sel.0, self.sel.1);
+        match self.execute_local_tx(
+            sheetcore::tx::TxIntent::CanvasObjects {
+                patch: Arc::new(patch),
+                forward: true,
+            },
+            Some(label.to_owned()),
+            focus,
+        ) {
+            Ok(_) => (summary.clone(), json!({"ok": true, "summary": summary})),
+            Err(sheetcore::tx::TxError::NoOp) => (summary.clone(), json!({"ok": true, "summary": summary, "changed": false})),
+            Err(err) => (format!("{label}失败"), json!({"ok": false, "error": err.message()})),
+        }
+    }
+
+    pub(super) fn tool_ai_shape(&mut self, sheet: Option<&str>, spec: &JsonValue) -> (String, JsonValue) {
+        let Some(si) = self.resolve_sheet_index(sheet) else {
+            return ("形状操作失败".into(), json!({"ok": false, "error": "未找到工作表"}));
+        };
+        let (patch, summary) = match ai_objects_ops::plan_shape_canvas_patch(&self.wb, si, spec) {
+            Ok(v) => v,
+            Err(e) => return ("形状操作失败".into(), json!({"ok": false, "error": e})),
+        };
+        self.tool_ai_canvas_patch(si, patch, "AI 管理形状", summary)
+    }
+
+    pub(super) fn tool_ai_manage_images(&mut self, sheet: Option<&str>, spec: &JsonValue) -> (String, JsonValue) {
+        let Some(si) = self.resolve_sheet_index(sheet) else {
+            return ("图片管理失败".into(), json!({"ok": false, "error": "未找到工作表"}));
+        };
+        let op = spec
+            .get("op")
+            .or_else(|| spec.get("action"))
+            .and_then(JsonValue::as_str)
+            .unwrap_or("delete")
+            .trim()
+            .to_ascii_lowercase();
+        match op.as_str() {
+            "delete" => {
+                let (patch, summary) = match ai_objects_ops::plan_delete_picture_canvas_patch(&self.wb, si, spec) {
+                    Ok(v) => v,
+                    Err(e) => return ("删除图片失败".into(), json!({"ok": false, "error": e})),
+                };
+                self.tool_ai_canvas_patch(si, patch, "AI 删除浮动图片", summary)
+            }
+            other => (
+                "图片管理失败".into(),
+                json!({"ok": false, "error": format!("不支持的图片管理操作：{other}（当前支持 delete）")}),
+            ),
+        }
+    }
+
+    pub(super) fn tool_ai_sparkline(&mut self, sheet: Option<&str>, spec: &JsonValue) -> (String, JsonValue) {
+        if self.doc.collab.room_lost {
+            return ("迷你图操作失败".into(), json!({"ok": false, "error": "协作连接中断，重连后再管理迷你图"}));
+        }
+        let Some(si) = self.resolve_sheet_index(sheet) else {
+            return ("迷你图操作失败".into(), json!({"ok": false, "error": "未找到工作表"}));
+        };
+        if self.wb.sheet(si).protection.as_ref().is_some_and(|p| !p.can(sheetcore::protection::ProtOp::EditObjects)) {
+            return ("迷你图操作失败".into(), json!({"ok": false, "error": "受保护工作表禁止编辑迷你图"}));
+        }
+        let (kind, summary) = match ai_objects_ops::plan_sparklines_meta(&self.wb, si, spec) {
+            Ok(v) => v,
+            Err(e) => return ("迷你图操作失败".into(), json!({"ok": false, "error": e})),
+        };
+        match self.commit_peer_eq_meta(si, "AI 管理迷你图", kind) {
+            Ok(changed) => (summary.clone(), json!({"ok": true, "summary": summary, "changed": changed})),
+            Err(e) => ("迷你图操作失败".into(), json!({"ok": false, "error": e})),
+        }
+    }
+
+    pub(super) fn tool_ai_defined_names(&mut self, ops: &[JsonValue]) -> (String, JsonValue) {
+        if self.doc.collab.room_lost {
+            return ("名称管理器操作失败".into(), json!({"ok": false, "error": "协作连接中断，重连后再管理定义名称"}));
+        }
+        if self.net.is_some() {
+            if ops.len() > 1 {
+                return (
+                    "名称管理器操作失败".into(),
+                    json!({"ok": false, "error": "协作模式下名称管理器每次仅支持提交单项修改，请拆分提交"}),
+                );
+            }
+            let Some(op) = ops.first() else {
+                return ("名称管理器操作失败".into(), json!({"ok": false, "error": "ops 不能为空"}));
+            };
+            let (intent, summary) = match ai_objects_ops::plan_defined_name_intent(&self.wb, op) {
+                Ok(v) => v,
+                Err(e) => return ("名称管理器操作失败".into(), json!({"ok": false, "error": e})),
+            };
+            return match self.request_room_defined_names_tracked(intent) {
+                Ok(Some(tx_id)) => (
+                    summary.clone(),
+                    json!({"ok": true, "pending_room_tx": tx_id, "pending_canvas_objects": true, "summary": summary}),
+                ),
+                Ok(None) => (summary.clone(), json!({"ok": true, "summary": summary, "changed": false})),
+                Err(err) => {
+                    let msg = if matches!(err, sheetcore::tx::TxError::CollabRejected) && !self.status.is_empty() {
+                        self.status.clone()
+                    } else {
+                        err.message().to_owned()
+                    };
+                    ("名称管理器操作失败".into(), json!({"ok": false, "error": msg}))
+                }
+            };
+        }
+        let mut summaries = Vec::new();
+        let mut changed_any = false;
+        let focus = (self.sheet_idx, self.sel.0, self.sel.1);
+        for op in ops {
+            let (intent, summary) = match ai_objects_ops::plan_defined_name_intent(&self.wb, op) {
+                Ok(v) => v,
+                Err(e) => return ("名称管理器操作失败".into(), json!({"ok": false, "error": e})),
+            };
+            match self.submit_defined_name_intent(intent, "AI 管理定义名称", focus) {
+                Ok(changed) => {
+                    changed_any |= changed;
+                    summaries.push(summary);
+                }
+                Err(err) => {
+                    let msg = if matches!(err, sheetcore::tx::TxError::CollabRejected) && !self.status.is_empty() {
+                        self.status.clone()
+                    } else {
+                        err.message().to_owned()
+                    };
+                    return ("名称管理器操作失败".into(), json!({"ok": false, "error": msg}));
+                }
+            }
+        }
+        let summary = summaries.join("；");
+        (summary.clone(), json!({"ok": true, "summary": summary, "changed": changed_any}))
+    }
+
+    pub(super) fn tool_ai_sheet_protection(&mut self, sheet: Option<&str>, spec: &JsonValue) -> (String, JsonValue) {
+        if self.doc.collab.room_lost {
+            return ("工作表保护操作失败".into(), json!({"ok": false, "error": "协作连接中断，重连后再修改工作表保护"}));
+        }
+        let Some(si) = self.resolve_sheet_index(sheet) else {
+            return ("工作表保护操作失败".into(), json!({"ok": false, "error": "未找到工作表"}));
+        };
+        let (kind, summary) = match ai_objects_ops::plan_sheet_protection_meta(&self.wb, si, spec) {
+            Ok(v) => v,
+            Err(e) => return ("工作表保护操作失败".into(), json!({"ok": false, "error": e})),
+        };
+        match self.commit_peer_eq_meta(si, "AI 工作表保护设置", kind) {
+            Ok(changed) => (summary.clone(), json!({"ok": true, "summary": summary, "changed": changed})),
+            Err(e) => ("工作表保护操作失败".into(), json!({"ok": false, "error": e})),
         }
     }
 
@@ -3574,14 +4367,210 @@ impl SheetApp {
             return ("数据操作未执行".into(), json!({"ok": false, "error": "正在计算上一项数据操作，请稍候"})).into();
         }
         let queued_before = self.last_forward_paste_tx();
+        let has_explicit_range = args
+            .get("range")
+            .and_then(JsonValue::as_str)
+            .is_some_and(|s| !s.trim().is_empty());
         let requested = match args.get("range") {
-            Some(_) => match checked_ai_data_range(args) {
+            Some(_) if has_explicit_range => match checked_ai_data_range(args) {
                 Some(rect) => rect,
                 None => return ("数据操作失败".into(), json!({"ok": false, "error": "range 格式无效"})).into(),
             },
-            None => self.sel_rect(),
+            Some(JsonValue::Null) | None => self.sel_rect(),
+            Some(JsonValue::String(_)) if op == "find_replace" => self.sel_rect(),
+            Some(_) => return ("数据操作失败".into(), json!({"ok": false, "error": "range 格式无效"})).into(),
         };
         let (r1,c1,r2,c2) = confirmation::data_bounds(self.wb.sheet(si), requested, op);
+        let rect = (r1, c1, r2, c2);
+        let span = range_label((r1, c1), (r2, c2));
+        // Extended data operations routed directly through M6-clean `ai_objects_ops` planners.
+        match op {
+            "merge_cells" | "merge" | "merge_across" | "merge_contents" | "unmerge_cells"
+            | "unmerge" | "unmerge_and_fill" => {
+                let mode = match ai_objects_ops::MergeMode::parse(op) {
+                    Ok(m) => m,
+                    Err(e) => return ("合并操作失败".into(), json!({"ok": false, "error": e})).into(),
+                };
+                let sep = args.get("separator").and_then(JsonValue::as_str).unwrap_or(" ");
+                let (intent, cleared, summary) =
+                    match ai_objects_ops::plan_merge_rect_with_sep(&self.wb, si, rect, mode, sep) {
+                        Ok(v) => v,
+                        Err(e) => return ("合并操作失败".into(), json!({"ok": false, "error": e})).into(),
+                    };
+                return match self.ai_commit_sheet_paste_helper(intent, "AI 合并单元格", (si, r1, c1), true) {
+                    Ok((changed, Some(id))) => (summary.clone(), json!({"ok": true, "pending_room_tx": id, "pending_conditional_paste": true, "cleared": cleared, "changed": changed})).into(),
+                    Ok((changed, None)) => (summary.clone(), json!({"ok": true, "summary": summary, "cleared": cleared, "changed": changed})).into(),
+                    Err(e) => ("合并操作失败".into(), json!({"ok": false, "error": e})).into(),
+                };
+            }
+            "clear_formats" | "clear_all" => {
+                let clear_contents = op == "clear_all";
+                let (intent, count) =
+                    match ai_objects_ops::plan_clear_formats_or_all(&self.wb, si, rect, clear_contents) {
+                        Ok(v) => v,
+                        Err(e) => return ("清除失败".into(), json!({"ok": false, "error": e})).into(),
+                    };
+                let lbl = if clear_contents { "清除全部" } else { "清除格式" };
+                return match self.ai_commit_sheet_paste_helper(intent, &format!("AI {lbl}"), (si, r1, c1), true) {
+                    Ok((changed, Some(id))) => (format!("{lbl} {span}"), json!({"ok": true, "pending_room_tx": id, "pending_conditional_paste": true, "count": count, "changed": changed})).into(),
+                    Ok((changed, None)) => (format!("{lbl} {span}"), json!({"ok": true, "count": count, "changed": changed})).into(),
+                    Err(e) => (format!("{lbl}失败"), json!({"ok": false, "error": e})).into(),
+                };
+            }
+            "multi_sort" => {
+                if self.doc.collab.room_lost {
+                    return ("多列排序失败".into(), json!({"ok": false, "error": "协作连接已断开，请重连后再排序"})).into();
+                }
+                if self.wb.sheet(si).protection.as_ref().is_some_and(|p| !p.can(sheetcore::protection::ProtOp::Sort)) {
+                    return ("多列排序失败".into(), json!({"ok": false, "error": "受保护工作表禁止排序"})).into();
+                }
+                let keys = args
+                    .get("sort_keys")
+                    .and_then(JsonValue::as_array)
+                    .map(Vec::as_slice)
+                    .unwrap_or(&[]);
+                let has_header = args.get("has_header").and_then(JsonValue::as_bool);
+                let (intent, summary) =
+                    match ai_objects_ops::plan_multi_sort(&self.wb, si, rect, keys, has_header) {
+                        Ok(v) => v,
+                        Err(e) => return ("多列排序失败".into(), json!({"ok": false, "error": e})).into(),
+                    };
+                return match self.ai_commit_cell_batch_helper(intent, "AI 多列排序", (si, r1, c1)) {
+                    Ok(changed) => (summary.clone(), json!({"ok": true, "summary": summary, "changed": changed})).into(),
+                    Err(e) => ("多列排序失败".into(), json!({"ok": false, "error": e})).into(),
+                };
+            }
+            "deduplicate" if args.get("columns").is_some() || args.get("has_header").is_some() => {
+                if self.doc.collab.room_lost {
+                    return ("去重失败".into(), json!({"ok": false, "error": "协作连接已断开，请重连后再删除重复行"})).into();
+                }
+                let cols_vec: Vec<u32> = match args.get("columns") {
+                    None | Some(JsonValue::Null) => Vec::new(),
+                    Some(JsonValue::Array(arr)) => {
+                        let mut out = Vec::with_capacity(arr.len());
+                        for item in arr {
+                            if let Some(n) = item
+                                .as_u64()
+                                .and_then(|v| u32::try_from(v).ok())
+                                .filter(|&c| c < sheetcore::sync::MAX_COLS)
+                            {
+                                out.push(n);
+                            } else if let Some(s) = item.as_str()
+                                && let Some((_, c)) = checked_address(&format!("{}1", s.trim()))
+                            {
+                                out.push(c);
+                            } else {
+                                return ("去重失败".into(), json!({"ok": false, "error": "columns 包含无效列标识"})).into();
+                            }
+                        }
+                        out
+                    }
+                    Some(_) => {
+                        return ("去重失败".into(), json!({"ok": false, "error": "columns 需为列字母或 0-based 列号数组"})).into();
+                    }
+                };
+                let has_header = args.get("has_header").and_then(JsonValue::as_bool);
+                let (intent, removed, summary) =
+                    match ai_objects_ops::plan_deduplicate_columns(&self.wb, si, rect, &cols_vec, has_header) {
+                        Ok(v) => v,
+                        Err(e) => return ("去重失败".into(), json!({"ok": false, "error": e})).into(),
+                    };
+                return match self.ai_commit_cell_batch_helper(intent, "AI 删除重复行", (si, r1, c1)) {
+                    Ok(changed) => (summary.clone(), json!({"ok": true, "summary": summary, "removed_rows": removed, "changed": changed})).into(),
+                    Err(e) => ("去重失败".into(), json!({"ok": false, "error": e})).into(),
+                };
+            }
+            "sort_asc" | "sort_desc" if args.get("has_header").is_some() => {
+                if self.doc.collab.room_lost {
+                    return ("排序失败".into(), json!({"ok": false, "error": "协作连接已断开，请重连后再排序"})).into();
+                }
+                if self.wb.sheet(si).protection.as_ref().is_some_and(|p| !p.can(sheetcore::protection::ProtOp::Sort)) {
+                    return ("排序失败".into(), json!({"ok": false, "error": "受保护工作表禁止排序"})).into();
+                }
+                let sort_col = match ai_sort_key(args, c1, c2) {
+                    Ok(col) => col,
+                    Err(err) => return (err.clone(), json!({"ok": false, "error": err})).into(),
+                };
+                let keys = [json!({"col": sort_col, "asc": op == "sort_asc"})];
+                let has_header = args.get("has_header").and_then(JsonValue::as_bool);
+                let (intent, summary) =
+                    match ai_objects_ops::plan_multi_sort(&self.wb, si, rect, &keys, has_header) {
+                        Ok(v) => v,
+                        Err(e) => return ("排序失败".into(), json!({"ok": false, "error": e})).into(),
+                    };
+                return match self.ai_commit_cell_batch_helper(intent, "AI 排序", (si, r1, c1)) {
+                    Ok(changed) => (summary.clone(), json!({"ok": true, "summary": summary, "changed": changed})).into(),
+                    Err(e) => ("排序失败".into(), json!({"ok": false, "error": e})).into(),
+                };
+            }
+            "text_to_columns" => {
+                let (intent, summary) =
+                    match ai_objects_ops::plan_text_to_columns_paste(&self.wb, si, rect, args) {
+                        Ok(v) => v,
+                        Err(e) => return ("分列失败".into(), json!({"ok": false, "error": e})).into(),
+                    };
+                return match self.ai_commit_sheet_paste_helper(intent, "AI 分列", (si, r1, c1), true) {
+                    Ok((changed, Some(id))) => (summary.clone(), json!({"ok": true, "pending_room_tx": id, "pending_conditional_paste": true, "changed": changed})).into(),
+                    Ok((changed, None)) => (summary.clone(), json!({"ok": true, "summary": summary, "changed": changed})).into(),
+                    Err(e) => ("分列失败".into(), json!({"ok": false, "error": e})).into(),
+                };
+            }
+            "flash_fill" => {
+                let (intent, summary) = match ai_objects_ops::plan_flash_fill(&self.wb, si, rect) {
+                    Ok(v) => v,
+                    Err(e) => return ("智能填充失败".into(), json!({"ok": false, "error": e})).into(),
+                };
+                return match self.ai_commit_sheet_paste_helper(intent, "AI 智能填充", (si, r1, c1), true) {
+                    Ok((changed, Some(id))) => (summary.clone(), json!({"ok": true, "pending_room_tx": id, "pending_conditional_paste": true, "changed": changed})).into(),
+                    Ok((changed, None)) => (summary.clone(), json!({"ok": true, "summary": summary, "changed": changed})).into(),
+                    Err(e) => ("智能填充失败".into(), json!({"ok": false, "error": e})).into(),
+                };
+            }
+            "find_replace" => {
+                let scope = has_explicit_range.then_some(rect);
+                let (intent, replaced, summary) =
+                    match ai_objects_ops::plan_find_replace(&self.wb, si, scope, args) {
+                        Ok(v) => v,
+                        Err(e) => return ("查找替换失败".into(), json!({"ok": false, "error": e})).into(),
+                    };
+                return match self.ai_commit_cell_batch_helper(intent, "AI 查找替换", (si, r1, c1)) {
+                    Ok(changed) => (summary.clone(), json!({"ok": true, "summary": summary, "replaced": replaced, "changed": changed})).into(),
+                    Err(e) => ("查找替换失败".into(), json!({"ok": false, "error": e})).into(),
+                };
+            }
+            "fill_blanks" => {
+                let mode = args.get("fill_mode").or_else(|| args.get("mode")).and_then(JsonValue::as_str).unwrap_or("down");
+                let fill_val = args.get("fill_value").or_else(|| args.get("value")).and_then(JsonValue::as_str);
+                let (intent, filled, summary) =
+                    match ai_objects_ops::plan_fill_blanks(&self.wb, si, rect, mode, fill_val) {
+                        Ok(v) => v,
+                        Err(e) => return ("填充空白失败".into(), json!({"ok": false, "error": e})).into(),
+                    };
+                return match self.ai_commit_cell_batch_helper(intent, "AI 填充空白", (si, r1, c1)) {
+                    Ok(changed) => (summary.clone(), json!({"ok": true, "summary": summary, "filled": filled, "changed": changed})).into(),
+                    Err(e) => ("填充空白失败".into(), json!({"ok": false, "error": e})).into(),
+                };
+            }
+            "subtotal" => {
+                if self.net.is_some() || self.doc.collab.room_lost {
+                    return ("分类汇总失败".into(), json!({"ok": false, "error": "协作模式下暂不支持通过 AI 执行分类汇总，请离线使用或在界面操作"})).into();
+                }
+                let (intent, summary) = match ai_objects_ops::plan_subtotal_intent(&self.wb, si, rect, args) {
+                    Ok(v) => v,
+                    Err(e) => return ("分类汇总失败".into(), json!({"ok": false, "error": e})).into(),
+                };
+                return match self.execute_local_tx(
+                    sheetcore::tx::TxIntent::Subtotal(intent),
+                    Some("AI 分类汇总".into()),
+                    (si, r1, c1),
+                ) {
+                    Ok(_) => (summary.clone(), json!({"ok": true, "summary": summary})).into(),
+                    Err(sheetcore::tx::TxError::NoOp) => (summary.clone(), json!({"ok": true, "summary": summary, "changed": false})).into(),
+                    Err(err) => ("分类汇总失败".into(), json!({"ok": false, "error": err.message()})).into(),
+                };
+            }
+            _ => {}
+        }
         if op == "merge_same" && self.wb.sheet(si).merges.iter().any(|&(top, left, bottom, right)| {
             top <= r2 && bottom >= r1 && left <= c2 && right >= c1
                 && (top < r1 || left < c1 || bottom > r2 || right > c2)

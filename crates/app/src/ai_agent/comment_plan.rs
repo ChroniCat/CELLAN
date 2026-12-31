@@ -1,7 +1,28 @@
 use super::*;
 use sheetcore::model::{CellRef, Sheet};
 
-type CommentOp = (String, u32, u32, Option<String>, Option<String>, bool);
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct CommentOp {
+    pub(super) action: String,
+    pub(super) row: u32,
+    pub(super) col: u32,
+    pub(super) text: Option<String>,
+    pub(super) author: Option<String>,
+    pub(super) threaded: bool,
+    pub(super) reply_index: Option<usize>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(super) struct CommentPinPlan {
+    pub(super) pin: Vec<CellRef>,
+    pub(super) unpin: Vec<CellRef>,
+}
+
+impl CommentPinPlan {
+    pub(super) fn is_empty(&self) -> bool {
+        self.pin.is_empty() && self.unpin.is_empty()
+    }
+}
 
 pub(super) fn parse(
     sheet: &Sheet,
@@ -27,26 +48,58 @@ pub(super) fn parse(
                 json!({"ok": false, "error": format!("无效单元格地址: {addr}")}),
             ));
         };
+        let reply_index = match op.get("reply_index") {
+            None | Some(JsonValue::Null) => None,
+            Some(v) => match v.as_u64().and_then(|n| usize::try_from(n).ok()) {
+                Some(n) => Some(n),
+                None => {
+                    return Err((
+                        format!("管理批注失败：第 {} 项 reply_index 必须为非负整数", idx + 1),
+                        json!({"ok": false, "error": format!("第 {} 项 reply_index 必须为非负整数", idx + 1)}),
+                    ));
+                }
+            },
+        };
         let (nr, nc) = sheet
             .merge_at(r, c)
             .map(|(mr1, mc1, _, _)| (mr1, mc1))
             .unwrap_or((r, c));
-        parsed_ops.push((
-            action.to_string(),
-            nr,
-            nc,
-            op.get("text")
+        parsed_ops.push(CommentOp {
+            action: action.to_string(),
+            row: nr,
+            col: nc,
+            text: op
+                .get("text")
                 .and_then(JsonValue::as_str)
                 .map(str::to_string),
-            op.get("author")
+            author: op
+                .get("author")
                 .and_then(JsonValue::as_str)
                 .map(str::to_string),
-            op.get("threaded")
+            threaded: op
+                .get("threaded")
                 .and_then(JsonValue::as_bool)
                 .unwrap_or(false),
-        ));
+            reply_index,
+        });
     }
     Ok(parsed_ops)
+}
+
+pub(super) fn coords(ops: &[CommentOp]) -> Vec<(u32, u32)> {
+    ops.iter().map(|op| (op.row, op.col)).collect()
+}
+
+pub(super) fn touches_threads(sheet: &Sheet, ops: &[CommentOp]) -> bool {
+    ops.iter().any(|op| {
+        let key = CellRef::new(op.row, op.col);
+        match op.action.as_str() {
+            "set" => op.threaded || sheet.threads.contains_key(&key),
+            "delete" => sheet.threads.contains_key(&key),
+            "reply" | "resolve" | "reopen" | "edit_reply" | "delete_reply" => true,
+            _ => false,
+        }
+    })
 }
 
 pub(super) fn apply(
@@ -54,14 +107,24 @@ pub(super) fn apply(
     parsed_ops: Vec<CommentOp>,
     default_author: &str,
     ts: &str,
-) -> (usize, usize, Vec<String>, Vec<CellRef>) {
+) -> (usize, usize, Vec<String>, Vec<CellRef>, CommentPinPlan) {
     let mut removed = Vec::new();
+    let mut desired_pins = std::collections::BTreeMap::<CellRef, bool>::new();
     let mut applied = 0usize;
     let mut skipped = 0usize;
     let mut errors: Vec<String> = Vec::new();
 
     {
-        for (action, r, c, text_opt, author_opt, threaded) in parsed_ops {
+        for CommentOp {
+            action,
+            row: r,
+            col: c,
+            text: text_opt,
+            author: author_opt,
+            threaded,
+            reply_index,
+        } in parsed_ops
+        {
             let key = sheetcore::model::CellRef::new(r, c);
             let author = author_opt
                 .as_deref()
@@ -212,11 +275,119 @@ pub(super) fn apply(
                     sh.notes.insert(key, n);
                     applied += 1;
                 }
+                "edit_reply" => {
+                    let Some(ridx) = reply_index else {
+                        errors.push(format!("{}: edit_reply 操作缺少 reply_index", cell_name(r, c)));
+                        skipped += 1;
+                        continue;
+                    };
+                    let new_txt = text_opt
+                        .unwrap_or_default()
+                        .trim_end_matches(&['\r', '\n'][..])
+                        .to_string();
+                    if new_txt.trim().is_empty() {
+                        errors.push(format!("{}: edit_reply 操作缺少非空 text", cell_name(r, c)));
+                        skipped += 1;
+                        continue;
+                    }
+                    let Some(tc) = sh.threads.get_mut(&key) else {
+                        errors.push(format!("{}: 单元格不存在线程批注，无法编辑回复", cell_name(r, c)));
+                        skipped += 1;
+                        continue;
+                    };
+                    let Some(entry) = tc.entries.get_mut(ridx) else {
+                        errors.push(format!(
+                            "{}: reply_index {} 超出范围（共 {} 条）",
+                            cell_name(r, c),
+                            ridx,
+                            tc.entries.len()
+                        ));
+                        skipped += 1;
+                        continue;
+                    };
+                    entry.text = new_txt;
+                    let n = sheetcore::notes::Note {
+                        r,
+                        c,
+                        text: tc.summary_text(),
+                        author: tc.root_author().to_string(),
+                    };
+                    sh.notes.insert(key, n);
+                    applied += 1;
+                }
+                "delete_reply" => {
+                    let Some(ridx) = reply_index else {
+                        errors.push(format!("{}: delete_reply 操作缺少 reply_index", cell_name(r, c)));
+                        skipped += 1;
+                        continue;
+                    };
+                    let mut remove_whole = false;
+                    let mut updated_note = None;
+                    let mut failed = false;
+                    if let Some(tc) = sh.threads.get_mut(&key) {
+                        if ridx >= tc.entries.len() {
+                            errors.push(format!(
+                                "{}: reply_index {} 超出范围（共 {} 条）",
+                                cell_name(r, c),
+                                ridx,
+                                tc.entries.len()
+                            ));
+                            skipped += 1;
+                            failed = true;
+                        } else {
+                            tc.entries.remove(ridx);
+                            if tc.entries.is_empty() {
+                                remove_whole = true;
+                            } else {
+                                updated_note = Some(sheetcore::notes::Note {
+                                    r,
+                                    c,
+                                    text: tc.summary_text(),
+                                    author: tc.root_author().to_string(),
+                                });
+                            }
+                        }
+                    } else {
+                        errors.push(format!("{}: 单元格不存在线程批注，无法删除回复", cell_name(r, c)));
+                        skipped += 1;
+                        failed = true;
+                    }
+                    if failed {
+                        continue;
+                    }
+                    if remove_whole {
+                        sh.threads.remove(&key);
+                        sh.notes.remove(&key);
+                        removed.push(key);
+                        desired_pins.insert(key, false);
+                    } else if let Some(n) = updated_note {
+                        sh.notes.insert(key, n);
+                    }
+                    applied += 1;
+                }
+                "pin" => {
+                    if sh.notes.contains_key(&key) || sh.threads.contains_key(&key) {
+                        desired_pins.insert(key, true);
+                        applied += 1;
+                    } else {
+                        errors.push(format!("{}: 单元格没有可固定的批注", cell_name(r, c)));
+                        skipped += 1;
+                    }
+                }
+                "unpin" => {
+                    desired_pins.insert(key, false);
+                    if sh.notes.contains_key(&key) || sh.threads.contains_key(&key) {
+                        applied += 1;
+                    } else {
+                        skipped += 1;
+                    }
+                }
                 "delete" => {
                     let rm_n = sh.notes.remove(&key).is_some();
                     let rm_t = sh.threads.remove(&key).is_some();
                     if rm_n || rm_t {
                         removed.push(key);
+                        desired_pins.insert(key, false);
                         applied += 1;
                     } else {
                         skipped += 1;
@@ -230,13 +401,24 @@ pub(super) fn apply(
         }
     }
 
-    (applied, skipped, errors, removed)
+    let mut pin_plan = CommentPinPlan::default();
+    for (key, want_pin) in desired_pins {
+        if want_pin {
+            if sh.notes.contains_key(&key) || sh.threads.contains_key(&key) {
+                pin_plan.pin.push(key);
+            }
+        } else {
+            pin_plan.unpin.push(key);
+        }
+    }
+
+    (applied, skipped, errors, removed, pin_plan)
 }
 
 pub(super) fn preview(app: &SheetApp, idx: usize, args: &JsonValue) -> Option<AiPendingPreview> {
     let src = app.wb.sheet(idx);
     let ops = parse(src, args["ops"].as_array()?).ok()?;
-    let coords: BTreeSet<_> = ops.iter().map(|(_, r, c, _, _, _)| (*r, *c)).collect();
+    let coords: BTreeSet<_> = ops.iter().map(|op| (op.row, op.col)).collect();
     let mut snapshot = Sheet::new(&src.name);
     for &(r, c) in &coords {
         let k = CellRef::new(r, c);
@@ -247,7 +429,10 @@ pub(super) fn preview(app: &SheetApp, idx: usize, args: &JsonValue) -> Option<Ai
             snapshot.threads.insert(k, thread.clone());
         }
     }
-    apply(&mut snapshot, ops, &app.comment_author_default(), "");
+    let (_, _, _, _, pin_plan) =
+        apply(&mut snapshot, ops, &app.comment_author_default(), "");
+    let pin_set: BTreeSet<CellRef> = pin_plan.pin.iter().copied().collect();
+    let unpin_set: BTreeSet<CellRef> = pin_plan.unpin.iter().copied().collect();
     let display = |sh: &Sheet, key: CellRef| {
         if let Some(t) = sh.threads.get(&key) {
             format!(
@@ -266,7 +451,16 @@ pub(super) fn preview(app: &SheetApp, idx: usize, args: &JsonValue) -> Option<Ai
     for (r, c) in coords {
         let k = CellRef::new(r, c);
         let before = display(src, k);
-        let after = display(&snapshot, k);
+        let mut after = display(&snapshot, k);
+        if pin_set.contains(&k) {
+            after = if after.is_empty() {
+                "[固定批注]".to_owned()
+            } else {
+                format!("{after} [固定批注]")
+            };
+        } else if unpin_set.contains(&k) && after == before && !before.is_empty() {
+            after = format!("{after} [取消固定]");
+        }
         if before != after {
             rects.push((r, c, r, c));
             cells.push((r, c, before, after));

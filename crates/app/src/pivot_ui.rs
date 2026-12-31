@@ -504,6 +504,7 @@ pub(crate) struct PivotCreateWizard {
     pub orig_sheet_idx: usize,
     pub orig_sel: (u32, u32),
     pub orig_sel_end: (u32, u32),
+    pub custom_name: Option<String>,
 }
 
 #[derive(Clone, Debug)]
@@ -1580,6 +1581,7 @@ impl SheetApp {
             orig_sheet_idx: cur_sheet_idx,
             orig_sel: self.sel,
             orig_sel_end: self.sel_end,
+            custom_name: None,
         });
     }
 
@@ -1756,7 +1758,56 @@ impl SheetApp {
         let pivots_before = self.wb.pivots.clone();
         let removed_before = self.wb.pivots_removed_parts.clone();
         let focus_before = (self.sheet_idx, self.sel.0, self.sel.1);
-        let pivot_name = self.next_unique_pivot_name("数据透视表");
+        let pivot_name = if let Some(custom) = wiz
+            .custom_name
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            if custom.chars().count() > 255
+                || custom.contains('!')
+                || custom.chars().any(char::is_control)
+            {
+                return Err("透视表名称无效（不能含感叹号或控制字符，且不超过 255 个字符）".into());
+            }
+            if self
+                .wb
+                .pivots
+                .iter()
+                .any(|p| p.name.eq_ignore_ascii_case(custom))
+                || self
+                    .wb
+                    .external_pivots
+                    .iter()
+                    .any(|p| p.name.eq_ignore_ascii_case(custom))
+            {
+                return Err(format!("已存在名为「{custom}」的数据透视表"));
+            }
+            custom.to_owned()
+        } else {
+            self.next_unique_pivot_name("数据透视表")
+        };
+        let new_sheet_name = if wiz.dest_new_sheet {
+            let valid_tab = !pivot_name.is_empty()
+                && pivot_name.chars().count() <= 31
+                && !pivot_name
+                    .chars()
+                    .any(|c| c.is_control() || "[]:*?/\\".contains(c))
+                && !pivot_name.starts_with('\'')
+                && !pivot_name.ends_with('\'')
+                && !self
+                    .wb
+                    .sheets
+                    .iter()
+                    .any(|s| s.name.eq_ignore_ascii_case(&pivot_name));
+            if valid_tab {
+                pivot_name.clone()
+            } else {
+                self.next_unique_pivot_name("数据透视表")
+            }
+        } else {
+            String::new()
+        };
 
         let dest_base_idx = wiz.dest_sheet_idx.min(self.wb.sheets.len().saturating_sub(1));
         let (target_sheet_idx, anchor) = if wiz.dest_new_sheet {
@@ -1795,7 +1846,7 @@ impl SheetApp {
 
         let est_rect = pivot_output_rect(&model, &computed)?;
         if wiz.dest_new_sheet {
-            let mut sheet = Sheet::new_blank(&pivot_name);
+            let mut sheet = Sheet::new_blank(&new_sheet_name);
             sheet.edited = true;
             sheetcore::sheet_ops::insert_sheet(&mut self.wb, target_sheet_idx, sheet);
         } else {

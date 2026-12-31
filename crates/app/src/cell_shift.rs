@@ -1979,17 +1979,33 @@ impl SheetApp {
         &mut self,
         intent: DefinedNameIntent,
     ) -> Result<bool, TxError> {
+        match self.request_room_defined_names_tracked(intent) {
+            Ok(Some(_)) => Ok(true),
+            Ok(None) => Ok(false),
+            Err(TxError::CollabRejected) => Ok(false),
+            Err(err) => Err(err),
+        }
+    }
+
+    pub(crate) fn request_room_defined_names_tracked(
+        &mut self,
+        intent: DefinedNameIntent,
+    ) -> Result<Option<u64>, TxError> {
         let tx_intent = TxIntent::DefinedNames(intent.clone());
         WorkbookTx::preflight(&self.wb, &tx_intent)?;
         let Some(patch) = DefinedNamesPatch::prepare(&self.wb, &intent) else {
-            return Ok(false);
+            return Ok(None);
         };
-        if let Err(reason) = self.request_room_tx(RoomTxPatch::DefinedNames(patch)) {
-            self.status = reason;
-            return Ok(false);
+        match self.request_room_tx(RoomTxPatch::DefinedNames(patch)) {
+            Ok(tx_id) => {
+                self.status = "正在等待主持人确认名称更改".into();
+                Ok(Some(tx_id))
+            }
+            Err(reason) => {
+                self.status = reason;
+                Err(TxError::CollabRejected)
+            }
         }
-        self.status = "正在等待主持人确认名称更改".into();
-        Ok(true)
     }
 
     pub(crate) fn request_room_axis_permute(
@@ -2110,6 +2126,14 @@ impl SheetApp {
         &mut self,
         intent: sheetcore::table_sync::TableIntent,
     ) -> Result<bool, String> {
+        self.execute_table_intent_tracked(intent)
+            .map(|(applied, _)| applied)
+    }
+
+    pub(crate) fn execute_table_intent_tracked(
+        &mut self,
+        intent: sheetcore::table_sync::TableIntent,
+    ) -> Result<(bool, Option<u64>), String> {
         if self.waiting_for_shared_snapshot() {
             return Err(self.status.clone());
         }
@@ -2123,15 +2147,15 @@ impl SheetApp {
             self.status = msg.clone();
             return Err(msg);
         }
+        if self.doc.collab.room_lost {
+            let msg = "协作连接已断开，请重连后再修改表格".to_string();
+            self.set_status_warn(msg.clone());
+            return Err(msg);
+        }
         if self.net.is_some() {
-            if self.doc.collab.room_lost {
-                let msg = "协作连接已断开，请重连后再修改表格".to_string();
-                self.set_status_warn(msg.clone());
-                return Err(msg);
-            }
             let patch = match sheetcore::table_sync::TablePatch::prepare(&self.wb, &intent) {
                 Ok(p) => p,
-                Err(sheetcore::table_sync::TablePatchError::NoChange) => return Ok(false),
+                Err(sheetcore::table_sync::TablePatchError::NoChange) => return Ok((false, None)),
                 Err(err) => {
                     let msg = err.message();
                     self.status = msg.clone();
@@ -2139,16 +2163,19 @@ impl SheetApp {
                 }
             };
             let wait_label = patch.label().to_owned();
-            if let Err(reason) = self.request_room_tx(RoomTxPatch::Table(patch)) {
-                self.status = reason.clone();
-                return Err(reason);
-            }
+            let tx_id = match self.request_room_tx(RoomTxPatch::Table(patch)) {
+                Ok(id) => id,
+                Err(reason) => {
+                    self.status = reason.clone();
+                    return Err(reason);
+                }
+            };
             self.status = format!("正在等待主持人确认{wait_label}");
-            return Ok(false);
+            return Ok((false, Some(tx_id)));
         }
         let patch = match sheetcore::table_sync::TablePatch::prepare(&self.wb, &intent) {
             Ok(p) => p,
-            Err(sheetcore::table_sync::TablePatchError::NoChange) => return Ok(false),
+            Err(sheetcore::table_sync::TablePatchError::NoChange) => return Ok((false, None)),
             Err(err) => {
                 let msg = err.message();
                 self.status = msg.clone();
@@ -2157,8 +2184,8 @@ impl SheetApp {
         };
         let focus = (self.sheet_idx, self.sel.0, self.sel.1);
         match self.execute_local_tx(TxIntent::from_prepared_table_patch(patch), None, focus) {
-            Ok(_) => Ok(true),
-            Err(TxError::NoOp) => Ok(false),
+            Ok(_) => Ok((true, None)),
+            Err(TxError::NoOp) => Ok((false, None)),
             Err(err) => {
                 let msg = err.message().to_string();
                 self.status = msg.clone();
