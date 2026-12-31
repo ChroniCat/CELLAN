@@ -72,7 +72,14 @@ pub(super) struct ParsedCsv {
     pub raw_bytes: Option<Arc<Vec<u8>>>,
     pub decoded_text: Option<Arc<str>>,
     pub utf8_verified: bool,
+    /// 内容太大没有保留时，记下预览所用字节的摘要。确认导入要重新读文件，以此核对仍是同一份。
+    pub source_digest: Option<[u8; 32]>,
 }
+
+/// 预览后留在内存里的内容上限。超过的文件在确认导入时重新读取。
+const RETAIN_CAP: usize = 256 * 1024 * 1024;
+
+const SOURCE_CHANGED_ERR: &str = "源文件在预览之后已被修改，请重新选择该文件并核对预览";
 
 /// CSV 导入的文件体积上限（F30）：超过即拒绝，先校验再预分配，避免按文件长度无上限
 /// `Vec::with_capacity` 在分配失败时直接 abort。UTF-16 解码另需约同等体积的文本。
@@ -138,6 +145,16 @@ fn read_csv_bytes_capped(
     Ok(bytes)
 }
 
+fn source_digest(bytes: &[u8], cancel: &AtomicBool) -> Result<[u8; 32], String> {
+    use sha2::{Digest, Sha256};
+    let mut hash = Sha256::new();
+    for chunk in bytes.chunks(4 * 1024 * 1024) {
+        check_cancelled(cancel)?;
+        hash.update(chunk);
+    }
+    Ok(hash.finalize().into())
+}
+
 /// 分块解码并在块间检查取消（F30）；解码结果与 `csv::decode_cow` 完全一致。
 fn decode_csv_cancellable<'a>(
     bytes: &'a [u8],
@@ -160,6 +177,7 @@ fn remaining(grid: (u32, u32), at: (u32, u32)) -> (usize, usize) {
     (grid.0.saturating_sub(at.0) as usize, grid.1.saturating_sub(at.1) as usize)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn read_csv_summary(
     path: &Path,
     delim: Option<char>,
@@ -167,6 +185,7 @@ fn read_csv_summary(
     quote: char,
     sniff_comma: bool,
     limits: (usize, usize),
+    retain_cap: usize,
     cancel: &AtomicBool,
 ) -> Result<ParsedCsv, String> {
     let bytes = read_csv_bytes(path, cancel)?;
@@ -186,16 +205,18 @@ fn read_csv_summary(
         csv::scan_summary_bounded(&text, delim, quote, encoding, 8, limits, || {
             !cancel.load(Ordering::Relaxed)
         })?;
-    const RETAIN_CAP: usize = 256 * 1024 * 1024;
-    let (raw_bytes, decoded_text, utf8_verified) = match text {
-        std::borrow::Cow::Borrowed(_) if bytes.len() <= RETAIN_CAP => {
-            (Some(Arc::new(bytes)), None, encoding == Encoding::Utf8)
+    let (raw_bytes, decoded_text, utf8_verified, source_digest) = match text {
+        std::borrow::Cow::Borrowed(_) if bytes.len() <= retain_cap => {
+            (Some(Arc::new(bytes)), None, encoding == Encoding::Utf8, None)
         }
-        std::borrow::Cow::Owned(s) if s.len() <= RETAIN_CAP => {
+        std::borrow::Cow::Owned(s) if s.len() <= retain_cap => {
             drop(bytes);
-            (None, Some(Arc::<str>::from(s)), false)
+            (None, Some(Arc::<str>::from(s)), false, None)
         }
-        _ => (None, None, false),
+        text => {
+            drop(text);
+            (None, None, false, Some(source_digest(&bytes, cancel)?))
+        }
     };
     Ok(ParsedCsv {
         preview_rows: summary.preview_rows,
@@ -206,6 +227,7 @@ fn read_csv_summary(
         raw_bytes,
         decoded_text,
         utf8_verified,
+        source_digest,
     })
 }
 
@@ -277,7 +299,7 @@ impl CsvDlg {
         let delim = self.selected_delim;
         let limits = self.limits;
         self.pending = Some(Worker::start(move |cancel| {
-            read_csv_summary(&path, delim, encoding, quote, false, limits, cancel)
+            read_csv_summary(&path, delim, encoding, quote, false, limits, RETAIN_CAP, cancel)
         }));
     }
 
@@ -641,6 +663,10 @@ fn prepare(
                             arc.as_slice()
                         } else {
                             owned_bytes = read_csv_bytes(&path, cancel)?;
+                            // 用户确认的是预览时的内容。没有摘要可核对也按已改变处理，不能写入没看过的数据。
+                            if data.source_digest != Some(source_digest(&owned_bytes, cancel)?) {
+                                return Err(SOURCE_CHANGED_ERR.into());
+                            }
                             owned_bytes.as_slice()
                         };
                         let (t, enc, bad) = decode_csv_cancellable(slice, Some(actual_enc), cancel)?;
@@ -1980,6 +2006,60 @@ mod tests {
         assert!(dialog.preview().is_empty());
     }
 
+    /// 按给定的保留上限预览 `before`，把文件换成 `after`，再确认导入。
+    fn confirm_after_replacing(before: &[u8], after: &[u8], retain_cap: usize, check: impl FnOnce(&SheetApp)) {
+        let env = crate::test_env::TestEnv::new("csv-replaced-after-preview");
+        let path = env.path("scheduled.csv");
+        std::fs::write(&path, before).unwrap();
+        let ctx = egui::Context::default();
+        let mut app = SheetApp::new_with_context(&ctx, None);
+        let mut dialog = CsvDlg::new(&path, Target::current(&app, (0, 0)), &app.wb);
+        dialog.wait_preview();
+        let (limits, cancel) = (dialog.limits, AtomicBool::new(false));
+        dialog.apply(read_csv_summary(&path, None, None, '"', false, limits, retain_cap, &cancel));
+        assert!(dialog.err.is_none(), "{:?}", dialog.err);
+        assert_eq!(dialog.preview()[0], ["旧", "17"]);
+        let seen = dialog.records.as_ref().unwrap();
+        let reread = retain_cap == 1;
+        assert_eq!(seen.raw_bytes.is_none() && seen.decoded_text.is_none(), reread);
+        assert_eq!(seen.source_digest.is_some(), reread);
+        std::fs::write(&path, after).unwrap();
+        app.confirm_csv(dialog);
+        app.finish_csv_probe();
+        check(&app);
+    }
+
+    #[test]
+    fn a_file_replaced_after_its_preview_never_imports_unseen_rows() {
+        let old = "旧,17\n乙,23\n";
+        // 行列数与预览相同，或者更少、更多，都不是用户看过的内容。
+        let replacements = ["新,31\n丙,37\n", "新,31\n", "新,31\n丙,37\n丁,41,x\n"];
+        let utf8 = |text: &str| text.as_bytes().to_vec();
+        let utf16 = |text: &str| -> Vec<u8> {
+            std::iter::once(0xFEFF).chain(text.encode_utf16()).flat_map(u16::to_le_bytes).collect()
+        };
+        let shows_preview = |app: &SheetApp| {
+            assert_eq!(app.wb.sheet(0).value(0, 0), Value::text("旧"), "{}", app.status);
+            assert_eq!(app.wb.sheet(0).value(1, 1), Value::Number(23.0));
+            assert_eq!(app.wb.sheet(0).used_bounds(), Some((0, 0, 1, 1)));
+        };
+        for encode in [&utf8 as &dyn Fn(&str) -> Vec<u8>, &utf16] {
+            for new in replacements {
+                // 内容留在内存里：导入的就是预览时的数据，与磁盘上的新版本无关。
+                confirm_after_replacing(&encode(old), &encode(new), RETAIN_CAP, shows_preview);
+                // 内容没有保留：重新读到的不是同一份，整次拒绝，不留下任何改动。
+                confirm_after_replacing(&encode(old), &encode(new), 1, |app| {
+                    assert!(app.status.contains(SOURCE_CHANGED_ERR), "{}", app.status);
+                    assert_eq!(app.wb.sheet(0).used_bounds(), None);
+                    assert!(!app.wb.dirty && app.wb.sources.is_empty());
+                    assert_eq!(app.undo.depth(), (0, 0));
+                });
+            }
+            // 文件没有变，重新读取后照常导入。
+            confirm_after_replacing(&encode(old), &encode(old), 1, shows_preview);
+        }
+    }
+
     #[test]
     fn phase5_bg_gate_csv_import_rejects_coord_epoch_advance_and_keeps_ordinary_edit() {
         use sheetcore::structural::{Structural, apply_structural_wb};
@@ -2157,7 +2237,7 @@ mod tests {
         let wide = format!("{}\n", "1,".repeat(sheetcore::sync::MAX_COLS as usize + 5));
         std::fs::write(&wide_path, &wide).unwrap();
         let cancel = AtomicBool::new(false);
-        let err = read_csv_summary(&wide_path, Some(','), Some(Encoding::Utf8), '"', false, (1_048_576, 16_384), &cancel)
+        let err = read_csv_summary(&wide_path, Some(','), Some(Encoding::Utf8), '"', false, (1_048_576, 16_384), RETAIN_CAP, &cancel)
             .err()
             .unwrap();
         assert!(err.contains("超出工作表边界"), "unexpected error: {err}");

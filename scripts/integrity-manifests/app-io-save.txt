@@ -18,6 +18,7 @@ app-bin doc_io::save::autosave_pacing_bounds_contention_and_respects_the_dirty_d
 app-bin document_tests::large_autosave_slow_previous_write_only_limits_continuous_edits
 app-bin document_tests::fault_matrix_tests::faults_07
 app-bin document_tests::fault_matrix_tests::host_save_during_guest_edit_advances_only_after_covering_receipt
+app-bin document_tests::fault_matrix_tests::successor_autosaves_a_replicated_edit_without_any_further_input
 app-bin document_tests::fault_matrix_tests::faults_17
 app-bin document_tests::fault_matrix_tests::faults_29
 app-bin document_tests::large_autosave_waits_without_snapshot_and_rechecks_tab_after_switch
