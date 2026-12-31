@@ -2164,6 +2164,7 @@ impl SheetApp {
 
     /// 打开工作簿完成后执行完整防篡改核验，并建立 CoW 基线与告警横幅
     pub(crate) fn on_workbook_loaded_audit(&mut self) {
+        self.dialogs.review.rev_msg.clear();
         self.dialogs.review.audit_archive_msg = None;
 
         let my_pk = self
@@ -2195,6 +2196,7 @@ impl SheetApp {
             RECOVERY_GAP_NOTE
         };
         self.doc.audit.audit_state = DocAuditState::default();
+        self.dialogs.review.rev_msg.clear();
         self.dialogs.review.audit_archive_msg = None;
 
         let Some(log) = self.wb.audit.log.as_ref().cloned() else {
@@ -6598,21 +6600,19 @@ impl SheetApp {
                 });
             });
 
-        if !self.dialogs.review.rev_msg.is_empty() {
-            let ok = self.dialogs.review.rev_msg.starts_with("已撤回") || self.dialogs.review.rev_msg.starts_with("已导出");
-            ui.add_space(3.0);
-            ui.label(
-                RichText::new(&self.dialogs.review.rev_msg)
-                    .size(12.0)
-                    .color(if ok { pal.accent } else { pal.err_fg }),
-            );
-        }
         if let Some((ok, ref msg)) = self.dialogs.review.audit_archive_msg {
             ui.add_space(3.0);
             ui.label(
                 RichText::new(msg)
                     .size(12.0)
                     .color(if ok { pal.accent } else { pal.err_fg }),
+            );
+        } else if !self.dialogs.review.rev_msg.is_empty() {
+            ui.add_space(3.0);
+            ui.label(
+                RichText::new(&self.dialogs.review.rev_msg)
+                    .size(12.0)
+                    .color(pal.err_fg),
             );
         }
 

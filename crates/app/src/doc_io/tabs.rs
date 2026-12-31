@@ -222,20 +222,19 @@ pub(crate) fn register_file_association(host: &mut impl DocIoHost, make_default:
         *host.io_mut().0.status = "无法获取程序路径，注册文件关联失败".into();
         return;
     };
-    register_in_background(host, make_default, move || {
-        if make_default {
-            single_instance::set_default(&exe)
-        } else {
+    if make_default {
+        register_default_in_background(host, move || single_instance::set_default(&exe));
+    } else {
+        register_in_background(host, false, move || {
             single_instance::register_association(&exe)
-        }
-    });
+        });
+    }
 }
 
 /// 每次登记要启动十几个 `reg.exe`，在后台执行，完成后由 [`poll_file_association`] 报告结果。
-fn register_in_background(
+fn register_status_in_background(
     host: &mut impl DocIoHost,
-    make_default: bool,
-    register: impl FnOnce() -> std::io::Result<()> + Send + 'static,
+    run_msg: impl FnOnce() -> String + Send + 'static,
 ) {
     let (c, _) = host.io_mut();
     if c.workspace.association_rx.is_some() {
@@ -246,15 +245,35 @@ fn register_in_background(
     c.workspace.association_rx = Some(rx);
     *c.status = "正在登记文件关联…".into();
     crate::bg_gate::spawn_named("cellan-file-association", move || {
-        let msg = match register() {
-            Ok(_) if make_default => {
-                "已登记为 .xlsx/.xlsm/.xls/.csv 的默认打开方式；Windows 可能还会问你一次是否允许".into()
-            }
-            Ok(_) => "已加入 .xlsx/.xlsm/.xls/.csv 的“打开方式”列表，右键即可选本程序".into(),
-            Err(e) => format!("注册关联失败：{e}"),
-        };
+        let msg = run_msg();
         eprintln!("[assoc] {msg}");
         let _ = tx.send(msg);
+    });
+}
+
+pub(crate) fn register_default_in_background(
+    host: &mut impl DocIoHost,
+    register: impl FnOnce() -> std::io::Result<single_instance::DefaultAssociationReport>
+        + Send
+        + 'static,
+) {
+    register_status_in_background(host, move || match register() {
+        Ok(report) => report.format_status_message(),
+        Err(e) => format!("注册关联失败：{e}"),
+    });
+}
+
+fn register_in_background(
+    host: &mut impl DocIoHost,
+    make_default: bool,
+    register: impl FnOnce() -> std::io::Result<()> + Send + 'static,
+) {
+    register_status_in_background(host, move || match register() {
+        Ok(_) if make_default => {
+            "已登记为 .xlsx/.xlsm/.xls/.csv 的默认打开方式；Windows 可能还会问你一次是否允许".into()
+        }
+        Ok(_) => "已加入 .xlsx/.xlsm/.xls/.csv 的“打开方式”列表，右键即可选本程序".into(),
+        Err(e) => format!("注册关联失败：{e}"),
     });
 }
 

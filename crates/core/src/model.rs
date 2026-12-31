@@ -9646,23 +9646,37 @@ impl Workbook {
                 (c0..=end_c).zip(defaults.iter().copied()),
                 defaults.len(),
             );
+            let mut wrote_row_fixes = false;
             if !target.row_styles.is_empty() {
-                let row_fixes: Vec<(u32, u32, u16)> = target
-                    .row_styles
-                    .iter()
-                    .flat_map(|(&row, &old)| {
-                        defaults
-                            .iter()
-                            .enumerate()
-                            .filter(move |&(_, &id)| id != old)
-                            .map(move |(rel_c, &id)| (row, c0 + rel_c as u32, id))
-                    })
-                    .collect();
-                for (row, col, id) in row_fixes {
-                    target.set_style(row, col, id);
+                let row_spans: Vec<StyleSpan> = target.row_styles.spans().to_vec();
+                let mut diff_cols: Vec<(u32, u16)> = Vec::with_capacity(defaults.len());
+                for sp in row_spans {
+                    diff_cols.clear();
+                    let mut run: Option<(u32, u32)> = None;
+                    for (rel_c, &id) in defaults.iter().enumerate() {
+                        if id == sp.style_id {
+                            if let Some((rc1, rc2)) = run.take() {
+                                target.style_edits.insert_rect(sp.start, rc1, sp.end, rc2);
+                            }
+                            continue;
+                        }
+                        let col = c0 + rel_c as u32;
+                        diff_cols.push((col, id));
+                        match &mut run {
+                            Some((_, rc2)) => *rc2 = col,
+                            None => run = Some((col, col)),
+                        }
+                    }
+                    if let Some((rc1, rc2)) = run {
+                        target.style_edits.insert_rect(sp.start, rc1, sp.end, rc2);
+                    }
+                    if !diff_cols.is_empty() {
+                        target.styles.insert_rect_col_ids(sp.start, sp.end, &diff_cols);
+                        wrote_row_fixes = true;
+                    }
                 }
             }
-            if removed != 0 {
+            if removed != 0 || wrote_row_fixes {
                 target.display_style_revision = next_sheet_identity();
                 if !target.loading {
                     target.edited = true;

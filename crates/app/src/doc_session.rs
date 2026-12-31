@@ -756,6 +756,9 @@ pub(crate) struct DocCollabState {
     /// 上次套用时工作簿的 epoch
     pub(crate) history_last_epoch: u64,
     pub(crate) fw_blocked_peer: Option<String>,
+    /// 用户主动点击「暂不提示」所忽略的防火墙拦截同事名（与实时 `fw_blocked_peer` 分离保存，
+    /// 切标签停放不丢失持续的同一人提示，且在提示消失或换人前记住主动忽略意图）。
+    pub(crate) fw_blocked_dismissed: Option<String>,
     /// 主持期间 WPS/Excel 先占着原文件时的占用者（空串表示 WPS 未写名字），对方关闭后清空
     pub(crate) office_editor: Option<String>,
     pub(crate) bg_editor_rx: Option<Receiver<Option<String>>>,
@@ -963,6 +966,7 @@ impl DocCollabState {
             history_planted: 0,
             history_last_epoch: u64::MAX,
             fw_blocked_peer: None,
+            fw_blocked_dismissed: None,
             office_editor: None,
             bg_editor_rx: None,
             last_cursor: None,
@@ -1066,6 +1070,40 @@ impl DocCollabState {
         self.collab_session_epoch
     }
 
+    /// 应用宿主心跳线程上报的一次性防火墙受阻变化事件：
+    /// 提示消失（`None`）或变为另一位同事时重置此前的主动忽略意图；同一人持续触发时保留主动忽略。
+    pub(crate) fn apply_fw_blocked_update(&mut self, update: Option<String>) {
+        if self.fw_blocked_peer != update {
+            if update.as_deref() != self.fw_blocked_dismissed.as_deref() {
+                self.fw_blocked_dismissed = None;
+            }
+            self.fw_blocked_peer = update;
+        }
+    }
+
+    /// 当前应展示在顶部防火墙协助条里的同事名（无拦截或已被用户主动忽略该同事时返回 `None`）。
+    pub(crate) fn visible_fw_blocked_peer(&self) -> Option<&str> {
+        let peer = self.fw_blocked_peer.as_deref()?;
+        if self.fw_blocked_dismissed.as_deref() == Some(peer) {
+            None
+        } else {
+            Some(peer)
+        }
+    }
+
+    /// 记录用户主动点击「暂不提示」的忽略意图，不抹除文档上持续存在的底层连接提示状态。
+    pub(crate) fn dismiss_fw_blocked_prompt(&mut self) {
+        if let Some(peer) = self.fw_blocked_peer.clone() {
+            self.fw_blocked_dismissed = Some(peer);
+        }
+    }
+
+    /// 清空当前文档的防火墙拦截提示及主动忽略记录（用于会话结束、重新主持、降级或已放行端口）。
+    pub(crate) fn clear_fw_blocked_state(&mut self) {
+        self.fw_blocked_peer = None;
+        self.fw_blocked_dismissed = None;
+    }
+
     /// 停放或切离文档时清理仅限前台短暂有效的探针、光标与未授权等锁状态，保留后台协同会话、进行中的选主预检与离线补发队列。
     pub(crate) fn clear_transient_on_park(&mut self) {
         self.pending_edit = None;
@@ -1075,9 +1113,9 @@ impl DocCollabState {
         self.last_cursor = None;
         self.bg_editor_rx = None;
         self.lock_beat = None;
-        self.fw_blocked_peer = None;
-        // The heartbeat only reports changes. Preserve the displayed owner
-        // (or an explicit dismissal) while its document remains parked.
+        // The heartbeat only reports changes. Preserve both the firewall prompt
+        // (including any explicit user dismissal) and the displayed Office owner
+        // while this document remains parked.
         self.collab_ui_cache = None;
         self.collab_ui_probe_rx = None;
         self.collab_ui_probe_path = None;

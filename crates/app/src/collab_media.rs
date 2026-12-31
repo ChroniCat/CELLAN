@@ -1497,8 +1497,11 @@ const GUEST_REASSEMBLY_MAX_ABORTED: usize = 4_096;
 pub(crate) struct GuestMediaReassembler {
     conn_gen: u64,
     active: HashMap<u64, ActiveMediaAssembly>,
-    aborted: HashSet<u64>,
-    aborted_order: VecDeque<u64>,
+    /// Maps aborted `req_id` -> monotonic `abort_seq` so late-final-chunk tombstones can be
+    /// compacted safely without colliding with or evicting newer entries.
+    aborted: HashMap<u64, u64>,
+    aborted_order: VecDeque<(u64, u64)>,
+    next_abort_seq: u64,
     buffered_bytes: usize,
     reserved_bytes: usize,
     max_buffered_bytes: usize,
@@ -1515,8 +1518,9 @@ impl GuestMediaReassembler {
         Self {
             conn_gen: 0,
             active: HashMap::new(),
-            aborted: HashSet::new(),
+            aborted: HashMap::new(),
             aborted_order: VecDeque::new(),
+            next_abort_seq: 0,
             buffered_bytes: 0,
             reserved_bytes: 0,
             max_buffered_bytes,
@@ -1525,31 +1529,63 @@ impl GuestMediaReassembler {
 
     pub(crate) fn reset_for_connection(&mut self, conn_gen: u64) {
         self.conn_gen = conn_gen;
-        self.active.clear();
-        self.aborted.clear();
-        self.aborted_order.clear();
-        self.buffered_bytes = 0;
-        self.reserved_bytes = 0;
+        self.clear();
     }
 
     pub(crate) fn clear(&mut self) {
         self.active.clear();
         self.aborted.clear();
         self.aborted_order.clear();
+        if self.aborted_order.capacity() > GUEST_REASSEMBLY_MAX_ABORTED.saturating_mul(2) {
+            self.aborted_order.shrink_to(GUEST_REASSEMBLY_MAX_ABORTED);
+        }
+        self.next_abort_seq = 0;
         self.buffered_bytes = 0;
         self.reserved_bytes = 0;
     }
 
+    fn trim_stale_aborted_front(&mut self) {
+        while let Some(&(id, seq)) = self.aborted_order.front() {
+            if self.aborted.get(&id) == Some(&seq) {
+                break;
+            }
+            self.aborted_order.pop_front();
+        }
+    }
+
+    fn clear_aborted(&mut self, req_id: u64) {
+        if self.aborted.remove(&req_id).is_some() {
+            if self.aborted.is_empty() {
+                self.aborted_order.clear();
+            } else {
+                self.trim_stale_aborted_front();
+            }
+        }
+    }
+
     fn mark_aborted(&mut self, req_id: u64) {
-        if req_id == 0 || !self.aborted.insert(req_id) {
+        if req_id == 0 || self.aborted.contains_key(&req_id) {
             return;
         }
-        self.aborted_order.push_back(req_id);
-        while self.aborted.len() > GUEST_REASSEMBLY_MAX_ABORTED {
-            if let Some(old) = self.aborted_order.pop_front() {
-                self.aborted.remove(&old);
-            } else {
+        self.next_abort_seq = self.next_abort_seq.wrapping_add(1);
+        let seq = self.next_abort_seq;
+        self.aborted.insert(req_id, seq);
+        self.aborted_order.push_back((req_id, seq));
+        self.trim_stale_aborted_front();
+        if self.aborted_order.len() > GUEST_REASSEMBLY_MAX_ABORTED
+            && self.aborted_order.len() > self.aborted.len()
+        {
+            self.aborted_order
+                .retain(|&(id, s)| self.aborted.get(&id) == Some(&s));
+        }
+        while self.aborted.len() > GUEST_REASSEMBLY_MAX_ABORTED
+            || self.aborted_order.len() > GUEST_REASSEMBLY_MAX_ABORTED
+        {
+            let Some((old_id, old_seq)) = self.aborted_order.pop_front() else {
                 break;
+            };
+            if self.aborted.get(&old_id) == Some(&old_seq) {
+                self.aborted.remove(&old_id);
             }
         }
     }
@@ -1582,9 +1618,9 @@ impl GuestMediaReassembler {
         if conn_gen != self.conn_gen || req_id == 0 {
             return ReassemblyOutcome::Ignored;
         }
-        if self.aborted.contains(&req_id) {
+        if self.aborted.contains_key(&req_id) {
             if done {
-                self.aborted.remove(&req_id);
+                self.clear_aborted(req_id);
             }
             return ReassemblyOutcome::Ignored;
         }
@@ -3159,3 +3195,73 @@ mod tests {
 
 #[cfg(test)]
 mod m5p2b_history;
+
+#[cfg(test)]
+mod m5p3b_tests {
+    #[test]
+    fn m5p3b_716_abort_then_late_final_chunk_keeps_aborted_order_bounded() {
+        let _env = crate::test_env::TestEnv::new("m5p3b-716-abort-order-queue");
+        let bytes = b"abcd";
+        let digest = super::sha256_digest(bytes);
+        let cap = super::GUEST_REASSEMBLY_MAX_ABORTED;
+
+        // Case 1: Repeated abort followed by a late final chunk (done = true) must keep
+        // `aborted_order` bounded and consistent with `aborted` (no unbounded stale IDs).
+        let mut receiver = super::GuestMediaReassembler::default();
+        receiver.reset_for_connection(4);
+        for req in 1..=(cap as u64 + 2_048) {
+            let _ = receiver.accept_chunk(4, req, digest, 0, 4, &bytes[..2], false);
+            receiver.abort_request(req);
+            assert!(matches!(
+                receiver.accept_chunk(4, req, digest, 2, 4, &bytes[2..], true),
+                super::ReassemblyOutcome::Ignored
+            ));
+        }
+        assert_eq!(receiver.active_len(), 0);
+        assert_eq!(receiver.reserved_bytes, 0);
+        assert_eq!(receiver.aborted.len(), 0);
+        assert!(
+            receiver.aborted_order.len() <= cap,
+            "#716 Case 1: aborted_order grew unboundedly past cap {cap}: len={}",
+            receiver.aborted_order.len()
+        );
+
+        // Case 2: One live aborted request pinned at the head (no trailing done = true) followed
+        // by many aborted + late-final-chunk requests must still keep `aborted_order` bounded
+        // without prematurely evicting the live aborted request.
+        receiver.reset_for_connection(5);
+        let _ = receiver.accept_chunk(5, 1, digest, 0, 4, &bytes[..2], false);
+        receiver.abort_request(1);
+        for req in 2..=(cap as u64 + 2_048) {
+            let _ = receiver.accept_chunk(5, req, digest, 0, 4, &bytes[..2], false);
+            receiver.abort_request(req);
+            assert!(matches!(
+                receiver.accept_chunk(5, req, digest, 2, 4, &bytes[2..], true),
+                super::ReassemblyOutcome::Ignored
+            ));
+        }
+        assert_eq!(receiver.aborted.len(), 1);
+        assert!(
+            receiver.aborted_order.len() <= cap,
+            "#716 Case 2: head-pinned live abort caused aborted_order to grow past cap {cap}: len={}",
+            receiver.aborted_order.len()
+        );
+        assert!(matches!(
+            receiver.accept_chunk(5, 1, digest, 2, 4, &bytes[2..], false),
+            super::ReassemblyOutcome::Ignored
+        ));
+
+        // Case 3: Pure aborts without trailing done = true remain strictly capped at `cap`
+        // for both `aborted` and `aborted_order`, and reconnect/clear resets both to 0.
+        receiver.reset_for_connection(6);
+        for req in 1..=(cap as u64 + 512) {
+            receiver.abort_request(req);
+        }
+        assert_eq!(receiver.aborted.len(), cap);
+        assert_eq!(receiver.aborted_order.len(), cap);
+
+        receiver.clear();
+        assert_eq!(receiver.aborted.len(), 0);
+        assert_eq!(receiver.aborted_order.len(), 0);
+    }
+}

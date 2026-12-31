@@ -139,17 +139,139 @@ pub fn format_share_invite_message(doc_title: &str, addr: &str, secret: &str) ->
     )
 }
 
+/// 校验主机名标签序列（仅允许 ASCII 字母/数字/连字符与点号，禁止空标签与首尾点/连字符）。
+fn is_valid_hostname_label_seq(host: &str, require_qualified: bool) -> bool {
+    if host.is_empty() || host.starts_with('.') || host.ends_with('.') {
+        return false;
+    }
+    if !host
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-'))
+    {
+        return false;
+    }
+    if !host.split('.').all(|label| {
+        !label.is_empty()
+            && !label.starts_with('-')
+            && !label.ends_with('-')
+            && label.bytes().any(|b| b.is_ascii_alphanumeric())
+    }) {
+        return false;
+    }
+    if require_qualified {
+        host.eq_ignore_ascii_case("localhost") || host.contains('.')
+    } else {
+        true
+    }
+}
+
+/// 统一规范化单个协作连接目标（邀请文本与实际连接共用）：
+/// - 统一拒绝 `0` 端口（IPv4、IPv6、主机名一视同仁）；
+/// - 裸 IPv6（如 `::1`、`2001:db8::abcd`、`2001:db8::1234`）与无端口方括号 IPv6（如 `[::1]`）
+///   均规范化为 `[ipv6]:default_port`；
+/// - 拒绝非法方括号形式（如 `[foo]:7878`、`[127.0.0.1]:7878`、`[::1`、`::1]`）及多冒号非 IPv6。
+pub(crate) fn normalize_single_join_target(
+    part: &str,
+    default_port: u16,
+    require_qualified_bare_host: bool,
+) -> std::io::Result<(String, u16)> {
+    let s = part.trim();
+    let invalid = |msg: String| std::io::Error::new(std::io::ErrorKind::InvalidInput, msg);
+    if s.is_empty() || !s.is_ascii() || s.contains("://") {
+        return Err(invalid(format!("地址格式不对：{part}")));
+    }
+    if !s
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b':' | b'-' | b'[' | b']'))
+    {
+        return Err(invalid(format!("地址格式不对：{part}")));
+    }
+    if let Ok(sa) = s.parse::<std::net::SocketAddr>() {
+        if sa.port() == 0 {
+            return Err(invalid(format!("地址端口不能为 0：{part}")));
+        }
+        return Ok((sa.to_string(), sa.port()));
+    }
+    if let Ok(ip) = s.parse::<std::net::IpAddr>() {
+        let sa = std::net::SocketAddr::new(ip, default_port);
+        return Ok((sa.to_string(), default_port));
+    }
+    if s.contains('[') || s.contains(']') {
+        if let Some(inner) = s.strip_prefix('[').and_then(|rest| rest.strip_suffix(']')) {
+            if let Ok(v6) = inner.parse::<std::net::Ipv6Addr>() {
+                let sa = std::net::SocketAddr::from((v6, default_port));
+                return Ok((sa.to_string(), default_port));
+            }
+        }
+        return Err(invalid(format!("地址格式不对：{part}")));
+    }
+    if let Some((host, p)) = s.rsplit_once(':') {
+        let host = host.trim();
+        let port_str = p.trim();
+        if host.is_empty() || host.contains(':') || !is_valid_hostname_label_seq(host, false) {
+            return Err(invalid(format!("地址格式不对：{part}")));
+        }
+        let port: u16 = port_str
+            .parse()
+            .map_err(|_| invalid(format!("地址端口格式不对：{part}")))?;
+        if port == 0 {
+            return Err(invalid(format!("地址端口不能为 0：{part}")));
+        }
+        return Ok((format!("{host}:{port}"), port));
+    }
+    if !is_valid_hostname_label_seq(s, require_qualified_bare_host) {
+        return Err(invalid(format!("地址格式不对：{part}")));
+    }
+    Ok((format!("{s}:{default_port}"), default_port))
+}
+
+/// 统一规范化逗号分隔的协作目标地址列表，供 `parse_share_invite` 与 `net::parse_join_targets` 共用。
+pub(crate) fn normalize_join_targets(
+    raw: &str,
+    default_port: u16,
+    require_qualified_bare_host: bool,
+) -> std::io::Result<(String, u16, Vec<String>)> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "请填写协作地址",
+        ));
+    }
+    let mut targets = Vec::new();
+    let mut first_port = default_port;
+    for part in trimmed.split(',') {
+        let part = part.trim();
+        if part.is_empty() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!("地址格式不对：{raw}"),
+            ));
+        }
+        let (normalized, port) =
+            normalize_single_join_target(part, default_port, require_qualified_bare_host)?;
+        if targets.is_empty() {
+            first_port = port;
+        }
+        if !targets.contains(&normalized) {
+            targets.push(normalized);
+        }
+    }
+    let display_addr = targets[0].clone();
+    Ok((display_addr, first_port, targets))
+}
+
 /// 智能解析其他用户发来的邀请内容：
 /// - 含 `cellan://IP:端口#口令`、`cellan://IP:端口?kp=编码口令` 或 `?k=口令` 的整段聊天消息；
 /// - 裸 `cellan://IP:端口#口令`、`IP:端口#口令`、`IP#口令`；
-/// - 普通 `IP:端口` 或 `IP`。
+/// - 普通 `IP:端口`、`[IPv6]:端口`、裸 IPv4/IPv6 或逗号分隔多地址。
 pub fn parse_share_invite(raw: &str) -> Option<(String, Option<String>)> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return None;
     }
-    fn trim_token_end(s: &str) -> &str {
-        s.trim_end_matches(is_chat_token_end_punct)
+    fn trim_token_end(s: &str, allow_close_bracket: bool) -> &str {
+        s.trim_end_matches(|c: char| is_chat_token_end_punct(c) && (allow_close_bracket || c != ']'))
     }
     fn split_addr_and_secret(s: &str) -> (&str, Option<&str>, bool) {
         // 地址段本身不含 `#` 或 `?`，取最早出现的分隔符，确保 `addr#team#2`、`addr#Q?3`、
@@ -180,7 +302,8 @@ pub fn parse_share_invite(raw: &str) -> Option<(String, Option<String>)> {
             .split(|c: char| c.is_whitespace())
             .next()
             .unwrap_or("");
-        let candidate = trim_token_end(token);
+        let allow_close_bracket = idx > 0 && trimmed[..idx].ends_with('[');
+        let candidate = trim_token_end(token, allow_close_bracket);
         if candidate.is_empty() {
             return None;
         }
@@ -190,38 +313,11 @@ pub fn parse_share_invite(raw: &str) -> Option<(String, Option<String>)> {
         if s.is_some() {
             (a, s, pct)
         } else {
-            (trim_token_end(trimmed), None, false)
+            (trim_token_end(trimmed, false), None, false)
         }
     };
-    fn is_valid_single_addr(s: &str) -> bool {
-        if s.is_empty() || !s.is_ascii() || s.contains("://") {
-            return false;
-        }
-        if !s
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b':' | b'-' | b'[' | b']'))
-        {
-            return false;
-        }
-        if s.parse::<std::net::SocketAddr>().is_ok() || s.parse::<std::net::IpAddr>().is_ok() {
-            return true;
-        }
-        if let Some((host, port)) = s.rsplit_once(':') {
-            return !host.is_empty()
-                && !host.contains(':')
-                && port.parse::<u16>().is_ok_and(|p| p > 0)
-                && host.bytes().any(|b| b.is_ascii_alphanumeric());
-        }
-        s.eq_ignore_ascii_case("localhost")
-            || (s.contains('.')
-                && !s.starts_with('.')
-                && !s.ends_with('.')
-                && s.split('.').all(|part| !part.is_empty()))
-    }
     let addr = addr_raw.trim().trim_end_matches('/');
-    if addr.is_empty() || !addr.split(',').all(|part| is_valid_single_addr(part.trim())) {
-        return None;
-    }
+    let (_, _, targets) = normalize_join_targets(addr, crate::net::DEFAULT_PORT, true).ok()?;
     let secret = sec_raw
         .map(|s| {
             if sec_is_pct_encoded {
@@ -232,7 +328,7 @@ pub fn parse_share_invite(raw: &str) -> Option<(String, Option<String>)> {
         })
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty());
-    Some((addr.to_string(), secret))
+    Some((targets.join(","), secret))
 }
 
 impl LockInfo {
@@ -1178,7 +1274,7 @@ fn parse_probe_sock(part: &str) -> Option<std::net::SocketAddr> {
         return None;
     }
     if let Ok(sock) = p.parse::<std::net::SocketAddr>() {
-        return Some(sock);
+        return (sock.port() > 0).then_some(sock);
     }
     if let Some((host, port)) = p.rsplit_once(':') {
         if host.eq_ignore_ascii_case("localhost") {
@@ -3323,8 +3419,13 @@ fn dir_share_results() -> &'static std::sync::Mutex<Vec<(std::time::Instant, Dir
 
 const MAX_LOCK_IO_WORKERS: usize = 16;
 
+struct LockIoJob {
+    op: LockIoOp,
+    root_pending: Option<std::sync::Arc<std::sync::atomic::AtomicUsize>>,
+}
+
 struct LockIoWorker {
-    tx: std::sync::mpsc::Sender<LockIoOp>,
+    tx: std::sync::mpsc::Sender<LockIoJob>,
     in_flight: std::sync::Arc<std::sync::atomic::AtomicUsize>,
     stalled: std::sync::Mutex<Option<std::sync::mpsc::Receiver<()>>>,
     last_used_seq: std::sync::atomic::AtomicU64,
@@ -3332,28 +3433,41 @@ struct LockIoWorker {
 
 impl LockIoWorker {
     fn spawn(seq: u64) -> Option<std::sync::Arc<Self>> {
-        let (tx, rx) = std::sync::mpsc::channel::<LockIoOp>();
+        let (tx, rx) = std::sync::mpsc::channel::<LockIoJob>();
         let in_flight = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let worker_in_flight = std::sync::Arc::clone(&in_flight);
         std::thread::Builder::new()
             .name("cellan-session-lock-io".into())
             .spawn(move || {
-                struct WorkerInFlightGuard(std::sync::Arc<std::sync::atomic::AtomicUsize>);
+                struct WorkerInFlightGuard {
+                    worker: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+                    root: Option<std::sync::Arc<std::sync::atomic::AtomicUsize>>,
+                }
                 impl Drop for WorkerInFlightGuard {
                     fn drop(&mut self) {
-                        self.0.fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
+                        if let Some(root) = self.root.take() {
+                            root.fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
+                        }
+                        self.worker
+                            .fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
                     }
                 }
                 IN_LOCK_IO_WORKER.with(|f| f.set(true));
                 let _heap_guard = crate::recalc_sched::CollectThreadHeapGuard;
                 while let Ok(first) = rx.recv() {
                     {
-                        let _done = WorkerInFlightGuard(std::sync::Arc::clone(&worker_in_flight));
-                        execute_lock_io_op(first);
+                        let _done = WorkerInFlightGuard {
+                            worker: std::sync::Arc::clone(&worker_in_flight),
+                            root: first.root_pending,
+                        };
+                        execute_lock_io_op(first.op);
                     }
                     while let Ok(next) = rx.try_recv() {
-                        let _done = WorkerInFlightGuard(std::sync::Arc::clone(&worker_in_flight));
-                        execute_lock_io_op(next);
+                        let _done = WorkerInFlightGuard {
+                            worker: std::sync::Arc::clone(&worker_in_flight),
+                            root: next.root_pending,
+                        };
+                        execute_lock_io_op(next.op);
                     }
                     crate::recalc_sched::collect_current_thread_heap();
                 }
@@ -3368,14 +3482,28 @@ impl LockIoWorker {
     }
 
     fn send(&self, op: LockIoOp) -> Result<(), LockIoOp> {
+        self.send_with_root(op, None)
+    }
+
+    fn send_with_root(
+        &self,
+        op: LockIoOp,
+        root_pending: Option<std::sync::Arc<std::sync::atomic::AtomicUsize>>,
+    ) -> Result<(), LockIoOp> {
         self.in_flight
             .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
-        match self.tx.send(op) {
+        if let Some(ref rp) = root_pending {
+            rp.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+        }
+        match self.tx.send(LockIoJob { op, root_pending }) {
             Ok(()) => Ok(()),
             Err(std::sync::mpsc::SendError(unsent)) => {
+                if let Some(rp) = unsent.root_pending {
+                    rp.fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
+                }
                 self.in_flight
                     .fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
-                Err(unsent)
+                Err(unsent.op)
             }
         }
     }
@@ -3398,10 +3526,15 @@ impl LockIoWorker {
 
 const MAX_LOCK_IO_OVERFLOW_ROUTES: usize = 128;
 
+struct OverflowRoute {
+    worker: std::sync::Weak<LockIoWorker>,
+    pending: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+}
+
 #[derive(Default)]
 struct LockIoPool {
     workers: std::collections::HashMap<String, std::sync::Arc<LockIoWorker>>,
-    overflow_routes: std::collections::HashMap<String, std::sync::Weak<LockIoWorker>>,
+    overflow_routes: std::collections::HashMap<String, OverflowRoute>,
     next_seq: u64,
 }
 
@@ -3420,20 +3553,26 @@ impl LockIoPool {
                     .last_used_seq
                     .store(seq, std::sync::atomic::Ordering::Relaxed);
                 worker.send(op)
-            } else if let Some(worker) = pool
-                .overflow_routes
-                .get(root_key)
-                .and_then(std::sync::Weak::upgrade)
-                .filter(|w| {
-                    !w.is_stalled_now()
-                        && (w.in_flight.load(std::sync::atomic::Ordering::Acquire) > 0
-                            || pool.workers.len() >= MAX_LOCK_IO_WORKERS)
+            } else if let Some((worker, pending)) =
+                pool.overflow_routes.get(root_key).and_then(|route| {
+                    let worker = route.worker.upgrade()?;
+                    let has_root_pending =
+                        route.pending.load(std::sync::atomic::Ordering::Acquire) > 0;
+                    // While earlier ops for this root are still queued/running on the old overflow
+                    // worker, keep routing to it even if marked stalled after a bounded flush
+                    // timeout so later ops for the same root can never overtake earlier ones.
+                    // Once `pending == 0`, the root may migrate off a stalled worker or promote.
+                    let keep_route = has_root_pending
+                        || (!worker.is_stalled_now()
+                            && (worker.in_flight.load(std::sync::atomic::Ordering::Acquire) > 0
+                                || pool.workers.len() >= MAX_LOCK_IO_WORKERS));
+                    keep_route.then(|| (worker, std::sync::Arc::clone(&route.pending)))
                 })
             {
                 worker
                     .last_used_seq
                     .store(seq, std::sync::atomic::Ordering::Relaxed);
-                worker.send(op)
+                worker.send_with_root(op, Some(pending))
             } else {
                 pool.overflow_routes.remove(root_key);
                 if pool.workers.len() >= MAX_LOCK_IO_WORKERS {
@@ -3453,7 +3592,8 @@ impl LockIoPool {
                         .map(|(k, _)| k.clone());
                     if let Some(k) = evict_key {
                         pool.workers.remove(&k);
-                        pool.overflow_routes.retain(|_, w| w.strong_count() > 0);
+                        pool.overflow_routes
+                            .retain(|_, route| route.worker.strong_count() > 0);
                     }
                 }
                 if pool.workers.len() < MAX_LOCK_IO_WORKERS {
@@ -3467,7 +3607,7 @@ impl LockIoPool {
                 } else {
                     // All MAX_LOCK_IO_WORKERS roots are simultaneously busy/stalled: deterministically
                     // share a non-stalled worker (never spawning unbounded threads) and record the
-                    // route so `collect_for_path` flushes it and subsequent ops preserve FIFO order.
+                    // route with per-root pending tracking so FIFO order holds across timeouts.
                     let mut healthy: Vec<(String, std::sync::Arc<LockIoWorker>)> = pool
                         .workers
                         .iter()
@@ -3485,20 +3625,26 @@ impl LockIoPool {
                     if let Some((_, worker)) = healthy.get(hash_root_key(root_key) % healthy.len())
                     {
                         if pool.overflow_routes.len() >= MAX_LOCK_IO_OVERFLOW_ROUTES {
-                            pool.overflow_routes.retain(|_, w| {
-                                w.upgrade().is_some_and(|arc| {
-                                    arc.in_flight.load(std::sync::atomic::Ordering::Acquire) > 0
+                            pool.overflow_routes.retain(|_, route| {
+                                route.worker.upgrade().is_some_and(|arc| {
+                                    route.pending.load(std::sync::atomic::Ordering::Acquire) > 0
+                                        || arc.in_flight.load(std::sync::atomic::Ordering::Acquire)
+                                            > 0
                                 })
                             });
                         }
-                        if pool.overflow_routes.len() < MAX_LOCK_IO_OVERFLOW_ROUTES {
-                            pool.overflow_routes
-                                .insert(root_key.to_owned(), std::sync::Arc::downgrade(worker));
-                        }
+                        let pending = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+                        pool.overflow_routes.insert(
+                            root_key.to_owned(),
+                            OverflowRoute {
+                                worker: std::sync::Arc::downgrade(worker),
+                                pending: std::sync::Arc::clone(&pending),
+                            },
+                        );
                         worker
                             .last_used_seq
                             .store(seq, std::sync::atomic::Ordering::Relaxed);
-                        worker.send(op)
+                        worker.send_with_root(op, Some(pending))
                     } else {
                         Err(op)
                     }
@@ -3531,7 +3677,7 @@ impl LockIoPool {
         if let Some(worker) = pool
             .overflow_routes
             .get(&root_key)
-            .and_then(std::sync::Weak::upgrade)
+            .and_then(|route| route.worker.upgrade())
         {
             return vec![worker];
         }
@@ -6046,3 +6192,208 @@ beat={}
 
 #[cfg(test)]
 mod m5p2d_sync;
+
+#[cfg(test)]
+mod m5p3b_tests {
+    #[test]
+    fn m5p3b_681_overflow_timeout_migration_preserves_per_path_fifo_order() {
+        use std::sync::{Arc, Mutex, mpsc};
+        use std::time::{Duration, Instant};
+
+        let env = crate::test_env::TestEnv::new("m5p3b-681-overflow-fifo");
+        let target_file = env.path("shared-root").join("ledger.xlsx");
+        let target_key = super::lock_io_root_key(&target_file);
+        let pool = Mutex::new(super::LockIoPool::default());
+
+        struct ReleaseGuard(Vec<Option<mpsc::Sender<()>>>);
+        impl Drop for ReleaseGuard {
+            fn drop(&mut self) {
+                self.0.clear();
+            }
+        }
+
+        let mut busy_roots = Vec::with_capacity(super::MAX_LOCK_IO_WORKERS);
+        let mut releases = ReleaseGuard(Vec::with_capacity(super::MAX_LOCK_IO_WORKERS));
+        for i in 0..super::MAX_LOCK_IO_WORKERS {
+            let (etx, erx) = mpsc::channel();
+            let (rtx, rrx) = mpsc::channel();
+            let root = format!(r"\\mock-m5p3b-681-{i:02}\share");
+            super::LockIoPool::dispatch_to_root(
+                &pool,
+                &root,
+                super::LockIoOp::TestBlock {
+                    entered: etx,
+                    release: rrx,
+                },
+            );
+            erx.recv_timeout(Duration::from_secs(5))
+                .expect("busy worker must enter TestBlock");
+            busy_roots.push(root);
+            releases.0.push(Some(rtx));
+        }
+
+        let calls = Arc::new(Mutex::new(Vec::<u32>::new()));
+        let submit = |num: u32| {
+            let log = Arc::clone(&calls);
+            let op_file = env.path(&format!("no-card-{num}.xlsx"));
+            let pending_key = super::pending_write_key_for_lock_path(&super::lock_path(&op_file));
+            super::register_pending_write_path(&pending_key);
+            super::LOCK_IO_PENDING_WRITES.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+            super::LockIoPool::dispatch_to_root(
+                &pool,
+                &target_key,
+                super::LockIoOp::WithdrawHostSession {
+                    file: op_file,
+                    session: format!("m5p3b-681-{num}"),
+                    after: Some(Box::new(move || {
+                        log.lock().unwrap().push(num);
+                    })),
+                },
+            );
+        };
+
+        // 1. Dispatch op #1 for root #17 while all 16 worker slots are busy -> overflow route.
+        submit(1);
+        let before = super::LockIoPool::collect_for_path(&pool, &target_file);
+        assert_eq!(before.len(), 1, "overflow root must map to one worker");
+
+        // 2. Bounded UI flush times out and marks that overflow worker stalled.
+        assert!(
+            !super::flush_workers_bounded(&before),
+            "blocked overflow worker must time out and enter stalled state"
+        );
+
+        // 3. Free a DIFFERENT worker slot so eviction could migrate root #17 away from `before[0]`.
+        let (other_idx, other_worker) = {
+            let guard = pool.lock().unwrap();
+            let idx = busy_roots
+                .iter()
+                .position(|k| {
+                    guard
+                        .workers
+                        .get(k)
+                        .is_some_and(|w| !Arc::ptr_eq(&before[0], w))
+                })
+                .expect("must have another busy worker distinct from overflow target");
+            let w = Arc::clone(guard.workers.get(&busy_roots[idx]).unwrap());
+            (idx, w)
+        };
+        releases.0[other_idx].take();
+        assert!(
+            super::flush_workers_timeout(&[Arc::clone(&other_worker)], Duration::from_secs(2)),
+            "released other worker must drain before op #2"
+        );
+        let idle_dl = Instant::now() + Duration::from_secs(2);
+        while other_worker
+            .in_flight
+            .load(std::sync::atomic::Ordering::Acquire)
+            != 0
+        {
+            assert!(Instant::now() < idle_dl, "other worker never became idle");
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        drop(other_worker);
+
+        // 4. Dispatch op #2 on the same root #17 while op #1 is still blocked on `before[0]`.
+        submit(2);
+        let after_submit2 = super::LockIoPool::collect_for_path(&pool, &target_file);
+        assert_eq!(after_submit2.len(), 1);
+        assert!(
+            Arc::ptr_eq(&before[0], &after_submit2[0]),
+            "#681: root #17 must stay pinned to its original overflow worker while op #1 is pending"
+        );
+        let flushed_while_blocked =
+            super::flush_workers_timeout(&after_submit2, Duration::from_millis(150));
+        let done_while_blocked = calls.lock().unwrap().clone();
+
+        // 5. Release ONLY the original overflow worker (`wa_idx`) and confirm ops #1 and #2
+        //    recover in strict FIFO order [1, 2].
+        let wa_idx = {
+            let guard = pool.lock().unwrap();
+            busy_roots
+                .iter()
+                .position(|k| {
+                    guard
+                        .workers
+                        .get(k)
+                        .is_some_and(|w| Arc::ptr_eq(&before[0], w))
+                })
+                .expect("original overflow worker must belong to one of the 16 busy roots")
+        };
+        releases.0[wa_idx].take();
+        assert!(
+            super::flush_workers_timeout(&after_submit2, Duration::from_secs(5)),
+            "#681: per-path flush must succeed once original overflow worker recovers"
+        );
+        let recovered_order = calls.lock().unwrap().clone();
+        assert!(
+            !flushed_while_blocked,
+            "#681: per-path flush must not report success while op #1 is still blocked (done={done_while_blocked:?})"
+        );
+        assert!(
+            done_while_blocked.is_empty(),
+            "#681: op #2 must not overtake blocked op #1 on the same root (done={done_while_blocked:?})"
+        );
+        assert_eq!(
+            recovered_order,
+            vec![1, 2],
+            "#681: per-path FIFO order must remain [1, 2] after overflow worker timeout and recovery"
+        );
+        // Ensure `before[0]` finishes clearing `pending` and `stalled` before Step 6.
+        let drain_dl = Instant::now() + Duration::from_secs(2);
+        while before[0]
+            .in_flight
+            .load(std::sync::atomic::Ordering::Acquire)
+            != 0
+        {
+            assert!(Instant::now() < drain_dl, "recovered worker never reached idle");
+            std::thread::sleep(Duration::from_millis(2));
+        }
+
+        // 6. Post-drain migration: now that root #17 has 0 pending ops on `before[0]`, re-blocking
+        //    and stalling `before[0]` on its primary mock root must allow root #17's op #3 to
+        //    cleanly migrate to a fresh healthy slot without blocking on `before[0]`.
+        let (etx3, erx3) = mpsc::channel();
+        let (rtx3, rrx3) = mpsc::channel();
+        super::LockIoPool::dispatch_to_root(
+            &pool,
+            &busy_roots[wa_idx],
+            super::LockIoOp::TestBlock {
+                entered: etx3,
+                release: rrx3,
+            },
+        );
+        erx3.recv_timeout(Duration::from_secs(5))
+            .expect("primary root worker must re-enter TestBlock");
+        releases.0.push(Some(rtx3));
+        assert!(
+            !super::flush_workers_bounded(&before),
+            "re-blocked overflow worker must time out and enter stalled state again"
+        );
+        submit(3);
+        let after_migrate = super::LockIoPool::collect_for_path(&pool, &target_file);
+        assert_eq!(after_migrate.len(), 1);
+        assert!(
+            !Arc::ptr_eq(&before[0], &after_migrate[0]),
+            "#681: once prior ops drained, root #17 must migrate away from a newly stalled overflow worker"
+        );
+        assert!(
+            super::flush_workers_timeout(&after_migrate, Duration::from_secs(2)),
+            "#681: migrated op #3 must complete immediately without waiting on stalled overflow worker"
+        );
+        let migrated_order = calls.lock().unwrap().clone();
+
+        // Release all remaining blocked workers and wait for full drain before final assertion.
+        releases.0.clear();
+        let all_workers = super::LockIoPool::collect_all(&pool);
+        assert!(
+            super::flush_workers_timeout(&all_workers, Duration::from_secs(5)),
+            "all workers must drain after releasing test blocks"
+        );
+        assert_eq!(
+            migrated_order,
+            vec![1, 2, 3],
+            "#681: post-drain migration must execute op #3 cleanly after [1, 2]"
+        );
+    }
+}

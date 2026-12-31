@@ -1119,15 +1119,71 @@ impl GroupedCriteria {
         );
     }
 
-    fn insert_entry(&mut self, gk: GroupedKey, attempted: bool, groups: Option<std::sync::Arc<BuiltGroups>>) {
+    #[inline]
+    fn total_group_keys(&self) -> usize {
+        self.entries
+            .iter()
+            .filter_map(|e| e.groups.as_ref())
+            .map(|g| g.map.len())
+            .sum()
+    }
+
+    fn evict_to_budget(&mut self, incoming_keys: usize, mut protect_idx: Option<usize>) {
+        let mut total = self.total_group_keys();
+        while total.saturating_add(incoming_keys) > Self::TOTAL_GROUP_BUDGET {
+            let victim = self
+                .entries
+                .iter()
+                .enumerate()
+                .filter(|(i, e)| {
+                    Some(*i) != protect_idx
+                        && e.groups.as_ref().is_some_and(|g| !g.map.is_empty())
+                })
+                .min_by_key(|(_, e)| e.last_used)
+                .map(|(i, _)| i);
+            let Some(idx) = victim else {
+                break;
+            };
+            let freed = self.entries[idx]
+                .groups
+                .as_ref()
+                .map_or(0, |g| g.map.len());
+            let last = self.entries.len() - 1;
+            self.entries.swap_remove(idx);
+            if protect_idx == Some(last) {
+                protect_idx = Some(idx);
+            }
+            total = total.saturating_sub(freed);
+        }
+    }
+
+    fn insert_entry(
+        &mut self,
+        gk: GroupedKey,
+        attempted: bool,
+        mut groups: Option<std::sync::Arc<BuiltGroups>>,
+    ) {
         self.clock += 1;
         let tick = self.clock;
+        if groups
+            .as_ref()
+            .is_some_and(|g| g.map.len() > Self::TOTAL_GROUP_BUDGET)
+        {
+            groups = None;
+        }
+        let incoming_keys = groups.as_ref().map_or(0, |g| g.map.len());
         if let Some(idx) = self.find_entry_idx(gk.0, &gk.1, &gk.2) {
             let entry = &mut self.entries[idx];
             entry.attempted = attempted;
             entry.groups = groups;
             entry.last_used = tick;
+            if incoming_keys > 0 {
+                self.evict_to_budget(0, Some(idx));
+            }
             return;
+        }
+        if incoming_keys > 0 {
+            self.evict_to_budget(incoming_keys, None);
         }
         if self.entries.len() >= Self::MAX_ENTRIES {
             if let Some((oldest_idx, _)) = self
@@ -1299,13 +1355,11 @@ impl GroupedCriteria {
             return None;
         }
         self.seen.remove(&gk);
-        let used: usize = self
-            .entries
-            .iter()
-            .filter_map(|e| e.groups.as_ref())
-            .map(|g| g.map.len())
-            .sum();
-        let limit = Self::TOTAL_GROUP_BUDGET.saturating_sub(used).max(65_536);
+        let used = self.total_group_keys();
+        let limit = Self::TOTAL_GROUP_BUDGET
+            .saturating_sub(used)
+            .max(65_536)
+            .min(Self::TOTAL_GROUP_BUDGET);
         let built = if let Some(b) = shared_build_from_cond(val_range, cond_ranges, &gk.2, limit) {
             Some(b)
         } else {
@@ -1400,13 +1454,11 @@ impl GroupedCriteria {
             return None;
         }
         self.seen.remove(&gk);
-        let used: usize = self
-            .entries
-            .iter()
-            .filter_map(|e| e.groups.as_ref())
-            .map(|g| g.map.len())
-            .sum();
-        let limit = Self::TOTAL_GROUP_BUDGET.saturating_sub(used).max(65_536);
+        let used = self.total_group_keys();
+        let limit = Self::TOTAL_GROUP_BUDGET
+            .saturating_sub(used)
+            .max(65_536)
+            .min(Self::TOTAL_GROUP_BUDGET);
         let built = if let Some(b) = shared_build_from_cond(val_range, cond_ranges, &gk.2, limit) {
             Some(b)
         } else {
@@ -2399,6 +2451,7 @@ pub(super) fn xlookup_build_sorted_index(
             out.push((v, idx, idx));
         }
     }
+    out.shrink_to_fit();
     out
 }
 
@@ -6153,5 +6206,116 @@ mod round_precision {
             let c = Crit::parse(crit);
             assert_eq!(c.matches(&n), want, "Crit::matches({crit:?}) on 42.0");
         }
+    }
+}
+
+#[cfg(test)]
+mod m5p3b_tests {
+    use super::super::{Calc, FValue, RangeKey, compile_at};
+    use super::{BuiltGroups, FxHashMap, GroupStats, GroupedCriteria};
+    use crate::{Cell, Value, Workbook};
+    use std::sync::Arc;
+
+    // #92: COUNTIFS per-Calc local GroupedCriteria must evict cold groups to stay within TOTAL_GROUP_BUDGET.
+    #[test]
+    fn m5p3b_92_countifs_local_group_cache_respects_budget() {
+        let mut wb = Workbook::new_blank();
+        for r in 0..8225u32 {
+            wb.sheets[0].set(
+                r,
+                0,
+                Cell {
+                    value: Value::text(format!("k{}", r + 1)),
+                    formula: None,
+                },
+            );
+        }
+
+        // 1. Sliding 32 windows of 8193 distinct text keys, queried 3 times each in a single Calc.
+        let mut calc = Calc::new(&wb);
+        for w in 0..32u32 {
+            let r1 = w + 1;
+            let r2 = w + 8193;
+            for q in 0..3u32 {
+                let expr = format!(r#"COUNTIFS(A{r1}:A{r2},"k{}")"#, w + 1 + q);
+                let node = compile_at(&expr, 0, 0).unwrap();
+                assert_eq!(
+                    calc.eval_node(&node, 0),
+                    FValue::Number(1.0),
+                    "sliding window={w} q={q}"
+                );
+            }
+        }
+        let local_keys: usize = calc.grouped_criteria[1]
+            .entries
+            .iter()
+            .filter_map(|e| e.groups.as_ref())
+            .map(|g| g.map.len())
+            .sum();
+        assert!(
+            local_keys > 0,
+            "sliding COUNTIFS test must exercise GroupedCriteria slot 1"
+        );
+        assert!(
+            local_keys <= GroupedCriteria::TOTAL_GROUP_BUDGET,
+            "COUNTIFS local GroupedCriteria held {local_keys} keys beyond budget {}",
+            GroupedCriteria::TOTAL_GROUP_BUDGET
+        );
+
+        // 2. Fixed-first-row expanding control must keep results accurate and within budget.
+        let mut expanding_calc = Calc::new(&wb);
+        for w in 0..32u32 {
+            let r2 = 8193 + w;
+            for q in 0..3u32 {
+                let expr = format!(r#"COUNTIFS($A$1:$A${r2},"k{}")"#, 1 + q);
+                let node = compile_at(&expr, 0, 0).unwrap();
+                assert_eq!(
+                    expanding_calc.eval_node(&node, 0),
+                    FValue::Number(1.0),
+                    "expanding control w={w} q={q}"
+                );
+            }
+        }
+        let expanding_keys: usize = expanding_calc.grouped_criteria[1]
+            .entries
+            .iter()
+            .filter_map(|e| e.groups.as_ref())
+            .map(|g| g.map.len())
+            .sum();
+        assert!(
+            expanding_keys <= GroupedCriteria::TOTAL_GROUP_BUDGET,
+            "expanding control exceeded budget: {expanding_keys}"
+        );
+
+        // 3. Direct cache_shared_entry path must also honor TOTAL_GROUP_BUDGET.
+        let mut direct = GroupedCriteria::default();
+        let mut map = FxHashMap::default();
+        for k in 0..8193u32 {
+            map.insert(
+                k.to_le_bytes().to_vec().into_boxed_slice(),
+                GroupStats {
+                    sum: 1.0,
+                    min: 1.0,
+                    max: 1.0,
+                    count_num: 1,
+                },
+            );
+        }
+        let template = Arc::new(BuiltGroups { map });
+        for w in 0..32i64 {
+            let rk: RangeKey = (0, w, 0, w + 8192, 0);
+            direct.cache_shared_entry(None, &[rk], &[false], Arc::clone(&template));
+        }
+        let direct_keys: usize = direct
+            .entries
+            .iter()
+            .filter_map(|e| e.groups.as_ref())
+            .map(|g| g.map.len())
+            .sum();
+        assert!(
+            direct_keys <= GroupedCriteria::TOTAL_GROUP_BUDGET,
+            "cache_shared_entry held {direct_keys} keys beyond budget {}",
+            GroupedCriteria::TOTAL_GROUP_BUDGET
+        );
     }
 }

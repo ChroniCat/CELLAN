@@ -24,6 +24,75 @@ static ANY_WRITTEN_RECOVERY_DOC: AtomicBool = AtomicBool::new(false);
 static WRITTEN_RECOVERY_DOCS: LazyLock<Mutex<HashSet<(PathBuf, u64)>>> =
     LazyLock::new(|| Mutex::new(HashSet::new()));
 
+/// Background-scanned file metadata for orphan recovery drafts, avoiding per-frame
+/// UI-thread `metadata()` / `needs_password()` / `.meta` reads in Backup Center.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct CachedDraftStats {
+    pub(crate) size_bytes: u64,
+    pub(crate) is_encrypted: bool,
+}
+
+const MAX_CACHED_DRAFT_STATS: usize = 512;
+
+static DRAFT_STATS_CACHE: LazyLock<
+    Mutex<HashMap<(PathBuf, String, u64, String), CachedDraftStats>>,
+> = LazyLock::new(|| Mutex::new(HashMap::new()));
+
+fn draft_stats_key(dir: &Path, entry: &RecoveryEntry) -> (PathBuf, String, u64, String) {
+    (
+        dir.to_path_buf(),
+        entry.token.clone(),
+        entry.saved_unix_secs,
+        entry.ext.clone(),
+    )
+}
+
+pub(crate) fn cached_draft_stats(entry: &RecoveryEntry) -> Option<CachedDraftStats> {
+    let dir = recovery_dir();
+    DRAFT_STATS_CACHE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(&draft_stats_key(&dir, entry))
+        .copied()
+}
+
+pub(crate) fn probe_and_cache_draft_stats(entry: &RecoveryEntry) -> CachedDraftStats {
+    if let Some(hit) = cached_draft_stats(entry) {
+        return hit;
+    }
+    let p = entry.snapshot_path();
+    let size_bytes = std::fs::metadata(&p).map(|m| m.len()).unwrap_or(0);
+    let is_encrypted = p.is_file()
+        && sheetcore::crypto::needs_password(&p)
+        && !draft_has_local_key(&p);
+    let stats = CachedDraftStats {
+        size_bytes,
+        is_encrypted,
+    };
+    let dir = recovery_dir();
+    let mut cache = DRAFT_STATS_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+    if cache.len() >= MAX_CACHED_DRAFT_STATS {
+        cache.clear();
+    }
+    cache.insert(draft_stats_key(&dir, entry), stats);
+    stats
+}
+
+fn invalidate_draft_stats_for_token(dir: &Path, token: &str) {
+    DRAFT_STATS_CACHE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .retain(|(d, t, _, _), _| d != dir || t != token);
+}
+
+pub(crate) fn invalidate_draft_stats_in_current_dir() {
+    let dir = recovery_dir();
+    DRAFT_STATS_CACHE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .retain(|(d, _, _, _), _| d != &dir);
+}
+
 #[cfg(test)]
 pub(crate) static RETIRE_DISK_REMOVALS: std::sync::atomic::AtomicUsize =
     std::sync::atomic::AtomicUsize::new(0);
@@ -973,6 +1042,7 @@ fn publish_metadata_with_epoch(
     wal_epoch: u64,
     draft_key: Option<&str>,
 ) -> anyhow::Result<()> {
+    invalidate_draft_stats_for_token(&recovery_dir(), &entry.token);
     write_metadata_text(&entry.meta_path(), &metadata_text(entry, wal_epoch, draft_key))
 }
 
@@ -1168,6 +1238,7 @@ impl DraftFiles {
             std::fs::remove_file(&path)?;
             anyhow::ensure!(!path.try_exists()?, "恢复文件仍在使用中");
         }
+        invalidate_draft_stats_for_token(&dir, token);
         Ok(())
     }
 }
@@ -1290,9 +1361,14 @@ fn scan_orphaned_entries_with(
 ) -> Vec<RecoveryEntry> {
     let dir = recovery_dir();
     let Ok(rd) = std::fs::read_dir(&dir) else {
+        DRAFT_STATS_CACHE
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .retain(|(d, _, _, _), _| d != &dir);
         return Vec::new();
     };
     let mut out = Vec::new();
+    let mut scanned_stats = Vec::new();
     for item in rd.flatten() {
         let p = item.path();
         let Some(name) = p.file_name().and_then(|s| s.to_str()) else {
@@ -1337,10 +1413,30 @@ fn scan_orphaned_entries_with(
             if has_wal && let Some(wal_ts) = latest_valid_wal_timestamp(&entry, indexed) {
                 entry.saved_unix_secs = entry.saved_unix_secs.max(wal_ts);
             }
+            let size_bytes = std::fs::metadata(&snapshot).map(|m| m.len()).unwrap_or(0);
+            let is_encrypted =
+                draft_key_field(&text).is_none() && sheetcore::crypto::needs_password(&snapshot);
+            scanned_stats.push((
+                draft_stats_key(&dir, &entry),
+                CachedDraftStats {
+                    size_bytes,
+                    is_encrypted,
+                },
+            ));
             out.push(entry);
         } else {
             let _ = std::fs::remove_file(&p);
             let _ = std::fs::remove_file(entry.wal_path());
+        }
+    }
+    {
+        let mut cache = DRAFT_STATS_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+        cache.retain(|(d, _, _, _), _| d != &dir);
+        if cache.len().saturating_add(scanned_stats.len()) > MAX_CACHED_DRAFT_STATS {
+            cache.clear();
+        }
+        for (key, stats) in scanned_stats.into_iter().take(MAX_CACHED_DRAFT_STATS) {
+            cache.insert(key, stats);
         }
     }
     out.sort_by(|a, b| b.saved_unix_secs.cmp(&a.saved_unix_secs));

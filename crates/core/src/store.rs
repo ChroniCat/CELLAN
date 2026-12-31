@@ -2369,6 +2369,73 @@ impl CellStyles {
         }
     }
 
+    /// Batch-insert per-column style IDs `(col, id)` across `[r1..=r2]`.
+    /// Columns sharing the same `id` reuse a single `Arc<StyleColumn::Uniform(id)>`,
+    /// and empty interior 256-row pages reuse a single template `Arc<StylePage>`,
+    /// keeping whole-column / compressed-row-span intersections O(pages + cols).
+    pub(crate) fn insert_rect_col_ids(&mut self, r1: u32, r2: u32, col_ids: &[(u32, u16)]) {
+        if r1 > r2 || col_ids.is_empty() {
+            return;
+        }
+        self.version.advance();
+        let first_p = r1 / PAGE_ROWS;
+        let last_p = r2 / PAGE_ROWS;
+        let mut uniform_by_id: std::collections::HashMap<u16, Arc<StyleColumn>> =
+            std::collections::HashMap::new();
+        for &(_, id) in col_ids {
+            uniform_by_id
+                .entry(id)
+                .or_insert_with(|| Arc::new(StyleColumn::Uniform(id)));
+        }
+        let full_page_len = col_ids.len() * PAGE_ROWS as usize;
+        let mut shared_full_page: Option<Arc<StylePage>> = None;
+        for p in first_p..=last_p {
+            let base = p * PAGE_ROWS;
+            let lo = r1.saturating_sub(base);
+            let hi = (r2 - base).min(PAGE_ROWS - 1);
+            if lo == 0 && hi == PAGE_ROWS - 1 && first_p < last_p && self.page(p).is_none() {
+                let tpl = shared_full_page.get_or_insert_with(|| {
+                    let mut tpl_page = StylePage::default();
+                    for &(col, id) in col_ids {
+                        tpl_page.set_col(col, Arc::clone(&uniform_by_id[&id]));
+                    }
+                    Arc::new(tpl_page)
+                });
+                self.insert_page_arc(p, Arc::clone(tpl));
+                self.len += full_page_len;
+                continue;
+            }
+            let page = self.page_mut_or_insert(p);
+            let mut delta: isize = 0;
+            if lo == 0 && hi == PAGE_ROWS - 1 {
+                for &(col, id) in col_ids {
+                    let prev_len = page.set_col(col, Arc::clone(&uniform_by_id[&id]));
+                    delta += PAGE_ROWS as isize - prev_len as isize;
+                }
+            } else {
+                for &(col, id) in col_ids {
+                    let slot = page
+                        .cols
+                        .get_or_insert_with(col, || Arc::new(StyleColumn::default()));
+                    if let StyleColumn::Uniform(cur) = slot.as_ref()
+                        && *cur == id
+                    {
+                        continue;
+                    }
+                    let col_mut = Arc::make_mut(slot);
+                    let added = col_mut.insert_range(lo, hi, id);
+                    delta += added as isize;
+                    if let StyleColumn::Uniform(cur) = col_mut
+                        && *cur == id
+                    {
+                        *slot = Arc::clone(&uniform_by_id[&id]);
+                    }
+                }
+            }
+            self.len = (self.len as isize + delta) as usize;
+        }
+    }
+
     /// Slab-level remap of every stored style ID in `self`, preserving `StyleColumn::Uniform`
     /// and shared `Arc<StylePage>` slabs in `O(unique pages * cols)` without per-cell expansion.
     pub fn remap_ids(&mut self, mut map: impl FnMut(u16) -> u16) {
@@ -3321,48 +3388,293 @@ impl CellStyles {
             }
             return;
         }
-        let mut staged: Vec<(CellRef, u16)> = Vec::new();
         let hit_pages: Vec<u32> = self.iter_pages_in(p_lo, p_hi).map(|(pi, _)| pi).collect();
         if hit_pages.is_empty() {
             return;
         }
+        // Fast unchanged-uniform-block skip: if every page in `p_lo..=p_hi` shares one
+        // pointer-identical `Arc<StylePage>` whose columns are all `StyleColumn::Uniform`,
+        // any bijection strictly inside `[lo..hi)` is an exact no-op.
+        let band_page_count = (p_hi - p_lo + 1) as usize;
+        if hit_pages.len() == band_page_count
+            && let Some(first_page) = self.page(p_lo)
+            && hit_pages[1..]
+                .iter()
+                .all(|&pi| self.page(pi).is_some_and(|p| Arc::ptr_eq(p, first_page)))
+            && first_page
+                .cols
+                .iter_entries()
+                .all(|(_, sc)| matches!(sc.as_ref(), StyleColumn::Uniform(_)))
+        {
+            return;
+        }
+
+        let mut source_pages: Vec<(u32, Arc<StylePage>)> = Vec::with_capacity(hit_pages.len());
         for pi in hit_pages {
-            let base = pi * PAGE_ROWS;
-            let r1 = lo.max(base);
-            let r2 = (hi - 1).min(base + PAGE_ROWS - 1);
-            let r_lo = r1 - base;
-            let r_hi = r2 - base;
-            let Some(page) = self.page_mut_existing(pi) else {
-                continue;
-            };
-            let cols: Vec<u32> = page.iter_nonempty_cols(0, u32::MAX).collect();
-            let mut removed_page = 0usize;
-            for c in cols {
-                if let Some(sc) = page.get_col(c) {
-                    for (cref, &id) in sc.iter_entries_in(pi, c, r_lo, r_hi) {
-                        staged.push((CellRef::new(map(cref.row), c), id));
-                    }
-                }
-                if r_lo == 0 && r_hi == PAGE_ROWS - 1 {
-                    if let Some(removed) = page.remove_col(c) {
-                        removed_page += removed.len();
-                    }
-                } else if let Some(slot) = page.cols.get_mut(c) {
-                    let (removed, empty, _) = Arc::make_mut(slot).remove_range(r_lo, r_hi);
-                    removed_page += removed;
-                    if empty {
-                        page.remove_col(c);
-                    }
-                }
-            }
-            let page_empty = page.is_empty();
-            self.len -= removed_page;
-            if page_empty {
+            if let Some(page_arc) = self.page(pi).cloned() {
+                let page_len: usize = page_arc
+                    .cols
+                    .iter_entries()
+                    .map(|(_, sc)| sc.len())
+                    .sum();
                 self.remove_page(pi);
+                self.len -= page_len;
+                source_pages.push((pi, page_arc));
             }
         }
-        for (cref, id) in staged {
-            self.insert(cref, id);
+        if source_pages.is_empty() {
+            return;
+        }
+
+        // Compute contiguous mapped row spans ONCE per hit page (at most 1 `map` call per row in `[lo..hi)`).
+        let mut split_sources: Vec<(u32, Arc<StylePage>, Vec<(std::ops::Range<u32>, u32, u32)>)> =
+            Vec::with_capacity(source_pages.len());
+        for (pi, page_arc) in source_pages {
+            let base = pi * PAGE_ROWS;
+            let r_lo = lo.saturating_sub(base);
+            let r_hi = (hi - 1 - base).min(PAGE_ROWS - 1);
+            let mut spans: Vec<(std::ops::Range<u32>, u32, u32)> = Vec::new();
+            if r_lo > 0 {
+                spans.push((0..r_lo, pi, 0));
+            }
+            for r in r_lo..=r_hi {
+                let target = map(base + r);
+                let (dest, offset) = (target / PAGE_ROWS, target % PAGE_ROWS);
+                if let Some((source, pid, start)) = spans.last_mut()
+                    && *pid == dest
+                    && source.end == r
+                    && *start + (source.end - source.start) == offset
+                {
+                    source.end += 1;
+                } else {
+                    spans.push((r..r + 1, dest, offset));
+                }
+            }
+            if r_hi + 1 < PAGE_ROWS {
+                let tail_start = r_hi + 1;
+                if let Some((source, pid, start)) = spans.last_mut()
+                    && *pid == pi
+                    && source.end == tail_start
+                    && *start + (source.end - source.start) == tail_start
+                {
+                    source.end = PAGE_ROWS;
+                } else {
+                    spans.push((tail_start..PAGE_ROWS, pi, tail_start));
+                }
+            }
+            if !spans.is_empty() {
+                split_sources.push((pi, page_arc, spans));
+            }
+        }
+        if split_sources.is_empty() {
+            return;
+        }
+
+        let mut dest_map: BTreeMap<u32, Vec<(usize, std::ops::Range<u32>, u32)>> = BTreeMap::new();
+        for (src_idx, (_, _, spans)) in split_sources.iter().enumerate() {
+            for (src_r, dest_pi, dst_off) in spans {
+                dest_map
+                    .entry(*dest_pi)
+                    .or_default()
+                    .push((src_idx, src_r.clone(), *dst_off));
+            }
+        }
+        // Pull any untouched pre-existing page at a destination outside `hit_pages` (defensive).
+        let dest_keys: Vec<u32> = dest_map.keys().copied().collect();
+        for dpi in dest_keys {
+            if let Some(existing) = self.page(dpi).cloned() {
+                let existing_len: usize = existing
+                    .cols
+                    .iter_entries()
+                    .map(|(_, sc)| sc.len())
+                    .sum();
+                self.remove_page(dpi);
+                self.len -= existing_len;
+                let src_idx = split_sources.len();
+                split_sources.push((dpi, existing, Vec::new()));
+                dest_map
+                    .get_mut(&dpi)
+                    .unwrap()
+                    .insert(0, (src_idx, 0..PAGE_ROWS, 0));
+            }
+        }
+        let mut dest_plan: Vec<(u32, Vec<(usize, std::ops::Range<u32>, u32)>)> =
+            dest_map.into_iter().collect();
+        for (_, parts) in &mut dest_plan {
+            parts.sort_by_key(|&(_, _, dst_off)| dst_off);
+        }
+
+        let build_dest = |dpi: u32,
+                          parts: &[(usize, std::ops::Range<u32>, u32)]|
+         -> Option<(u32, Arc<StylePage>, usize)> {
+            if parts.len() == 1 && parts[0].1 == (0..PAGE_ROWS) && parts[0].2 == 0 {
+                let page_arc = Arc::clone(&split_sources[parts[0].0].1);
+                let page_total: usize = page_arc
+                    .cols
+                    .iter_entries()
+                    .map(|(_, sc)| sc.len())
+                    .sum();
+                return (page_total > 0).then_some((dpi, page_arc, page_total));
+            }
+            let mut cols_set: Vec<u32> = Vec::new();
+            for &(src_idx, _, _) in parts {
+                for c in split_sources[src_idx].1.iter_nonempty_cols(0, u32::MAX) {
+                    cols_set.push(c);
+                }
+            }
+            cols_set.sort_unstable();
+            cols_set.dedup();
+            if cols_set.is_empty() {
+                return None;
+            }
+            let mut page_cols = PageCols::default();
+            let mut page_total = 0usize;
+            let disjoint_sorted = parts
+                .windows(2)
+                .all(|w| w[0].2 + (w[0].1.end - w[0].1.start) <= w[1].2);
+            for col in cols_set {
+                if disjoint_sorted {
+                    let mut uniform_arc: Option<(u16, &Arc<StyleColumn>)> = None;
+                    let mut all_uniform_same = true;
+                    let mut covered_rows = 0u32;
+                    let mut dst_rows = [0u64; 4];
+                    for &(src_idx, ref src_range, dst_off) in parts {
+                        let Some(sc) = split_sources[src_idx].1.get_col(col) else {
+                            all_uniform_same = false;
+                            continue;
+                        };
+                        let len = src_range.end - src_range.start;
+                        match sc.as_ref() {
+                            StyleColumn::Uniform(sid) => {
+                                let m = row_range_mask(dst_off, dst_off + len - 1);
+                                for w in 0..4 {
+                                    dst_rows[w] |= m[w];
+                                }
+                                covered_rows += len;
+                                match uniform_arc {
+                                    None => uniform_arc = Some((*sid, sc)),
+                                    Some((prev_sid, _)) if prev_sid == *sid => {}
+                                    _ => all_uniform_same = false,
+                                }
+                            }
+                            StyleColumn::Sparse { rows, .. } => {
+                                all_uniform_same = false;
+                                or_shifted_bits(
+                                    &mut dst_rows,
+                                    rows,
+                                    src_range.start as usize,
+                                    len as usize,
+                                    dst_off as usize,
+                                );
+                            }
+                        }
+                    }
+                    if all_uniform_same
+                        && covered_rows == PAGE_ROWS
+                        && let Some((_, sc_arc)) = uniform_arc
+                    {
+                        page_total += PAGE_ROWS as usize;
+                        page_cols.set(col, Arc::clone(sc_arc));
+                        continue;
+                    }
+                    let total_ids = (dst_rows[0].count_ones()
+                        + dst_rows[1].count_ones()
+                        + dst_rows[2].count_ones()
+                        + dst_rows[3].count_ones()) as usize;
+                    if total_ids == 0 {
+                        continue;
+                    }
+                    let mut dst_ids = Vec::<u16>::with_capacity(total_ids);
+                    for &(src_idx, ref src_range, _) in parts {
+                        let Some(sc) = split_sources[src_idx].1.get_col(col) else {
+                            continue;
+                        };
+                        let len = (src_range.end - src_range.start) as usize;
+                        match sc.as_ref() {
+                            StyleColumn::Uniform(sid) => {
+                                dst_ids.resize(dst_ids.len() + len, *sid);
+                            }
+                            StyleColumn::Sparse { rows, ids } => {
+                                let lo_rank = count_bits_below(rows, src_range.start);
+                                let hi_rank = count_bits_below(rows, src_range.end);
+                                dst_ids.extend_from_slice(&ids[lo_rank..hi_rank]);
+                            }
+                        }
+                    }
+                    debug_assert_eq!(dst_ids.len(), total_ids);
+                    let built = if dst_rows == [u64::MAX; 4]
+                        && let Some(&first) = dst_ids.first()
+                        && dst_ids.iter().all(|&x| x == first)
+                    {
+                        StyleColumn::Uniform(first)
+                    } else {
+                        StyleColumn::Sparse {
+                            rows: dst_rows,
+                            ids: dst_ids,
+                        }
+                    };
+                    page_total += total_ids;
+                    page_cols.set(col, Arc::new(built));
+                    continue;
+                }
+                let mut col_sc = StyleColumn::default();
+                for &(src_idx, ref src_range, dst_off) in parts {
+                    let Some(sc) = split_sources[src_idx].1.get_col(col) else {
+                        continue;
+                    };
+                    let len = src_range.end - src_range.start;
+                    match sc.as_ref() {
+                        StyleColumn::Uniform(sid) => {
+                            col_sc.insert_range(dst_off, dst_off + len - 1, *sid);
+                        }
+                        StyleColumn::Sparse { rows, ids } => {
+                            let m = row_range_mask(src_range.start, src_range.end - 1);
+                            if (rows[0] & m[0]) == 0
+                                && (rows[1] & m[1]) == 0
+                                && (rows[2] & m[2]) == 0
+                                && (rows[3] & m[3]) == 0
+                            {
+                                continue;
+                            }
+                            let mut rank = count_bits_below(rows, src_range.start);
+                            for w in (src_range.start as usize / 64)
+                                ..=((src_range.end - 1) as usize / 64)
+                            {
+                                let mut bits = rows[w] & m[w];
+                                while bits != 0 {
+                                    let tz = bits.trailing_zeros();
+                                    bits &= bits - 1;
+                                    let src_ro = w as u32 * 64 + tz;
+                                    let target_ro = dst_off + (src_ro - src_range.start);
+                                    col_sc.insert(target_ro, ids[rank]);
+                                    rank += 1;
+                                }
+                            }
+                        }
+                    }
+                }
+                let clen = col_sc.len();
+                if clen > 0 {
+                    page_total += clen;
+                    page_cols.set(col, Arc::new(col_sc));
+                }
+            }
+            (page_total > 0).then(|| (dpi, Arc::new(StylePage { cols: page_cols }), page_total))
+        };
+
+        let built = build_remapped_pages(&dest_plan, |(dpi, parts)| build_dest(*dpi, parts));
+
+        for (dpi, page_arc, cnt) in built {
+            self.insert_page_arc(dpi, page_arc);
+            self.len += cnt;
+        }
+        if split_sources.len() >= LARGE_REMAP_SOURCE_PAGES_DISPOSAL
+            && split_sources
+                .iter()
+                .take(4)
+                .any(|(_, p, _)| Arc::strong_count(p) == 1)
+        {
+            offload_large_drop(split_sources);
         }
     }
 
@@ -18893,16 +19205,102 @@ fn emit_col_gap(
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    static MERGE_BLOCKED_SCAN_STEPS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+pub(crate) fn last_merge_blocked_scan_steps_for_test() -> usize {
+    MERGE_BLOCKED_SCAN_STEPS.with(|c| c.get())
+}
+
+#[inline]
+fn record_merge_blocked_steps(n: usize) {
+    #[cfg(test)]
+    MERGE_BLOCKED_SCAN_STEPS.with(|c| c.set(c.get().saturating_add(n)));
+    #[cfg(not(test))]
+    let _ = n;
+}
+
+fn push_merge_blocked_pieces(
+    r1: u32,
+    c1: u32,
+    r2: u32,
+    c2: u32,
+    (mr1, mc1, mr2, mc2): (u32, u32, u32, u32),
+    out: &mut Vec<(u32, u32, u32, u32)>,
+) {
+    let ir1 = mr1.max(r1);
+    let ic1 = mc1.max(c1);
+    let ir2 = mr2.min(r2);
+    let ic2 = mc2.min(c2);
+    if ir1 == mr1 && ic1 == mc1 {
+        if mc1 < ic2 {
+            out.push((mr1, mc1 + 1, mr1, ic2));
+        }
+        if mr1 < ir2 {
+            out.push((mr1 + 1, ic1, ir2, ic2));
+        }
+    } else {
+        out.push((ir1, ic1, ir2, ic2));
+    }
+}
+
+fn punch_rect_with_sorted_points(
+    (br1, bc1, br2, bc2): (u32, u32, u32, u32),
+    pts: &[(u32, u32)],
+    out: &mut Vec<(u32, u32, u32, u32)>,
+) {
+    let mut cur_r = Some(br1);
+    let mut i = 0usize;
+    while i < pts.len() {
+        let wr = pts[i].0;
+        if let Some(cr) = cur_r
+            && cr < wr
+        {
+            out.push((cr, bc1, wr - 1, bc2));
+        }
+        let mut cur_c = Some(bc1);
+        while i < pts.len() && pts[i].0 == wr {
+            let wc = pts[i].1;
+            if let Some(cc) = cur_c
+                && cc < wc
+            {
+                out.push((wr, cc, wr, wc - 1));
+            }
+            cur_c = wc.checked_add(1).filter(|&next| next <= bc2);
+            i += 1;
+        }
+        if let Some(cc) = cur_c {
+            out.push((wr, cc, wr, bc2));
+        }
+        cur_r = wr.checked_add(1).filter(|&next| next <= br2);
+    }
+    if let Some(cr) = cur_r {
+        out.push((cr, bc1, br2, bc2));
+    }
+}
+
 fn collect_col_merge_blocked_rows(
     r1: u32,
     r2: u32,
     col: u32,
     merges: &crate::merges::Merges,
 ) -> Vec<(u32, u32)> {
+    #[cfg(test)]
+    MERGE_BLOCKED_SCAN_STEPS.with(|c| c.set(0));
     if !merges.any_overlapping_rect(r1, col, r2, col) {
         return Vec::new();
     }
-    let overlaps = merges.overlapping_rect(r1, col, r2, col);
+    let mut overlaps = merges.overlapping_rect(r1, col, r2, col);
+    let mut has_overlap = overlaps.len() > 1 && !crate::merges::are_disjoint(&overlaps);
+    if has_overlap {
+        let mut seen = std::collections::HashSet::with_capacity(overlaps.len());
+        overlaps.retain(|&m| seen.insert(m));
+        record_merge_blocked_steps(overlaps.len());
+        has_overlap = overlaps.len() > 1 && !crate::merges::are_disjoint(&overlaps);
+    }
     let mut raw: Vec<(u32, u32)> = Vec::with_capacity(overlaps.len());
     for &(mr1, mc1, mr2, _) in &overlaps {
         if col != mc1 {
@@ -18915,28 +19313,7 @@ fn collect_col_merge_blocked_rows(
             }
         }
     }
-    // Malformed overlapping imported merges: preserve winning-anchor precedence of `merges.at`.
-    if overlaps.len() > 1 && !crate::merges::are_disjoint(&overlaps) {
-        for &m in &overlaps {
-            let (mr1, mc1, _, _) = m;
-            if mc1 == col && mr1 >= r1 && mr1 <= r2 && merges.at(mr1, col) == Some(m) {
-                let mut punched = Vec::with_capacity(raw.len() + 1);
-                for (blo, bhi) in raw {
-                    if blo <= mr1 && mr1 <= bhi {
-                        if blo < mr1 {
-                            punched.push((blo, mr1 - 1));
-                        }
-                        if mr1 < bhi {
-                            punched.push((mr1 + 1, bhi));
-                        }
-                    } else {
-                        punched.push((blo, bhi));
-                    }
-                }
-                raw = punched;
-            }
-        }
-    }
+    record_merge_blocked_steps(raw.len());
     if raw.is_empty() {
         return raw;
     }
@@ -18951,6 +19328,45 @@ fn collect_col_merge_blocked_rows(
             merged.push((lo, hi));
         }
     }
+    // Malformed overlapping imported merges: preserve winning-anchor precedence of `merges.at`
+    // in a single linear two-pointer pass over coalesced intervals and sorted winning anchors.
+    if has_overlap {
+        let mut winners: Vec<u32> = Vec::new();
+        for &m in &overlaps {
+            let (mr1, mc1, _, _) = m;
+            if mc1 == col && mr1 >= r1 && mr1 <= r2 && merges.at(mr1, col) == Some(m) {
+                winners.push(mr1);
+            }
+        }
+        if !winners.is_empty() {
+            winners.sort_unstable();
+            winners.dedup();
+            let mut punched: Vec<(u32, u32)> = Vec::with_capacity(merged.len() + winners.len());
+            let mut wi = 0usize;
+            for (blo, bhi) in merged {
+                record_merge_blocked_steps(1);
+                while wi < winners.len() && winners[wi] < blo {
+                    wi += 1;
+                }
+                let mut cur = Some(blo);
+                while wi < winners.len() && winners[wi] <= bhi {
+                    let wr = winners[wi];
+                    record_merge_blocked_steps(1);
+                    if let Some(c) = cur
+                        && c < wr
+                    {
+                        punched.push((c, wr - 1));
+                    }
+                    wi += 1;
+                    cur = wr.checked_add(1).filter(|&next| next <= bhi);
+                }
+                if let Some(c) = cur {
+                    punched.push((c, bhi));
+                }
+            }
+            return punched;
+        }
+    }
     merged
 }
 
@@ -18961,53 +19377,81 @@ fn collect_rect_merge_blocked(
     c2: u32,
     merges: &crate::merges::Merges,
 ) -> Vec<(u32, u32, u32, u32)> {
+    #[cfg(test)]
+    MERGE_BLOCKED_SCAN_STEPS.with(|c| c.set(0));
     if !merges.any_overlapping_rect(r1, c1, r2, c2) {
         return Vec::new();
     }
-    let overlaps = merges.overlapping_rect(r1, c1, r2, c2);
-    let mut blocked: Vec<(u32, u32, u32, u32)> = Vec::with_capacity(overlaps.len().saturating_mul(2));
-    for &(mr1, mc1, mr2, mc2) in &overlaps {
-        let ir1 = mr1.max(r1);
-        let ic1 = mc1.max(c1);
-        let ir2 = mr2.min(r2);
-        let ic2 = mc2.min(c2);
-        if ir1 == mr1 && ic1 == mc1 {
-            if mc1 < ic2 {
-                blocked.push((mr1, mc1 + 1, mr1, ic2));
-            }
-            if mr1 < ir2 {
-                blocked.push((mr1 + 1, ic1, ir2, ic2));
-            }
-        } else {
-            blocked.push((ir1, ic1, ir2, ic2));
+    let mut overlaps = merges.overlapping_rect(r1, c1, r2, c2);
+    let mut has_overlap = overlaps.len() > 1 && !crate::merges::are_disjoint(&overlaps);
+    if has_overlap {
+        let mut seen = std::collections::HashSet::with_capacity(overlaps.len());
+        overlaps.retain(|&m| seen.insert(m));
+        record_merge_blocked_steps(overlaps.len());
+        has_overlap = overlaps.len() > 1 && !crate::merges::are_disjoint(&overlaps);
+    }
+    let mut raw_blocked: Vec<(u32, u32, u32, u32)> =
+        Vec::with_capacity(overlaps.len().saturating_mul(2));
+    for &m in &overlaps {
+        push_merge_blocked_pieces(r1, c1, r2, c2, m, &mut raw_blocked);
+    }
+    record_merge_blocked_steps(raw_blocked.len());
+    if !has_overlap || raw_blocked.is_empty() {
+        return raw_blocked;
+    }
+    // Malformed overlapping imported merges: punch out any anchor that wins `merges.at`
+    // without rebuilding the whole `blocked` list once per anchor.
+    let mut winners_by_row: Vec<(u32, u32)> = Vec::new();
+    for &m in &overlaps {
+        let (mr1, mc1, _, _) = m;
+        if mr1 >= r1 && mr1 <= r2 && mc1 >= c1 && mc1 <= c2 && merges.at(mr1, mc1) == Some(m) {
+            winners_by_row.push((mr1, mc1));
         }
     }
-    // Malformed overlapping imported merges: punch out any anchor that wins `merges.at`.
-    if overlaps.len() > 1 && !crate::merges::are_disjoint(&overlaps) {
-        for &m in &overlaps {
-            let (mr1, mc1, _, _) = m;
-            if mr1 >= r1 && mr1 <= r2 && mc1 >= c1 && mc1 <= c2 && merges.at(mr1, mc1) == Some(m) {
-                let mut punched = Vec::with_capacity(blocked.len() + 3);
-                for (br1, bc1, br2, bc2) in blocked {
-                    if br1 <= mr1 && mr1 <= br2 && bc1 <= mc1 && mc1 <= bc2 {
-                        if br1 < mr1 {
-                            punched.push((br1, bc1, mr1 - 1, bc2));
-                        }
-                        if mr1 < br2 {
-                            punched.push((mr1 + 1, bc1, br2, bc2));
-                        }
-                        if bc1 < mc1 {
-                            punched.push((mr1, bc1, mr1, mc1 - 1));
-                        }
-                        if mc1 < bc2 {
-                            punched.push((mr1, mc1 + 1, mr1, bc2));
-                        }
-                    } else {
-                        punched.push((br1, bc1, br2, bc2));
-                    }
+    if winners_by_row.is_empty() {
+        return raw_blocked;
+    }
+    winners_by_row.sort_unstable();
+    winners_by_row.dedup();
+    let mut winners_by_col = winners_by_row.clone();
+    winners_by_col.sort_unstable_by_key(|&(r, c)| (c, r));
+
+    let mut blocked: Vec<(u32, u32, u32, u32)> = Vec::with_capacity(raw_blocked.len());
+    let mut hits: Vec<(u32, u32)> = Vec::new();
+    for b in raw_blocked {
+        let (br1, bc1, br2, bc2) = b;
+        let r_lo = winners_by_row.partition_point(|&(r, _)| r < br1);
+        let r_hi = winners_by_row.partition_point(|&(r, _)| r <= br2);
+        let c_lo = winners_by_col.partition_point(|&(_, c)| c < bc1);
+        let c_hi = winners_by_col.partition_point(|&(_, c)| c <= bc2);
+        let nr = r_hi - r_lo;
+        let nc = c_hi - c_lo;
+        if nr == 0 || nc == 0 {
+            record_merge_blocked_steps(1);
+            blocked.push(b);
+            continue;
+        }
+        hits.clear();
+        if nr <= nc {
+            record_merge_blocked_steps(nr);
+            for &(wr, wc) in &winners_by_row[r_lo..r_hi] {
+                if bc1 <= wc && wc <= bc2 {
+                    hits.push((wr, wc));
                 }
-                blocked = punched;
             }
+        } else {
+            record_merge_blocked_steps(nc);
+            for &(wr, wc) in &winners_by_col[c_lo..c_hi] {
+                if br1 <= wr && wr <= br2 {
+                    hits.push((wr, wc));
+                }
+            }
+            hits.sort_unstable();
+        }
+        if hits.is_empty() {
+            blocked.push(b);
+        } else {
+            punch_rect_with_sorted_points(b, &hits, &mut blocked);
         }
     }
     blocked

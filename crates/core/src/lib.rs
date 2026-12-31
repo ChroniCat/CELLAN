@@ -147,6 +147,12 @@ mod m5p3a_core_pivot;
 mod m5p3a_biff_io;
 #[cfg(test)]
 mod m5p3a_filter;
+#[cfg(test)]
+mod m5p3b_core_sparse;
+#[cfg(test)]
+mod m5p3b_formula_io;
+#[cfg(test)]
+mod m5p3b_convert;
 pub mod transform;
 pub mod transfer;
 pub mod tx;

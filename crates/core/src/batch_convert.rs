@@ -87,6 +87,7 @@ pub enum ConvertFormat {
     Xlsx,
     Pdf,
     Csv,
+    Tsv,
 }
 
 impl ConvertFormat {
@@ -95,6 +96,7 @@ impl ConvertFormat {
             Self::Xlsx => ".xlsx",
             Self::Pdf => ".pdf",
             Self::Csv => ".csv",
+            Self::Tsv => ".tsv",
         }
     }
 }
@@ -213,6 +215,23 @@ impl ConvertOptions {
             ConvertFormat::Xlsx => "xlsx",
             ConvertFormat::Pdf => "pdf",
             ConvertFormat::Csv => self.csv_delimiter.file_ext(),
+            ConvertFormat::Tsv => "tsv",
+        }
+    }
+
+    /// 结合分隔符解析后的实际输出格式（制表符分隔对应 `.tsv`）。
+    pub fn resolved_format(&self) -> ConvertFormat {
+        match self.format {
+            ConvertFormat::Csv if self.csv_delimiter == CsvDelimiter::Tab => ConvertFormat::Tsv,
+            other => other,
+        }
+    }
+
+    fn effective_csv_delimiter(&self) -> CsvDelimiter {
+        if self.format == ConvertFormat::Tsv {
+            CsvDelimiter::Tab
+        } else {
+            self.csv_delimiter
         }
     }
 }
@@ -816,7 +835,7 @@ pub fn run_batch(
         records,
         summary,
         output_dir: options.output_dir.clone(),
-        format: options.format,
+        format: options.resolved_format(),
     })
 }
 
@@ -892,7 +911,7 @@ fn convert_single_file(
     let single_output = matches!(
         options.format,
         ConvertFormat::Xlsx | ConvertFormat::Pdf
-    ) || (options.format == ConvertFormat::Csv
+    ) || (matches!(options.format, ConvertFormat::Csv | ConvertFormat::Tsv)
         && options.csv_scope == CsvSheetScope::FirstVisibleSheet);
     if single_output && options.collision == CollisionPolicy::SkipExisting {
         let candidate = target_dir.join(format!("{base_stem}.{ext}"));
@@ -918,7 +937,7 @@ fn convert_single_file(
     // 读取源工作簿（保留前导零与中文编码，可选重算公式缓存）。
     let should_recalc = match options.format {
         ConvertFormat::Xlsx => options.recalc_formulas,
-        ConvertFormat::Pdf | ConvertFormat::Csv => true,
+        ConvertFormat::Pdf | ConvertFormat::Csv | ConvertFormat::Tsv => true,
     };
     let book = match load_source_workbook(&input.path, should_recalc, ctl, ask) {
         Ok(b) => b,
@@ -935,7 +954,7 @@ fn convert_single_file(
         ConvertFormat::Pdf => {
             export_single_pdf(&book, &input.path, &target_dir, &base_stem, options, ctl, pdf_renderer)
         }
-        ConvertFormat::Csv => export_single_csv(
+        ConvertFormat::Csv | ConvertFormat::Tsv => export_single_csv(
             &book, &target_dir, &base_stem, options, ctl, &mut skipped_existing,
         ),
     };
@@ -1321,8 +1340,9 @@ fn export_single_csv(
         CsvSheetScope::AllVisibleSheets => visible,
     };
     let multi = targets.len() > 1;
-    let ext = options.csv_delimiter.file_ext();
-    let delim = options.csv_delimiter.as_char();
+    let delimiter = options.effective_csv_delimiter();
+    let ext = delimiter.file_ext();
+    let delim = delimiter.as_char();
     let (encoding, utf8_bom) = options.csv_encoding.to_csv_encoding();
 
     // 在同一个暂存目录内一次性生成该工作簿的全部 CSV 产物，若中途取消或失败则整批回滚。

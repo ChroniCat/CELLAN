@@ -4307,6 +4307,46 @@ impl SheetApp {
                                                     )
                                                     .wrap(),
                                                 );
+                                            } else if self.ai.draft_cfg.execution_mode
+                                                != self.ai.persisted_exec_mode
+                                            {
+                                                let draft_label = ai_mode_ui_label(
+                                                    self.ai.draft_cfg.execution_mode,
+                                                );
+                                                let saved_label =
+                                                    ai_mode_ui_label(self.ai.persisted_exec_mode);
+                                                let (hint_text, hint_color) =
+                                                    if self.ai.draft_mode_explicitly_set {
+                                                        let msg = if crate::i18n::is_en() {
+                                                            format!(
+                                                                "Click Save Settings to save \"{draft_label}\" as the default mode."
+                                                            )
+                                                        } else {
+                                                            format!(
+                                                                "点击「保存设置」后将把「{draft_label}」设为默认模式。"
+                                                            )
+                                                        };
+                                                        (msg, pal.accent)
+                                                    } else {
+                                                        let msg = if crate::i18n::is_en() {
+                                                            format!(
+                                                                "\"{draft_label}\" is active for this session only (reverts to \"{saved_label}\" on restart). Click \"{draft_label}\" again and save to make it the default."
+                                                            )
+                                                        } else {
+                                                            format!(
+                                                                "「{draft_label}」仅对本次会话生效（重启后恢复为「{saved_label}」）。再次点击「{draft_label}」并保存可设为默认模式。"
+                                                            )
+                                                        };
+                                                        (msg, pal.warn_fg)
+                                                    };
+                                                ui.add(
+                                                    egui::Label::new(
+                                                        egui::RichText::new(hint_text)
+                                                            .size(11.0)
+                                                            .color(hint_color),
+                                                    )
+                                                    .wrap(),
+                                                );
                                             }
                                             ui.add_enabled_ui(
                                                 self.ai.draft_cfg.execution_mode
@@ -8906,7 +8946,19 @@ fn ai_execution_mode_pill(
             ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
         }
         ui_kit::a11y_name(&seg_resp, lbl, true, Some(is_active));
-        if seg_resp.on_hover_text(ai_mode_ui_tip(mode)).clicked()
+        let tip = if is_active && !is_turbo && mode != persisted {
+            format!(
+                "{}\n{}",
+                ai_mode_ui_tip(mode),
+                crate::i18n::pick(
+                    "当前仅本次会话生效（未保存为默认）；再次点击即可保存为默认模式。",
+                    "Active for this session only (not saved as default); click again to save as default.",
+                ),
+            )
+        } else {
+            ai_mode_ui_tip(mode).to_owned()
+        };
+        if seg_resp.on_hover_text(tip).clicked()
             && (!is_active || (!is_turbo && mode != persisted))
         {
             clicked_mode = Some(mode);

@@ -692,6 +692,10 @@ pub struct SandboxStats {
     /// Number of full CBOR `monty::dump` heap checkpoints captured during this exec.
     #[serde(default)]
     pub checkpoint_dumps: usize,
+    /// Whether the warm worker session was torn down / reset during this execution
+    /// (for example, when a watchdog timeout raced with `WorkerMsg::Finished`).
+    #[serde(default)]
+    pub session_reset: bool,
 }
 
 /// Serializable wire representation of `monty_types::ExtFunctionResult` for

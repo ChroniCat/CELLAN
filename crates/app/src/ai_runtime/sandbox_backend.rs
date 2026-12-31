@@ -524,7 +524,8 @@ impl<'a> GuardedSandboxHost<'a> {
             self.bridge.output_root(),
             self.bridge.exported_files(),
         );
-        if exported_files.is_empty() {
+        let unverified_exported_files = self.bridge.unverified_exported_files().to_vec();
+        if exported_files.is_empty() && unverified_exported_files.is_empty() {
             return Err(error);
         }
         Ok(SliceAttemptOutcome {
@@ -541,7 +542,10 @@ impl<'a> GuardedSandboxHost<'a> {
                 staged_patch: None,
                 exported_files,
                 slice_report: None,
-                extra_metadata: json!({"check_partial_effects": true}),
+                extra_metadata: json!({
+                    "check_partial_effects": true,
+                    "unverified_exported_files": unverified_exported_files,
+                }),
             },
             snapshot_revision: Some(revision),
             peak_memory_bytes: 0,
@@ -1661,14 +1665,15 @@ impl MontyBackend {
                 .expect("slice session initialized")
                 .0
                 .exec(&cfg, &mut guarded_host, &sbx_cancel);
+            let slice_alive = slot.as_ref().is_some_and(|(sess, _)| sess.is_alive());
             match &exec_res {
-                Ok(_) | Err(SandboxError::ScriptError { .. }) => {
+                Ok(_) | Err(SandboxError::ScriptError { .. }) if slice_alive => {
                     // Roll back REPL to its initial Pristine state before the next slice runs.
                     if let Some((sess, _)) = slot.as_mut() {
                         sess.reject_last_exec();
                     }
                 }
-                Err(_) => {
+                _ => {
                     *slot = None;
                     session_reset = true;
                 }
@@ -1730,6 +1735,7 @@ impl MontyBackend {
                 return Err("内置脚本会话已重置".into());
             }
             let exec_res = session.exec(&cfg, &mut guarded_host, &sbx_cancel);
+            let session_alive = session.is_alive();
             let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
             if state.session_epoch != epoch || state.session.is_some() {
                 Err(SandboxError::Cancelled)
@@ -1737,7 +1743,9 @@ impl MontyBackend {
                 if !reused {
                     state.shadowed_builtins.clear();
                 }
-                if matches!(exec_res, Ok(_) | Err(SandboxError::ScriptError { .. })) {
+                if session_alive
+                    && matches!(exec_res, Ok(_) | Err(SandboxError::ScriptError { .. }))
+                {
                     state.session = Some(session);
                     state.mounts = mount_specs.clone();
                     state.max_process_memory_bytes = limits.max_process_memory_bytes;
@@ -1794,10 +1802,12 @@ impl MontyBackend {
                 let list_files_warning = bridge.list_files_warning();
                 let output_root = bridge.output_root().map(Path::to_path_buf);
                 let created_files = bridge.exported_files().to_vec();
+                let unverified_exported_files = bridge.unverified_exported_files().to_vec();
                 let exported_files =
                     exported_records_from_created(output_root.as_deref(), &created_files);
                 let patch = bridge.into_patch();
                 let staged_patch = box_staged_patch(patch, wb, cleared_non_blank);
+                let session_reset = session_reset || stats.session_reset;
 
                 let extra_metadata = json!({
                     "backend": "monty",
@@ -1813,6 +1823,7 @@ impl MontyBackend {
                     "file_check": &file_verification,
                     "file_verification": &file_verification,
                     "list_files_warning": list_files_warning,
+                    "unverified_exported_files": unverified_exported_files,
                 });
 
                 Ok(SliceAttemptOutcome {
@@ -1894,6 +1905,7 @@ fn classify_monty_error(
     let output_root = bridge.output_root().map(Path::to_path_buf);
     let exported_files =
         exported_records_from_created(output_root.as_deref(), bridge.exported_files());
+    let unverified_exported_files = bridge.unverified_exported_files().to_vec();
     let fallback_elapsed = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
 
     let (error_code, message, stdout, elapsed_ms, host_elapsed_ms, peak_mem, steering) = match err {
@@ -2014,6 +2026,7 @@ fn classify_monty_error(
                 "file_check": &file_verification,
                 "file_verification": &file_verification,
                 "list_files_warning": list_files_warning,
+                "unverified_exported_files": unverified_exported_files,
             }),
         },
         snapshot_revision: Some(snapshot_revision),
@@ -3246,6 +3259,178 @@ if batch_start == 1:
 
         // A1, D1, F1, G1, and H1 remain cleared non-blank cells (B1 style-only, C1 rewritten, E1/I1 originally blank).
         assert_eq!(host.cleared_non_blank_cells(&wb), 5);
+    }
+
+    mod m5p3b_tests {
+        use super::*;
+        use crate::ai_sandbox::fs_guard::post_write_verify_test_hook;
+        use crate::ai_sandbox::watchdog_test_hooks;
+
+        #[test]
+        fn m5p3b_854_warm_and_slice_backends_report_session_reset_and_drop_dead_session() {
+            let _env = TestEnv::new("m5p3b-854-backend");
+            let host = MockWorkbookHost::new_with_sample();
+            let backend = MontyBackend::new();
+            let cancel = CancelToken::new();
+
+            // 1. Seed warm variable in persistent session.
+            let r1 = backend
+                .execute(base_req("warm_val = 123\nwarm_val"), &host, &cancel, &mut |_| {})
+                .expect("warm seed exec");
+            assert!(r1.ok);
+            assert_eq!(r1.value, json!(123));
+            assert!(!r1.session_reset);
+            assert!(backend.has_warm_session());
+
+            // 2. Finished races with watchdog wall timeout -> ok == true, MUST report session_reset
+            //    AND drop the dead session (never park a dead worker in backend state).
+            {
+                let _race = watchdog_test_hooks::inject_finished_wall_timeout_race();
+                let r2 = backend
+                    .execute(base_req("warm_val + 7"), &host, &cancel, &mut |_| {})
+                    .expect("raced warm exec");
+                assert!(r2.ok, "unexpected error: {:?}", r2.error);
+                assert_eq!(r2.value, json!(130));
+                assert!(
+                    r2.session_reset,
+                    "warm backend must report session_reset when Finished races with timeout teardown"
+                );
+                assert!(
+                    !backend.has_warm_session(),
+                    "dead worker session must not be parked back into warm state"
+                );
+            }
+
+            // 3. Subsequent warm call starts a clean replacement session (old `warm_val` is gone)
+            //    and does NOT falsely report a second reset since state.session was already cleared.
+            let r3 = backend
+                .execute(
+                    base_req(
+                        "try:\n    _ = warm_val\n    found = True\nexcept NameError:\n    found = False\nfound",
+                    ),
+                    &host,
+                    &cancel,
+                    &mut |_| {},
+                )
+                .expect("post-reset exec");
+            assert!(r3.ok, "unexpected error: {:?}", r3.error);
+            assert_eq!(r3.value, json!(false));
+            assert!(!r3.session_reset);
+            assert!(backend.has_warm_session());
+
+            // 4. ScriptError racing with watchdog idle timeout also drops the dead session and
+            //    sets session_reset == true.
+            {
+                let _race = watchdog_test_hooks::inject_finished_idle_timeout_race();
+                let r4 = backend
+                    .execute(base_req("1 / 0"), &host, &cancel, &mut |_| {})
+                    .expect("raced script error");
+                assert!(!r4.ok);
+                assert_eq!(r4.error_code.as_deref(), Some("script_error"));
+                assert!(r4.session_reset);
+                assert!(!backend.has_warm_session());
+            }
+
+            // 5. Slice session path also drops dead slot and marks session_reset == true.
+            let mut slice_slot: Option<(SandboxSession, usize)> = None;
+            let slice_req = base_req("10 + 5");
+            {
+                let _race = watchdog_test_hooks::inject_finished_wall_timeout_race();
+                let attempt = backend
+                    .execute_single_attempt(
+                        &slice_req,
+                        &host,
+                        &cancel,
+                        &mut |_| {},
+                        false,
+                        None,
+                        Some(&mut slice_slot),
+                    )
+                    .expect("raced slice exec");
+                assert!(attempt.exec.ok);
+                assert_eq!(attempt.exec.value, json!(15));
+                assert!(
+                    attempt.exec.session_reset,
+                    "slice backend must report session_reset when slice worker dies in timeout race"
+                );
+                assert!(
+                    slice_slot.is_none(),
+                    "dead slice worker must be cleared from slot"
+                );
+            }
+        }
+
+        #[test]
+        fn m5p3b_892_post_write_unverified_receipt_propagates_to_backend_metadata() {
+            let env = TestEnv::new("m5p3b-892-backend");
+            let out_dir = env.path("out");
+            std::fs::create_dir_all(&out_dir).unwrap();
+            let host = MockWorkbookHost::new_with_sample();
+            let backend = MontyBackend::new();
+            let cancel = CancelToken::new();
+
+            // 1. Unhandled PermissionError from post-write canonicalize failure surfaces in error outcome metadata.
+            let mut req_err = base_req("export_new_xlsx('receipt_err.xlsx', [['a', 'b'], [1, 2]])");
+            req_err.allow_disk_exports = true;
+            req_err.output_dir = Some(out_dir.clone());
+            let err_outcome = {
+                let _hook = post_write_verify_test_hook::set_mode(
+                    post_write_verify_test_hook::Mode::Unsupported,
+                );
+                backend
+                    .execute(req_err, &host, &cancel, &mut |_| {})
+                    .expect("backend executes export script")
+            };
+            assert!(
+                !err_outcome.ok,
+                "post-write verification failure must surface as script_error"
+            );
+            assert!(
+                err_outcome.exported_files.is_empty(),
+                "unverified file must not appear in verified exported_files"
+            );
+            assert!(
+                out_dir.join("receipt_err.xlsx").is_file(),
+                "file was already written on disk before canonicalize failed"
+            );
+            let unverified = err_outcome.extra_metadata["unverified_exported_files"]
+                .as_array()
+                .expect("extra_metadata must include unverified_exported_files array");
+            assert_eq!(unverified.len(), 1);
+            assert_eq!(unverified[0]["virtual_path"], json!("/output/receipt_err.xlsx"));
+            assert!(unverified[0]["bytes_written"].as_u64().unwrap_or(0) > 0);
+            assert!(
+                unverified[0].get("host_path").is_none(),
+                "model-facing unverified_exported_files must never leak host_path"
+            );
+
+            // 2. Caught PermissionError inside Python still preserves unverified receipt on ok outcome.
+            let mut req_ok = base_req(
+                "caught = False\ntry:\n    export_new_xlsx('receipt_caught.xlsx', [['x'], [9]])\nexcept PermissionError:\n    caught = True\ncaught",
+            );
+            req_ok.allow_disk_exports = true;
+            req_ok.output_dir = Some(out_dir.clone());
+            let ok_outcome = {
+                let _hook = post_write_verify_test_hook::set_mode(
+                    post_write_verify_test_hook::Mode::Unsupported,
+                );
+                backend
+                    .execute(req_ok, &host, &cancel, &mut |_| {})
+                    .expect("backend executes caught export script")
+            };
+            assert!(ok_outcome.ok, "unexpected error: {:?}", ok_outcome.error);
+            assert_eq!(ok_outcome.value, json!(true));
+            assert!(ok_outcome.exported_files.is_empty());
+            assert!(out_dir.join("receipt_caught.xlsx").is_file());
+            let unverified_ok = ok_outcome.extra_metadata["unverified_exported_files"]
+                .as_array()
+                .expect("ok outcome extra_metadata must also preserve unverified_exported_files");
+            assert_eq!(unverified_ok.len(), 1);
+            assert_eq!(
+                unverified_ok[0]["virtual_path"],
+                json!("/output/receipt_caught.xlsx")
+            );
+        }
     }
 }
 

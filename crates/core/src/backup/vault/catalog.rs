@@ -193,7 +193,22 @@ pub struct VaultStats {
     pub dedup_saved_bytes: u64,
     pub object_count: usize,
     #[serde(default)]
+    pub pinned_stored_bytes: Option<u64>,
+    #[serde(default)]
     pub pinned_exceeds_quota: bool,
+}
+
+impl VaultStats {
+    /// Whether pinned snapshots' deduplicated on-disk chunks exceed `quota_bytes`.
+    pub fn pinned_exceeds_quota_for(&self, quota_bytes: u64) -> bool {
+        if quota_bytes == 0 || self.pinned_count == 0 {
+            return false;
+        }
+        match self.pinned_stored_bytes {
+            Some(pinned_bytes) => pinned_bytes > quota_bytes,
+            None => self.pinned_exceeds_quota && self.total_stored_bytes > quota_bytes,
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

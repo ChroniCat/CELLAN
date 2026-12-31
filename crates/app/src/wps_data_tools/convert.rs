@@ -10,11 +10,12 @@
 //!   （`SheetTabIntent::AppendMany`）一步撤销/协作提交。
 
 use super::split::POLL;
+use crate::app_state::StatusLevel;
 use crate::i18n::{is_en, pick};
 use crate::ui_kit;
 use eframe::egui;
 use sheetcore::batch_convert::{
-    self, BatchResult, CollisionPolicy, ConvertControl, ConvertFormat, ConvertInput,
+    self, BatchResult, BatchSummary, CollisionPolicy, ConvertControl, ConvertFormat, ConvertInput,
     ConvertOptions, CsvDelimiter, CsvEncodingOption, CsvSheetScope, ExtFilter, FileStatus,
     FolderScanResult, MAX_BATCH_FILES, PdfScope,
 };
@@ -25,11 +26,20 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, mpsc};
 
+fn batch_summary_status_level(summary: &BatchSummary) -> StatusLevel {
+    if summary.failed > 0 || summary.cancelled || summary.partial() > 0 {
+        StatusLevel::Warn
+    } else {
+        StatusLevel::Info
+    }
+}
+
 /// 转换报告表提交载荷，交由宿主经统一事务（单步撤销）插入当前工作簿。
 pub(super) struct ConvertOutput {
     pub sheets: Vec<Sheet>,
     pub styles: StyleTable,
     pub summary: String,
+    pub status_level: StatusLevel,
 }
 
 /// 「批量格式转换」弹窗向宿主发出的事件。
@@ -46,6 +56,7 @@ pub(super) enum ConvertEvent {
     Finished {
         counts: String,
         cancelled: bool,
+        status_level: StatusLevel,
         output_dir: PathBuf,
     },
     /// 用户点击「生成转换报告表」，宿主经 `commit_settled_tool_sheets` 提交
@@ -479,6 +490,7 @@ impl ConvertPanel {
             sheets: vec![sheet],
             styles,
             summary,
+            status_level: batch_summary_status_level(&res.summary),
         })
     }
 
@@ -536,8 +548,9 @@ impl ConvertPanel {
                     }
                 }
                 let ev = ConvertEvent::Finished {
-                    counts: res.summary.outcome_counts(false),
+                    counts: res.summary.outcome_counts(is_en()),
                     cancelled: res.summary.cancelled,
+                    status_level: batch_summary_status_level(&res.summary),
                     output_dir: res.output_dir.clone(),
                 };
                 self.result = Some(res);
@@ -990,16 +1003,21 @@ impl ConvertPanel {
         let pal = crate::theme::palette();
         ui_kit::dialog_section_title(ui, pick("目标格式与转换参数", "Target Format & Options"));
 
+        let selected_fmt = if self.format == ConvertFormat::Tsv {
+            ConvertFormat::Csv
+        } else {
+            self.format
+        };
         ui_kit::field(ui, pick("目标格式", "Format"), |ui| {
             if let Some(fmt) = ui_kit::dialog_segmented_pills(
                 ui,
-                Some(self.format),
+                Some(selected_fmt),
                 &[
                     (ConvertFormat::Xlsx, pick("转为 .xlsx", "To .xlsx")),
                     (ConvertFormat::Pdf, pick("转为 .pdf", "To .pdf")),
                     (ConvertFormat::Csv, pick("转为 .csv", "To .csv")),
                 ],
-            ) && fmt != self.format
+            ) && fmt != selected_fmt
             {
                 self.format = fmt;
                 self.error.clear();
@@ -1047,7 +1065,7 @@ impl ConvertPanel {
                     }
                 });
             }
-            ConvertFormat::Csv => {
+            ConvertFormat::Csv | ConvertFormat::Tsv => {
                 ui_kit::field(ui, pick("工作表", "Sheets"), |ui| {
                     if let Some(scope) = ui_kit::dialog_segmented_pills(
                         ui,

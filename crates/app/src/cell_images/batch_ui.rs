@@ -194,6 +194,7 @@ pub(crate) struct BatchImageToolsDialog {
     convert_job: Option<BgJob<PreparedConvertCommit>>,
     convert_error: String,
     convert_notice: String,
+    convert_notice_is_warn: bool,
 
     // --- Tab 2: Batch Export ---
     pub(crate) export_opts: ExportOptions,
@@ -249,6 +250,7 @@ impl BatchImageToolsDialog {
             convert_job: None,
             convert_error: String::new(),
             convert_notice: String::new(),
+            convert_notice_is_warn: false,
             export_opts,
             export_preview: None,
             export_preview_job: None,
@@ -294,6 +296,7 @@ impl BatchImageToolsDialog {
             BatchImageTab::Convert => {
                 self.convert_error = msg;
                 self.convert_notice.clear();
+                self.convert_notice_is_warn = false;
             }
             BatchImageTab::Export => {
                 self.export_error = msg;
@@ -302,6 +305,15 @@ impl BatchImageToolsDialog {
     }
 
     pub(crate) fn set_commit_success(&mut self, origin: BatchImageTab, msg: String) {
+        self.set_commit_success_with_warning(origin, msg, false);
+    }
+
+    pub(crate) fn set_commit_success_with_warning(
+        &mut self,
+        origin: BatchImageTab,
+        msg: String,
+        warn: bool,
+    ) {
         match origin {
             BatchImageTab::MatchInsert => {
                 self.match_error.clear();
@@ -311,6 +323,7 @@ impl BatchImageToolsDialog {
             BatchImageTab::Convert => {
                 self.convert_error.clear();
                 self.convert_notice = msg;
+                self.convert_notice_is_warn = warn;
                 self.convert_cache = None;
             }
             BatchImageTab::Export => {
@@ -1542,12 +1555,15 @@ impl BatchImageToolsDialog {
                 &self.convert_error,
             );
         } else if !self.convert_notice.is_empty() {
-            ui_kit::state_banner(
-                ui,
-                ui_kit::StateKind::Info,
-                pick("转换完成", "Converted"),
-                &self.convert_notice,
-            );
+            let (kind, title) = if self.convert_notice_is_warn {
+                (
+                    ui_kit::StateKind::Warn,
+                    pick("部分转换完成", "Partially Converted"),
+                )
+            } else {
+                (ui_kit::StateKind::Info, pick("转换完成", "Converted"))
+            };
+            ui_kit::state_banner(ui, kind, title, &self.convert_notice);
         }
 
         let can_commit =
@@ -1586,6 +1602,7 @@ impl BatchImageToolsDialog {
             {
                 self.convert_error.clear();
                 self.convert_notice.clear();
+                self.convert_notice_is_warn = false;
                 self.convert_job = Some(spawn_convert_prepare_job(
                     view.book,
                     stamp,
@@ -1793,9 +1810,8 @@ impl BatchImageToolsDialog {
                 &format!("{} {done} / {total}…", pick("正在原子导出图片", "Exporting")),
             );
         } else if let Some(report) = &self.export_report {
-            let kind = if report.cancelled {
-                ui_kit::StateKind::Warn
-            } else if !report.failed_items.is_empty() {
+            let issue_count = report.skipped_count + report.failed_items.len();
+            let kind = if report.cancelled || issue_count > 0 {
                 ui_kit::StateKind::Warn
             } else {
                 ui_kit::StateKind::Info
@@ -1810,7 +1826,7 @@ impl BatchImageToolsDialog {
                 pick("成功导出", "Exported"),
                 report.exported_count,
                 pick("跳过/失败", "Skipped/Failed"),
-                report.skipped_count + report.failed_items.len(),
+                issue_count,
                 report.output_dir.display()
             );
             ui_kit::state_banner(ui, kind, title, &detail);
@@ -2623,5 +2639,212 @@ mod preview_version_tests {
                 if changed { "007" } else { "7" }
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod m5p3b_tests {
+    use super::*;
+    use std::sync::Arc;
+
+    fn collect_texts(out: &egui::FullOutput) -> Vec<String> {
+        fn walk(shape: &egui::Shape, acc: &mut Vec<String>) {
+            match shape {
+                egui::Shape::Text(t) => acc.push(t.galley.text().to_string()),
+                egui::Shape::Vec(v) => v.iter().for_each(|s| walk(s, acc)),
+                _ => {}
+            }
+        }
+        let mut texts = Vec::new();
+        for cs in &out.shapes {
+            walk(&cs.shape, &mut texts);
+        }
+        texts
+    }
+
+    fn make_png_bytes() -> Vec<u8> {
+        let mut cur = std::io::Cursor::new(Vec::new());
+        image::RgbaImage::from_pixel(32, 24, image::Rgba([40, 128, 15, 255]))
+            .write_to(&mut cur, image::ImageFormat::Png)
+            .unwrap();
+        cur.into_inner()
+    }
+
+    #[test]
+    fn m5p3b_1550_batch_image_export_missing_source_counted_once_in_report_and_banner() {
+        let env = crate::test_env::TestEnv::new("m5p3b-1550-export-missing-count");
+        let _zh = env.chinese_controls();
+        env.sc("SC_AUTO_SHARE", "0");
+        let ctx = egui::Context::default();
+        crate::install_fonts(&ctx);
+        let png_bytes = make_png_bytes();
+
+        // 1. 1 valid image + 1 missing-source image across Original / PNG / JPEG.
+        let mut wb = Workbook::new_blank();
+        wb.sheets[0].pictures.push(sheetcore::pic::Picture {
+            data: Some(Arc::new(png_bytes.clone())),
+            part: "xl/media/pic1.png".into(),
+            ext: "png".into(),
+            name: "pic1".into(),
+            rect: (1, 1, 3, 2),
+            ..Default::default()
+        });
+        wb.sheets[0].pictures.push(sheetcore::pic::Picture {
+            data: None,
+            part: "xl/media/absent.png".into(),
+            ext: "png".into(),
+            name: "pic2".into(),
+            rect: (6, 1, 8, 2),
+            ..Default::default()
+        });
+
+        for fmt in [ExportFormat::Original, ExportFormat::Png, ExportFormat::Jpeg] {
+            let opts = ExportOptions {
+                output_dir: env.path(&format!("out_{fmt:?}")),
+                format: fmt,
+                ..Default::default()
+            };
+            let plan = sheetcore::image_batch::plan_image_export(
+                &wb,
+                0,
+                &[],
+                &Default::default(),
+                &opts,
+            );
+            assert_eq!(plan.items.len(), 2);
+            let report = spawn_export_run_job(&wb, plan, opts).wait().unwrap();
+            assert_eq!(report.exported_count, 1, "fmt={fmt:?}");
+            assert_eq!(
+                report.failed_items.len(),
+                1,
+                "fmt={fmt:?} missing image reason must be retained in failed_items"
+            );
+            assert!(
+                report.failed_items[0].1.contains("缺失")
+                    || report.failed_items[0].1.contains("下载"),
+                "fmt={fmt:?} missing reason unexpected: {:?}",
+                report.failed_items
+            );
+            assert_eq!(
+                report.exported_count + report.skipped_count + report.failed_items.len(),
+                2,
+                "fmt={fmt:?} single missing image must not be counted in both skipped_count ({}) and failed_items ({})",
+                report.skipped_count,
+                report.failed_items.len()
+            );
+
+            let view = BatchImageView {
+                doc_uid: 1,
+                wb_epoch: 1,
+                book: &wb,
+                sheet: 0,
+                active: (0, 0),
+                sel_rects: &[],
+                selected_pics: &[],
+                finish_pending_calc: false,
+                in_collab: false,
+                can_float_cells: true,
+                room_lost: false,
+            };
+            let mut dialog = BatchImageToolsDialog::new(BatchImageTab::Export, &view);
+            dialog.export_report = Some(report);
+            let mut out = egui::FullOutput::default();
+            for _ in 0..2 {
+                out = ctx.run(
+                    egui::RawInput {
+                        screen_rect: Some(egui::Rect::from_min_size(
+                            egui::Pos2::ZERO,
+                            egui::vec2(1400.0_f32, 900.0_f32),
+                        )),
+                        ..Default::default()
+                    },
+                    |c| {
+                        egui::CentralPanel::default().show(c, |ui| {
+                            let _ = dialog.draw_export_tab(ui, &view);
+                        });
+                    },
+                );
+            }
+            let banner = collect_texts(&out)
+                .into_iter()
+                .find(|t| t.contains("跳过/失败"))
+                .expect("export summary banner must render");
+            assert!(
+                banner.contains("成功导出 1 张") && banner.contains("跳过/失败 1 张"),
+                "fmt={fmt:?} banner must show 1 exported and 1 skipped/failed (not 2), got: {banner}"
+            );
+        }
+
+        // 2. General transcode failure (1 valid PNG + 1 SVG exported as PNG) -> total = 2.
+        let mut wb_fail = Workbook::new_blank();
+        wb_fail.sheets[0].pictures.push(sheetcore::pic::Picture {
+            data: Some(Arc::new(png_bytes.clone())),
+            part: "xl/media/good.png".into(),
+            ext: "png".into(),
+            name: "good".into(),
+            rect: (1, 1, 3, 2),
+            ..Default::default()
+        });
+        wb_fail.sheets[0].pictures.push(sheetcore::pic::Picture {
+            data: Some(Arc::new(
+                br#"<svg width="20" height="20" xmlns="http://www.w3.org/2000/svg"></svg>"#
+                    .to_vec(),
+            )),
+            part: "xl/media/bad.svg".into(),
+            ext: "svg".into(),
+            name: "bad".into(),
+            rect: (5, 1, 7, 2),
+            ..Default::default()
+        });
+        let opts_fail = ExportOptions {
+            output_dir: env.path("out_general_fail"),
+            format: ExportFormat::Png,
+            ..Default::default()
+        };
+        let plan_fail = sheetcore::image_batch::plan_image_export(
+            &wb_fail,
+            0,
+            &[],
+            &Default::default(),
+            &opts_fail,
+        );
+        let rep_fail = spawn_export_run_job(&wb_fail, plan_fail, opts_fail)
+            .wait()
+            .unwrap();
+        assert_eq!(rep_fail.exported_count, 1);
+        assert_eq!(rep_fail.skipped_count, 0);
+        assert_eq!(rep_fail.failed_items.len(), 1);
+
+        // 3. Cancelled export never exceeds planned total.
+        let mut wb_cancel = Workbook::new_blank();
+        for idx in 0..2u32 {
+            wb_cancel.sheets[0].pictures.push(sheetcore::pic::Picture {
+                data: Some(Arc::new(png_bytes.clone())),
+                part: format!("xl/media/c{idx}.png"),
+                ext: "png".into(),
+                name: format!("c{idx}"),
+                rect: (1 + idx * 4, 1, 3 + idx * 4, 2),
+                ..Default::default()
+            });
+        }
+        let opts_cancel = ExportOptions {
+            output_dir: env.path("out_cancel"),
+            format: ExportFormat::Original,
+            ..Default::default()
+        };
+        let plan_cancel = sheetcore::image_batch::plan_image_export(
+            &wb_cancel,
+            0,
+            &[],
+            &Default::default(),
+            &opts_cancel,
+        );
+        let job = spawn_export_run_job(&wb_cancel, plan_cancel, opts_cancel);
+        job.cancel();
+        let rep_cancel = job.wait().unwrap();
+        assert!(
+            rep_cancel.exported_count + rep_cancel.skipped_count + rep_cancel.failed_items.len()
+                <= 2
+        );
     }
 }

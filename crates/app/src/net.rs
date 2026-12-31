@@ -5590,14 +5590,45 @@ struct CursorSendState {
 
 const CURSOR_WORKER_IDLE_TTL: Duration = Duration::from_secs(10);
 
+#[cfg(test)]
+type CursorWorkerSpawner = Arc<
+    dyn Fn(
+            &str,
+            Box<dyn FnOnce() + Send + 'static>,
+        ) -> std::io::Result<std::thread::JoinHandle<()>>
+        + Send
+        + Sync,
+>;
+
 #[derive(Clone, Default)]
 struct CursorSendThrottle {
     inner: Arc<(Mutex<CursorSendState>, std::sync::Condvar)>,
     #[cfg(test)]
     spawns: Arc<std::sync::atomic::AtomicUsize>,
+    #[cfg(test)]
+    spawner: Option<CursorWorkerSpawner>,
 }
 
 impl CursorSendThrottle {
+    #[cfg(test)]
+    fn with_spawner_for_test(spawner: CursorWorkerSpawner) -> Self {
+        Self {
+            spawner: Some(spawner),
+            ..Self::default()
+        }
+    }
+
+    fn spawn_worker<F>(&self, name: &str, f: F) -> std::io::Result<std::thread::JoinHandle<()>>
+    where
+        F: FnOnce() + Send + 'static,
+    {
+        #[cfg(test)]
+        if let Some(spawner) = &self.spawner {
+            return spawner(name, Box::new(f));
+        }
+        spawn_named_collecting_thread(name, f)
+    }
+
     fn send_throttled(&self, cur: Cursor, cmd: &Sender<Cmd>, alive: &Arc<AtomicBool>) {
         let cmd = cmd.clone();
         self.send_throttled_with(cur, alive, move |latest| {
@@ -5632,15 +5663,18 @@ impl CursorSendThrottle {
             return;
         }
         g.worker_armed = true;
+        drop(g);
         #[cfg(test)]
         self.spawns.fetch_add(1, Ordering::Relaxed);
         let runner = self.inner.clone();
-        let alive = alive.clone();
-        let _ = spawn_named_collecting_thread("cellan-cursor-throttle", move || {
+        let alive_for_worker = alive.clone();
+        let emit_shared = Arc::new(Mutex::new(emit));
+        let emit_for_worker = Arc::clone(&emit_shared);
+        let spawn_res = self.spawn_worker("cellan-cursor-throttle", move || {
             let (lock, cvar) = &*runner;
             let mut g = lock.lock().unwrap_or_else(|e| e.into_inner());
             loop {
-                if g.stopped || !alive.load(Ordering::Acquire) {
+                if g.stopped || !alive_for_worker.load(Ordering::Acquire) {
                     g.pending = None;
                     g.worker_armed = false;
                     return;
@@ -5650,7 +5684,7 @@ impl CursorSendThrottle {
                         .wait_timeout(g, CURSOR_WORKER_IDLE_TTL)
                         .unwrap_or_else(|e| e.into_inner());
                     g = g2;
-                    if g.stopped || !alive.load(Ordering::Acquire) {
+                    if g.stopped || !alive_for_worker.load(Ordering::Acquire) {
                         g.pending = None;
                         g.worker_armed = false;
                         return;
@@ -5680,7 +5714,8 @@ impl CursorSendThrottle {
                 };
                 g.last_sent = Some(std::time::Instant::now());
                 drop(g);
-                if !emit(latest) {
+                let ok = (emit_for_worker.lock().unwrap_or_else(|e| e.into_inner()))(latest);
+                if !ok {
                     let mut g_err = lock.lock().unwrap_or_else(|e| e.into_inner());
                     g_err.pending = None;
                     g_err.worker_armed = false;
@@ -5689,6 +5724,27 @@ impl CursorSendThrottle {
                 g = lock.lock().unwrap_or_else(|e| e.into_inner());
             }
         });
+        if spawn_res.is_err() {
+            // 尾发线程创建失败时清除 `worker_armed` 并兜底发送最新光标，
+            // 避免 `worker_armed` 与 `pending` 卡死导致本次会话后续所有光标被丢弃。
+            let fallback = {
+                let mut g = lock.lock().unwrap_or_else(|e| e.into_inner());
+                g.worker_armed = false;
+                if g.stopped || !alive.load(Ordering::Acquire) {
+                    g.pending = None;
+                    None
+                } else {
+                    let latest = g.pending.take();
+                    if latest.is_some() {
+                        g.last_sent = Some(std::time::Instant::now());
+                    }
+                    latest
+                }
+            };
+            if let Some(latest) = fallback {
+                let _ = (emit_shared.lock().unwrap_or_else(|e| e.into_inner()))(latest);
+            }
+        }
     }
 
     fn rename_pending(&self, canonical: &str) {
@@ -10694,6 +10750,11 @@ impl Net {
     ) {
         *self.seed_styles.lock().unwrap_or_else(|e| e.into_inner()) = Some(base_styles.clone());
         self.fast_snapshot_handoff.store(true, Ordering::Release);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn is_fast_snapshot_handoff_enabled(&self) -> bool {
+        self.fast_snapshot_handoff.load(Ordering::Acquire)
     }
 
     #[cfg(test)]
@@ -18914,6 +18975,17 @@ fn host_initialized(
     Ok(net)
 }
 
+/// 首次加入及重连时的快照交接模式（必须在启动网络接收线程之前传入，杜绝与 `Msg::Welcome` 竞态）。
+#[derive(Clone, Default)]
+pub enum SnapshotHandoff {
+    /// 流式逐块发送快照事件（`NetEvent::Ops` + `NetEvent::SnapshotDone`）。
+    #[default]
+    Stream,
+    /// 在网络线程预处理组装列式工作簿快照并随 `NetEvent::PreparedSnapshotDone` 原子移交；
+    /// 可传入既有工作簿样式表作为种子以保留 OOXML 扩展样式。
+    Prepared(Option<sheetcore::style::StyleTable>),
+}
+
 /// 加入宿主：断开后自动重连（指数退避，最长 10 秒）
 pub fn join(
     site: u32,
@@ -18922,7 +18994,41 @@ pub fn join(
     addr: &str,
     password: String,
 ) -> std::io::Result<Net> {
-    join_session(site, name, doc, addr, password, false, String::new(), None, None)
+    join_session(
+        site,
+        name,
+        doc,
+        addr,
+        password,
+        false,
+        String::new(),
+        None,
+        None,
+        SnapshotHandoff::Stream,
+    )
+}
+
+#[allow(dead_code)]
+pub fn join_with_handoff(
+    site: u32,
+    name: String,
+    doc: String,
+    addr: &str,
+    password: String,
+    handoff: SnapshotHandoff,
+) -> std::io::Result<Net> {
+    join_session(
+        site,
+        name,
+        doc,
+        addr,
+        password,
+        false,
+        String::new(),
+        None,
+        None,
+        handoff,
+    )
 }
 
 pub fn join_with_base(
@@ -18933,7 +19039,41 @@ pub fn join_with_base(
     password: String,
     base_hash: String,
 ) -> std::io::Result<Net> {
-    join_session(site, name, doc, addr, password, false, base_hash, None, None)
+    join_session(
+        site,
+        name,
+        doc,
+        addr,
+        password,
+        false,
+        base_hash,
+        None,
+        None,
+        SnapshotHandoff::Stream,
+    )
+}
+
+pub fn join_with_base_and_handoff(
+    site: u32,
+    name: String,
+    doc: String,
+    addr: &str,
+    password: String,
+    base_hash: String,
+    handoff: SnapshotHandoff,
+) -> std::io::Result<Net> {
+    join_session(
+        site,
+        name,
+        doc,
+        addr,
+        password,
+        false,
+        base_hash,
+        None,
+        None,
+        handoff,
+    )
 }
 
 /// Discovery cards can outlive their room, and the port may have been reused.
@@ -18944,7 +19084,18 @@ pub fn join_discovered(
     addr: &str,
     password: String,
 ) -> std::io::Result<Net> {
-    join_session(site, name, doc, addr, password, true, String::new(), None, None)
+    join_session(
+        site,
+        name,
+        doc,
+        addr,
+        password,
+        true,
+        String::new(),
+        None,
+        None,
+        SnapshotHandoff::Stream,
+    )
 }
 
 pub fn join_discovered_with_base(
@@ -18955,12 +19106,24 @@ pub fn join_discovered_with_base(
     password: String,
     base_hash: String,
 ) -> std::io::Result<Net> {
-    join_session(site, name, doc, addr, password, true, base_hash, None, None)
+    join_session(
+        site,
+        name,
+        doc,
+        addr,
+        password,
+        true,
+        base_hash,
+        None,
+        None,
+        SnapshotHandoff::Stream,
+    )
 }
 
 /// 校验文档名与宿主会话号（首次握手及断线重连）：
 /// 防止旧占用卡或断线重连时端口被另一份文档复用而覆盖当前工作簿；
 /// 正常房主接任时可通过同一共享文件旁的新鲜占用卡确认新宿主会话号。
+#[allow(clippy::too_many_arguments)]
 pub fn join_discovered_with_session(
     site: u32,
     name: String,
@@ -18981,55 +19144,38 @@ pub fn join_discovered_with_session(
         base_hash,
         expected_session,
         lock_path,
+        SnapshotHandoff::Stream,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn join_discovered_with_session_and_handoff(
+    site: u32,
+    name: String,
+    doc: String,
+    addr: &str,
+    password: String,
+    base_hash: String,
+    expected_session: Option<String>,
+    lock_path: Option<std::path::PathBuf>,
+    handoff: SnapshotHandoff,
+) -> std::io::Result<Net> {
+    join_session(
+        site,
+        name,
+        doc,
+        addr,
+        password,
+        true,
+        base_hash,
+        expected_session,
+        lock_path,
+        handoff,
     )
 }
 
 fn parse_join_targets(raw: &str) -> std::io::Result<(String, u16, Vec<String>)> {
-    let mut targets = Vec::new();
-    let mut first_port = DEFAULT_PORT;
-    for part in raw.split(',').map(|s| s.trim()).filter(|s| !s.is_empty()) {
-        let normalized = if let Ok(sa) = part.parse::<std::net::SocketAddr>() {
-            if targets.is_empty() {
-                first_port = sa.port();
-            }
-            sa.to_string()
-        } else if let Some((host, p)) = part.rsplit_once(':') {
-            let host = host.trim();
-            let port: u16 = p.trim().parse().map_err(|_| {
-                std::io::Error::new(
-                    std::io::ErrorKind::InvalidInput,
-                    format!("地址端口格式不对：{part}"),
-                )
-            })?;
-            if host.is_empty() || port == 0 {
-                return Err(std::io::Error::new(
-                    std::io::ErrorKind::InvalidInput,
-                    format!("地址格式不对：{part}"),
-                ));
-            }
-            if targets.is_empty() {
-                first_port = port;
-            }
-            format!("{host}:{port}")
-        } else {
-            // 用户只输入了 IP 或机器名而未带端口时，自动补上默认协作端口 7878
-            if targets.is_empty() {
-                first_port = DEFAULT_PORT;
-            }
-            format!("{part}:{DEFAULT_PORT}")
-        };
-        if !targets.contains(&normalized) {
-            targets.push(normalized);
-        }
-    }
-    if targets.is_empty() {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::InvalidInput,
-            "请填写协作地址",
-        ));
-    }
-    let display_addr = targets[0].clone();
-    Ok((display_addr, first_port, targets))
+    crate::session_lock::normalize_join_targets(raw, DEFAULT_PORT, false)
 }
 
 fn connect_any_target(targets: &[String], timeout: Duration) -> std::io::Result<TcpStream> {
@@ -19458,6 +19604,7 @@ fn confirm_guest_style(pending: &PendingGuestFlush, acked: &AtomicU64, styles: &
     finish_guest_flush(pending, acked, styles);
 }
 
+#[allow(clippy::too_many_arguments)]
 fn join_session(
     site: u32,
     name: String,
@@ -19468,6 +19615,7 @@ fn join_session(
     initial_base_hash: String,
     expected_session: Option<String>,
     lock_path: Option<std::path::PathBuf>,
+    handoff: SnapshotHandoff,
 ) -> std::io::Result<Net> {
     join_session_with_preauth_timeout(
         site,
@@ -19480,6 +19628,7 @@ fn join_session(
         expected_session,
         lock_path,
         PREAUTH_TIMEOUT,
+        handoff,
         #[cfg(test)]
         sheetcore::sync::STYLE_WIRE_VERSION,
     )
@@ -19490,7 +19639,18 @@ pub(crate) fn join_style_v1_for_test(
     site: u32, name: String, doc: String, addr: &str, password: String,
 ) -> std::io::Result<Net> {
     join_session_with_preauth_timeout(
-        site, name, doc, addr, password, false, String::new(), None, None, PREAUTH_TIMEOUT, 1,
+        site,
+        name,
+        doc,
+        addr,
+        password,
+        false,
+        String::new(),
+        None,
+        None,
+        PREAUTH_TIMEOUT,
+        SnapshotHandoff::Stream,
+        1,
     )
 }
 
@@ -19506,6 +19666,7 @@ fn join_session_with_preauth_timeout(
     expected_session: Option<String>,
     lock_path: Option<std::path::PathBuf>,
     preauth_timeout: Duration,
+    handoff: SnapshotHandoff,
     #[cfg(test)] style_wire_offer: u16,
 ) -> std::io::Result<Net> {
     #[cfg(not(test))]
@@ -19609,9 +19770,14 @@ fn join_session_with_preauth_timeout(
     ));
     let guest_low_prio_for_writer = guest_low_prio_update.clone();
     let guest_low_prio_for_reader = guest_low_prio_update.clone();
-    let fast_snapshot_handoff = Arc::new(AtomicBool::new(false));
+    let (initial_fast_handoff, initial_seed_styles) = match handoff {
+        SnapshotHandoff::Stream => (false, None),
+        SnapshotHandoff::Prepared(styles) => (true, styles),
+    };
+    let fast_snapshot_handoff = Arc::new(AtomicBool::new(initial_fast_handoff));
     let fast_handoff_for_reader = fast_snapshot_handoff.clone();
-    let seed_styles: Arc<Mutex<Option<sheetcore::style::StyleTable>>> = Arc::new(Mutex::new(None));
+    let seed_styles: Arc<Mutex<Option<sheetcore::style::StyleTable>>> =
+        Arc::new(Mutex::new(initial_seed_styles));
     let seed_styles_for_reader = seed_styles.clone();
     let cmd_tx_for_stream = cmd_tx.clone();
 
@@ -24479,15 +24645,15 @@ mod integrity_tests {
         );
         host.broadcast_merge(0, (2, 0, 3, 1), true);
 
-        let guest_net = join(
+        let guest_net = join_with_handoff(
             2,
             "FastGuest".into(),
             "handoff-doc".into(),
             &format!("127.0.0.1:{port}"),
             "pw".into(),
+            SnapshotHandoff::Prepared(None),
         )
         .unwrap();
-        guest_net.enable_fast_snapshot_handoff();
 
         let mut ui_ops_events = 0usize;
         let deadline = std::time::Instant::now() + Duration::from_secs(6);
@@ -24527,10 +24693,15 @@ mod integrity_tests {
         *host.after_snapshot.lock().unwrap() = Some(Box::new(move || {
             gate.recv_timeout(Duration::from_secs(8)).unwrap();
         }));
-        let mut guest = join(
-            2, "Guest".into(), "handoff".into(), &format!("127.0.0.1:{port}"), "pw".into(),
-        ).unwrap();
-        guest.enable_fast_snapshot_handoff();
+        let mut guest = join_with_handoff(
+            2,
+            "Guest".into(),
+            "handoff".into(),
+            &format!("127.0.0.1:{port}"),
+            "pw".into(),
+            SnapshotHandoff::Prepared(None),
+        )
+        .unwrap();
         release.send(()).unwrap();
 
         // The UI has prefetched the terminal event, but has yet to install its data.
@@ -24695,19 +24866,20 @@ mod integrity_tests {
             tail.set_style(0, 0, q_id);
             guest_wb.sheets.push(tail);
 
-            let guest_net = join(
+            let handoff = if seed_mode {
+                SnapshotHandoff::Prepared(Some(guest_wb.styles.clone()))
+            } else {
+                SnapshotHandoff::Prepared(None)
+            };
+            let guest_net = join_with_handoff(
                 10 + idx as u32,
                 format!("Guest{idx}"),
                 "preserve-doc".into(),
                 &format!("127.0.0.1:{port}"),
                 "pw".into(),
+                handoff,
             )
             .unwrap();
-            if seed_mode {
-                guest_net.enable_fast_snapshot_handoff_with_styles(&guest_wb.styles);
-            } else {
-                guest_net.enable_fast_snapshot_handoff();
-            }
 
             let Some(NetEvent::PreparedSnapshotDone(prepared)) =
                 wait_event(&guest_net, 6000, |e| matches!(e, NetEvent::PreparedSnapshotDone(_)))
@@ -28417,8 +28589,15 @@ mod integrity_tests {
         assert_eq!(gs_merges, p8_merges);
         assert_eq!(gs_ops, p8_ops);
 
-        let g_fast = join(5, "GuestFast".into(), "snap-v8-doc".into(), &addr, "pw-v8-snap".into()).unwrap();
-        g_fast.enable_fast_snapshot_handoff();
+        let g_fast = join_with_handoff(
+            5,
+            "GuestFast".into(),
+            "snap-v8-doc".into(),
+            &addr,
+            "pw-v8-snap".into(),
+            SnapshotHandoff::Prepared(None),
+        )
+        .unwrap();
         let Some(NetEvent::PreparedSnapshotDone(prepared)) = wait_event(&g_fast, 5000, |e| {
             matches!(e, NetEvent::PreparedSnapshotDone(_))
         }) else {
@@ -29323,8 +29502,15 @@ mod integrity_tests {
         );
 
         // 1) First Gen 8 guest populates HostSnapshotCache (with ZERO edit locks held).
-        let g1 = join(2, "G1".into(), "cache-evict-doc".into(), &addr, "pw-evict".into()).unwrap();
-        g1.enable_fast_snapshot_handoff();
+        let g1 = join_with_handoff(
+            2,
+            "G1".into(),
+            "cache-evict-doc".into(),
+            &addr,
+            "pw-evict".into(),
+            SnapshotHandoff::Prepared(None),
+        )
+        .unwrap();
         let Some(NetEvent::PreparedSnapshotDone(snap1)) =
             wait_event(&g1, 6000, |e| matches!(e, NetEvent::PreparedSnapshotDone(_)))
         else {
@@ -29358,8 +29544,15 @@ mod integrity_tests {
 
         // 3) A subsequent guest still joins cleanly and rebuilds fresh cached chunks.
         cache.set_ttl_for_test(Duration::from_secs(120));
-        let g2 = join(3, "G2".into(), "cache-evict-doc".into(), &addr, "pw-evict".into()).unwrap();
-        g2.enable_fast_snapshot_handoff();
+        let g2 = join_with_handoff(
+            3,
+            "G2".into(),
+            "cache-evict-doc".into(),
+            &addr,
+            "pw-evict".into(),
+            SnapshotHandoff::Prepared(None),
+        )
+        .unwrap();
         let Some(NetEvent::PreparedSnapshotDone(snap2)) =
             wait_event(&g2, 6000, |e| matches!(e, NetEvent::PreparedSnapshotDone(_)))
         else {
@@ -31707,6 +31900,7 @@ mod ocr_net_transport_tests {
             None,
             None,
             Duration::from_millis(200),
+            SnapshotHandoff::Stream,
             sheetcore::sync::STYLE_WIRE_VERSION,
         )
         .unwrap();
@@ -32080,3 +32274,324 @@ mod m3x_h_floor {
 
 #[cfg(test)]
 mod m5p2d_sync;
+
+#[cfg(test)]
+mod m5p3b_tests {
+    #[test]
+    fn m5p3b_673_join_snapshot_handoff_must_not_race_with_welcome() {
+        let _env = crate::test_env::TestEnv::new("m5p3b-673-join-handoff-race");
+        let mut wb = sheetcore::Workbook::new_blank();
+        wb.sheet_mut(0).set(
+            0,
+            0,
+            sheetcore::Cell {
+                value: sheetcore::Value::Number(42.0),
+                formula: None,
+            },
+        );
+        let (host, port) = super::tests::host_for_test(1, "Host", "HandoffDoc", "pw673");
+        let mut peer = sheetcore::sync::Peer::new(1);
+        peer.seed_workbook(&wb);
+        host.seed_snapshot(
+            &peer,
+            &wb,
+            sheetcore::sync::Cursor {
+                sheet: 0,
+                site: 1,
+                name: "Host".into(),
+                color: 1,
+                row: 0,
+                col: 0,
+                end_row: None,
+                end_col: None,
+            },
+        );
+        let addr = format!("127.0.0.1:{port}");
+
+        let collect_completion =
+            |guest: &super::Net,
+             check_style_id: Option<u16>|
+             -> (bool, Option<&'static str>, Option<f64>, bool) {
+                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+                let mut got_welcome = false;
+                let mut stream_val = None;
+                while std::time::Instant::now() < deadline {
+                    match guest
+                        .events
+                        .recv_timeout(std::time::Duration::from_millis(50))
+                    {
+                        Ok(super::NetEvent::Welcome { .. }) => got_welcome = true,
+                        Ok(super::NetEvent::Ops(ops)) => {
+                            for op in ops {
+                                if op.sheet == 0 && op.row == 0 && op.col == 0 {
+                                    if let sheetcore::sync::ValueWire::Number(v) = op.value {
+                                        stream_val = Some(v);
+                                    }
+                                }
+                            }
+                        }
+                        Ok(super::NetEvent::PreparedSnapshotDone(prepared)) => {
+                            let mut dst = sheetcore::Workbook::new_blank();
+                            prepared.install(&mut dst, None);
+                            let val = match dst.sheet(0).value(0, 0) {
+                                sheetcore::Value::Number(v) => Some(v),
+                                _ => None,
+                            };
+                            let seeded_bold = check_style_id
+                                .is_some_and(|id| dst.styles.get(id).bold);
+                            return (got_welcome, Some("prepared"), val, seeded_bold);
+                        }
+                        Ok(super::NetEvent::SnapshotDone) => {
+                            return (got_welcome, Some("stream"), stream_val, false);
+                        }
+                        Ok(super::NetEvent::Disconnected(reason)) => {
+                            panic!("guest disconnected unexpectedly: {reason}");
+                        }
+                        Ok(_) => {}
+                        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+                        Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+                    }
+                }
+                (got_welcome, None, stream_val, false)
+            };
+
+        // 1. Prepared mode configured before starting receiver thread never races with Welcome,
+        //    requiring no post-join toggle across repeated joins (both bare and style-seeded).
+        let mut seed_styles = sheetcore::style::StyleTable::default();
+        let seeded_id = seed_styles.intern(sheetcore::style::CellStyle {
+            bold: true,
+            ..Default::default()
+        });
+        for (idx, (handoff, expect_seeded_bold)) in [
+            (super::SnapshotHandoff::Prepared(None), false),
+            (super::SnapshotHandoff::Prepared(Some(seed_styles.clone())), true),
+            (super::SnapshotHandoff::Prepared(None), false),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let guest = super::join_with_handoff(
+                2 + idx as u32,
+                format!("PrepGuest{idx}"),
+                "HandoffDoc".into(),
+                &addr,
+                "pw673".into(),
+                handoff,
+            )
+            .expect("prepared guest join must succeed");
+            assert!(
+                guest.is_fast_snapshot_handoff_enabled(),
+                "#673: fast_snapshot_handoff must already be enabled before receiver thread starts"
+            );
+            let (welcome, mode, val, seeded_bold) =
+                collect_completion(&guest, expect_seeded_bold.then_some(seeded_id));
+            guest.shutdown();
+            assert!(welcome, "prepared guest {idx} must receive Welcome");
+            assert_eq!(
+                mode,
+                Some("prepared"),
+                "#673: Prepared handoff mode must always emit PreparedSnapshotDone (round {idx})"
+            );
+            assert_eq!(val, Some(42.0), "prepared guest {idx} must receive A1=42");
+            assert_eq!(
+                seeded_bold, expect_seeded_bold,
+                "#673: pre-seeded StyleTable must propagate into PreparedGuestSnapshot without post-join setter (round {idx})"
+            );
+        }
+
+        // 2. Explicit Stream mode deterministically delivers Ops + SnapshotDone.
+        let stream_guest = super::join_with_handoff(
+            10,
+            "StreamGuest".into(),
+            "HandoffDoc".into(),
+            &addr,
+            "pw673".into(),
+            super::SnapshotHandoff::Stream,
+        )
+        .expect("stream guest join must succeed");
+        assert!(
+            !stream_guest.is_fast_snapshot_handoff_enabled(),
+            "#673: Stream mode must leave fast_snapshot_handoff disabled"
+        );
+        let (welcome, mode, val, _) = collect_completion(&stream_guest, None);
+        stream_guest.shutdown();
+        host.shutdown();
+        assert!(welcome, "stream guest must receive Welcome");
+        assert_eq!(
+            mode,
+            Some("stream"),
+            "#673: Stream handoff mode must emit SnapshotDone"
+        );
+        assert_eq!(val, Some(42.0), "stream guest must receive A1=42");
+    }
+
+    #[test]
+    fn m5p3b_707_cursor_worker_spawn_failure_recovers_and_delivers_future_cursors() {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        use std::sync::{Arc, mpsc::channel};
+        use std::time::Duration;
+
+        let attempts = Arc::new(AtomicUsize::new(0));
+        let attempts_cb = Arc::clone(&attempts);
+        let spawner: super::CursorWorkerSpawner = Arc::new(move |name, task| {
+            let n = attempts_cb.fetch_add(1, Ordering::AcqRel);
+            if n == 0 {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::WouldBlock,
+                    "simulated thread spawn failure",
+                ));
+            }
+            super::spawn_named_collecting_thread(name, task)
+        });
+        let throttle = super::CursorSendThrottle::with_spawner_for_test(spawner);
+        let (cmd_tx, cmd_rx) = channel();
+        let alive = Arc::new(AtomicBool::new(true));
+        let mk = |row| sheetcore::sync::Cursor {
+            site: 2,
+            name: "Peer707".into(),
+            color: 1,
+            sheet: 0,
+            row,
+            col: 0,
+            end_row: None,
+            end_col: None,
+        };
+
+        // 1. Leading edge sends row=1 immediately; immediate row=2 within 33ms triggers worker
+        //    spawn attempt #1 which fails -> must clear worker_armed and synchronously deliver row=2.
+        throttle.send_throttled(mk(1), &cmd_tx, &alive);
+        throttle.send_throttled(mk(2), &cmd_tx, &alive);
+        assert!(matches!(
+            cmd_rx.recv_timeout(Duration::from_millis(100)),
+            Ok(super::Cmd::BroadcastMsg(sheetcore::sync::Msg::CursorMsg(c))) if c.row == 1
+        ));
+        assert!(matches!(
+            cmd_rx.recv_timeout(Duration::from_millis(100)),
+            Ok(super::Cmd::BroadcastMsg(sheetcore::sync::Msg::CursorMsg(c))) if c.row == 2
+        ));
+        assert_eq!(attempts.load(Ordering::Acquire), 1);
+
+        // 2. Subsequent low-frequency update after throttle window must send immediately without
+        //    being blocked by stuck `pending` / `worker_armed` state.
+        std::thread::sleep(super::CURSOR_SEND_THROTTLE + Duration::from_millis(15));
+        throttle.send_throttled(mk(10), &cmd_tx, &alive);
+        assert!(matches!(
+            cmd_rx.recv_timeout(Duration::from_millis(100)),
+            Ok(super::Cmd::BroadcastMsg(sheetcore::sync::Msg::CursorMsg(c))) if c.row == 10
+        ));
+        assert_eq!(
+            attempts.load(Ordering::Acquire),
+            1,
+            "low-frequency leading-edge send must not spawn worker"
+        );
+
+        // 3. Subsequent high-frequency burst must retry spawning the worker (attempt #2 succeeds)
+        //    and deliver the coalesced trailing cursor row=13.
+        throttle.send_throttled(mk(11), &cmd_tx, &alive);
+        throttle.send_throttled(mk(12), &cmd_tx, &alive);
+        throttle.send_throttled(mk(13), &cmd_tx, &alive);
+        assert!(matches!(
+            cmd_rx.recv_timeout(Duration::from_millis(400)),
+            Ok(super::Cmd::BroadcastMsg(sheetcore::sync::Msg::CursorMsg(c))) if c.row == 13
+        ));
+        assert_eq!(
+            attempts.load(Ordering::Acquire),
+            2,
+            "#707: high-frequency burst after failed spawn must retry worker creation and succeed"
+        );
+        throttle.shutdown();
+    }
+
+    #[test]
+    fn m5p3b_704_share_invite_and_join_targets_normalize_ipv6_and_reject_port_zero() {
+        use crate::session_lock::parse_share_invite;
+        let default_port = super::DEFAULT_PORT;
+
+        // 1. Port 0 and malformed bracketed hosts must be rejected consistently by both layers.
+        for bad in [
+            "127.0.0.1:0",
+            "[::1]:0",
+            "localhost:0",
+            "192.168.1.20:7878,127.0.0.1:0",
+            "192.168.1.20:7878,[::1]:0",
+            "[foo]:7878",
+            "[127.0.0.1]:7878",
+            "[::1",
+            "::1]",
+        ] {
+            assert_eq!(
+                parse_share_invite(bad),
+                None,
+                "#704: parse_share_invite must reject invalid/zero-port address {bad:?}"
+            );
+            assert!(
+                super::parse_join_targets(bad).is_err(),
+                "#704: parse_join_targets must reject invalid/zero-port address {bad:?}"
+            );
+        }
+
+        // 2. Bare IPv6 (hex- and digit-ending), bracketed portless IPv6, IPv4, and localhost
+        //    must normalize identically across invite parsing and target resolution.
+        for (raw, expected_norm, expected_port) in [
+            ("::1", format!("[::1]:{default_port}"), default_port),
+            ("[::1]", format!("[::1]:{default_port}"), default_port),
+            ("[::1]:7880", "[::1]:7880".to_string(), 7880),
+            (
+                "2001:db8::abcd",
+                format!("[2001:db8::abcd]:{default_port}"),
+                default_port,
+            ),
+            (
+                "2001:db8::1234",
+                format!("[2001:db8::1234]:{default_port}"),
+                default_port,
+            ),
+            (
+                "192.168.1.20",
+                format!("192.168.1.20:{default_port}"),
+                default_port,
+            ),
+            ("192.168.1.20:7880", "192.168.1.20:7880".to_string(), 7880),
+            ("localhost", format!("localhost:{default_port}"), default_port),
+        ] {
+            let (invite_addr, secret) = parse_share_invite(raw)
+                .unwrap_or_else(|| panic!("#704: parse_share_invite must accept {raw:?}"));
+            assert_eq!(secret, None);
+            let (disp_from_invite, port_from_invite, targets_from_invite) =
+                super::parse_join_targets(&invite_addr).unwrap_or_else(|e| {
+                    panic!(
+                        "#704: parse_join_targets must accept invite output {invite_addr:?} for {raw:?}: {e}"
+                    )
+                });
+            let (disp_direct, port_direct, targets_direct) = super::parse_join_targets(raw)
+                .unwrap_or_else(|e| panic!("#704: parse_join_targets must accept raw {raw:?}: {e}"));
+            assert_eq!(disp_from_invite, expected_norm, "raw={raw:?}");
+            assert_eq!(port_from_invite, expected_port, "raw={raw:?}");
+            assert_eq!(targets_from_invite, vec![expected_norm.clone()], "raw={raw:?}");
+            assert_eq!(disp_direct, expected_norm, "raw={raw:?}");
+            assert_eq!(port_direct, expected_port, "raw={raw:?}");
+            assert_eq!(targets_direct, vec![expected_norm], "raw={raw:?}");
+        }
+
+        // 3. Mixed multi-address list (IPv4:port + bare IPv6 + bracketed portless IPv6).
+        let multi = "192.168.1.20:7880, 2001:db8::abcd, [::1]";
+        let expected_multi = vec![
+            "192.168.1.20:7880".to_string(),
+            format!("[2001:db8::abcd]:{default_port}"),
+            format!("[::1]:{default_port}"),
+        ];
+        let (invite_multi, secret) = parse_share_invite(multi)
+            .expect("#704: parse_share_invite must accept mixed IPv4/IPv6 multi-addr list");
+        assert_eq!(secret, None);
+        let (disp, port, targets) = super::parse_join_targets(&invite_multi)
+            .expect("#704: parse_join_targets must accept normalized multi-addr list");
+        assert_eq!(disp, "192.168.1.20:7880");
+        assert_eq!(port, 7880);
+        assert_eq!(targets, expected_multi);
+        let (disp_raw, port_raw, targets_raw) = super::parse_join_targets(multi)
+            .expect("#704: parse_join_targets must accept raw mixed multi-addr list");
+        assert_eq!(disp_raw, "192.168.1.20:7880");
+        assert_eq!(port_raw, 7880);
+        assert_eq!(targets_raw, expected_multi);
+    }
+}

@@ -11,6 +11,11 @@ use crate::table::Table;
 use base64::Engine as _;
 
 pub const CURRENT_OVERLAY_FORMAT_VERSION: u8 = 1;
+
+#[cfg(test)]
+thread_local! {
+    static HYDRATE_META_VISITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
 const MAX_AXIS_SIZE: f32 = 100_000.0;
 /// Excel 允许表格名、列名与受保护区域标题最长 255 个 Unicode 字符（UTF-8 最长 1020 字节）。
 const MAX_EXCEL_LABEL_CHARS: usize = 255;
@@ -2700,6 +2705,11 @@ impl CellShiftOverlay {
         )
     }
 
+    #[cfg(test)]
+    pub(crate) fn last_hydrate_media_meta_visits_for_test() -> usize {
+        HYDRATE_META_VISITS.with(|c| c.get())
+    }
+
     /// Fill any unresolved disk-backed entries in `picture_media_manifest` from a precomputed digest
     /// map before wire transmission. When `finalize_missing` is true, parts that remain missing
     /// (e.g. deleted/corrupt source file or >64 MiB) are counted in `skipped_pictures` once and cleared
@@ -2709,6 +2719,8 @@ impl CellShiftOverlay {
         digests: &std::collections::BTreeMap<String, crate::pic::MediaDigest>,
         finalize_missing: bool,
     ) {
+        #[cfg(test)]
+        HYDRATE_META_VISITS.with(|c| c.set(0));
         let Some(manifest) = &mut self.picture_media_manifest else {
             return;
         };
@@ -2720,6 +2732,7 @@ impl CellShiftOverlay {
             .map(|e| (e.part.clone(), e))
             .collect();
         let mut still_unresolved = BTreeSet::new();
+        let mut finalized_missing: Vec<String> = Vec::new();
         for part in std::mem::take(&mut self.media_manifest_unresolved) {
             if by_part.contains_key(&part) {
                 continue;
@@ -2740,16 +2753,50 @@ impl CellShiftOverlay {
                     },
                 );
             } else if finalize_missing {
-                let occurrences = self
+                finalized_missing.push(part);
+            } else {
+                still_unresolved.insert(part);
+            }
+        }
+        if !finalized_missing.is_empty() {
+            if finalized_missing.len() == 1 {
+                let target = finalized_missing[0].as_str();
+                let mut occurrences = 0u32;
+                for m in self
                     .sheets
                     .iter()
                     .filter_map(|s| s.picture_metas.as_deref())
                     .flat_map(|metas| metas.iter())
-                    .filter(|m| m.part == part)
-                    .count() as u32;
+                {
+                    #[cfg(test)]
+                    HYDRATE_META_VISITS.with(|c| c.set(c.get() + 1));
+                    if m.part == target {
+                        occurrences = occurrences.saturating_add(1);
+                    }
+                }
                 self.skipped_pictures = self.skipped_pictures.saturating_add(occurrences.max(1));
             } else {
-                still_unresolved.insert(part);
+                let mut counts: HashMap<&str, u32> =
+                    HashMap::with_capacity(finalized_missing.len());
+                for part in &finalized_missing {
+                    counts.insert(part.as_str(), 0);
+                }
+                for m in self
+                    .sheets
+                    .iter()
+                    .filter_map(|s| s.picture_metas.as_deref())
+                    .flat_map(|metas| metas.iter())
+                {
+                    #[cfg(test)]
+                    HYDRATE_META_VISITS.with(|c| c.set(c.get() + 1));
+                    if let Some(cnt) = counts.get_mut(m.part.as_str()) {
+                        *cnt = cnt.saturating_add(1);
+                    }
+                }
+                for &occurrences in counts.values() {
+                    self.skipped_pictures =
+                        self.skipped_pictures.saturating_add(occurrences.max(1));
+                }
             }
         }
         self.media_manifest_unresolved = still_unresolved;

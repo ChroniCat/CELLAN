@@ -3949,6 +3949,60 @@ impl SheetApp {
             self.status = msg;
             return;
         }
+        let ime_active = self.editor.idle_ime_composing
+            || self.editing.as_ref().is_some_and(|ed| ed.ime_composing)
+            || self.caches.ui_ctx.as_ref().is_some_and(|ctx| {
+                ctx.input(|i| {
+                    crate::edit_input::correction_before_press(i)
+                        || i.events.iter().any(crate::edit_input::process_composition)
+                })
+            });
+        if ime_active {
+            if self.editing.is_some() {
+                self.restore_editor_focus_after_popup();
+            }
+            let msg = i18n::pick(
+                "请先完成当前输入法输入后再手动备份",
+                "Finish IME composition before creating a manual backup",
+            )
+            .to_string();
+            self.app.backup_center.set_feedback(msg.clone(), true);
+            self.status = msg;
+            return;
+        }
+        if self.has_shape_text_draft()
+            || self.workbook_draft_window(Some(self.doc_uid)).is_some()
+        {
+            let msg = i18n::pick(
+                "请先确认或取消正在编辑的形状文字或独立窗口中的单元格，再手动备份",
+                "Finish the shape text or the cell in the separate window before creating a manual backup",
+            )
+            .to_string();
+            self.app.backup_center.set_feedback(msg.clone(), true);
+            self.status = msg;
+            return;
+        }
+        if self.editor.dv_alert.is_some() {
+            let msg = i18n::pick(
+                "请先处理当前单元格的数据验证提示后再手动备份",
+                "Resolve the cell validation prompt before creating a manual backup",
+            )
+            .to_string();
+            self.app.backup_center.set_feedback(msg.clone(), true);
+            self.status = msg;
+            return;
+        }
+        let owner = self.doc_uid;
+        if self.editing.is_some() && (!self.finish_pending_edit() || self.doc_uid != owner) {
+            let msg = i18n::pick(
+                "请先完成或取消当前单元格编辑后再手动备份",
+                "Finish or cancel the active cell edit before creating a manual backup",
+            )
+            .to_string();
+            self.app.backup_center.set_feedback(msg.clone(), true);
+            self.status = msg;
+            return;
+        }
         let title = self.tab_title(self.workspace.active_tab);
         self.app.backup_center.note_edit_revision(self.doc_uid, self.doc_gen);
         if self.app.backup_center.trigger_manual_backup(
@@ -4617,10 +4671,20 @@ impl SheetApp {
                     is_legacy_clv,
                     suggested_name,
                 } => {
-                    if let Some(dest) = crate::native_dialog::FileDialog::new()
-                        .set_file_name(&suggested_name)
-                        .save_file()
-                    {
+                    let ext = std::path::Path::new(&suggested_name)
+                        .extension()
+                        .and_then(|e| e.to_str())
+                        .unwrap_or("");
+                    let mut dialog = crate::native_dialog::FileDialog::new()
+                        .set_file_name(&suggested_name);
+                    if !ext.is_empty() {
+                        let filter_name = i18n::format_ui!(
+                            "原始格式副本 (*.{ext})",
+                            "Original format (*.{ext})"
+                        );
+                        dialog = dialog.add_filter(filter_name, &[ext]);
+                    }
+                    if let Some(dest) = dialog.save_file() {
                         self.app.backup_center.dispatch_export_snapshot(
                             Some(ctx),
                             doc_id,
@@ -4644,10 +4708,20 @@ impl SheetApp {
                         self.app.backup_center.set_feedback("未找到对应的异常恢复草稿", true);
                         continue;
                     };
-                    if let Some(dest) = crate::native_dialog::FileDialog::new()
-                        .set_file_name(&suggested_name)
-                        .save_file()
-                    {
+                    let ext = std::path::Path::new(&suggested_name)
+                        .extension()
+                        .and_then(|e| e.to_str())
+                        .unwrap_or("");
+                    let mut dialog = crate::native_dialog::FileDialog::new()
+                        .set_file_name(&suggested_name);
+                    if !ext.is_empty() {
+                        let filter_name = i18n::format_ui!(
+                            "原始格式副本 (*.{ext})",
+                            "Original format (*.{ext})"
+                        );
+                        dialog = dialog.add_filter(filter_name, &[ext]);
+                    }
+                    if let Some(dest) = dialog.save_file() {
                         self.app.backup_center.dispatch_export_crash_draft(
                             Some(ctx),
                             &entry,
@@ -22240,7 +22314,7 @@ fn main() -> eframe::Result<()> {
     if std::env::args().any(|a| a == "--set-default") {
         let Ok(exe) = std::env::current_exe() else { return Ok(()) };
         match single_instance::set_default(&exe) {
-            Ok(_) => println!("已设为默认打开方式"),
+            Ok(report) => println!("{}", report.format_status_message()),
             Err(e) => println!("设置失败：{e}"),
         }
         return Ok(());
@@ -24000,3 +24074,15 @@ mod m5p3a_pivot_ui_tests;
 
 #[cfg(test)]
 mod m5p3a_ui_tests;
+
+#[cfg(test)]
+mod m5p3b_sparse_ui_tests;
+
+#[cfg(test)]
+mod m5p3b_ai_tests;
+
+#[cfg(test)]
+mod m5p3b_backup_io_tests;
+
+#[cfg(test)]
+mod m5p3b_feedback_ui_tests;

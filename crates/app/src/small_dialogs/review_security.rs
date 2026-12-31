@@ -2999,6 +2999,11 @@ pub(crate) fn revert_revision<H: ReviewSecurityHost>(host: &mut H, idx: usize) {
     revert_bound_revision(host, idx, key);
 }
 
+fn set_rev_msg(review: &mut ReviewDialogsState, ok: bool, msg: String) {
+    review.rev_msg = msg.clone();
+    review.audit_archive_msg = Some((ok, msg));
+}
+
 pub(crate) fn revert_bound_revision<H: ReviewSecurityHost>(
     host: &mut H, idx: usize, key: Option<sheetcore::revision::RevisionKey>,
 ) {
@@ -3006,7 +3011,7 @@ pub(crate) fn revert_bound_revision<H: ReviewSecurityHost>(
     let tr = crate::i18n::pick;
     if host.edit_blocked_non_lock() {
         let ctx = host.ctx_mut();
-        ctx.review.rev_msg = ctx.status.clone();
+        set_rev_msg(ctx.review, false, ctx.status.clone());
         return;
     }
     let label = tr("撤回编辑审计记录", "Revert audit log entry");
@@ -3019,7 +3024,7 @@ pub(crate) fn revert_bound_revision<H: ReviewSecurityHost>(
         Err(msg) => {
             let ctx = host.ctx_mut();
             *ctx.status = msg.clone();
-            ctx.review.rev_msg = msg;
+            set_rev_msg(ctx.review, false, msg);
             return;
         }
     };
@@ -3033,13 +3038,13 @@ pub(crate) fn revert_bound_revision<H: ReviewSecurityHost>(
         Ok(false) => {
             let ctx = host.ctx_mut();
             *ctx.status = tr("目标没有变化", "No change").into();
-            ctx.review.rev_msg = ctx.status.clone();
+            set_rev_msg(ctx.review, false, ctx.status.clone());
             return;
         }
         Err(err) => {
             let ctx = host.ctx_mut();
             if !err.is_empty() { *ctx.status = err; }
-            ctx.review.rev_msg = ctx.status.clone();
+            set_rev_msg(ctx.review, false, ctx.status.clone());
             return;
         }
     }
@@ -3053,7 +3058,7 @@ pub(crate) fn revert_bound_revision<H: ReviewSecurityHost>(
     } else {
         format!("已撤回 {who} 的「{action}」")
     };
-    ctx.review.rev_msg = ctx.status.clone();
+    set_rev_msg(ctx.review, true, ctx.status.clone());
     host.finish_revision_revert();
     // The commit appended the live record. A disk reload here would invalidate all
     // other active revision targets and the freshly produced inverse record.

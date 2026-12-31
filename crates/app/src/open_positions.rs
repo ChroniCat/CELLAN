@@ -24,6 +24,7 @@ use crate::doc_session::{SheetViewState, TabSlot, opening_zoom};
 pub(crate) const MAX_WORKBOOK_POSITIONS: usize = 256;
 pub(crate) const MAX_SHEET_POSITIONS_PER_BOOK: usize = 32;
 const STORE_FILE_NAME: &str = "workbook-positions.json";
+const LOCK_FILE_NAME: &str = "workbook-positions.lock";
 const STORE_VERSION: u32 = 1;
 
 
@@ -91,6 +92,40 @@ fn now_unix_secs() -> u64 {
 
 fn store_path_in(app_dir: &Path) -> PathBuf {
     app_dir.join(STORE_FILE_NAME)
+}
+
+fn lock_path_in(app_dir: &Path) -> PathBuf {
+    app_dir.join(LOCK_FILE_NAME)
+}
+
+fn acquire_store_lock(app_dir: &Path) -> Option<std::fs::File> {
+    let lock_path = lock_path_in(app_dir);
+    if let Some(parent) = lock_path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let file = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .open(&lock_path)
+        .ok()?;
+    file.lock().ok()?;
+    Some(file)
+}
+
+fn reload_from_disk_unconditional(cache: &mut PositionCache, app_dir: &Path) {
+    let file = store_path_in(app_dir);
+    let stamp = read_file_stamp(&file);
+    cache.app_dir = Some(app_dir.to_path_buf());
+    cache.stamp = stamp;
+    cache.entries = match stamp {
+        Some(_) => std::fs::read_to_string(&file)
+            .ok()
+            .map(|text| parse_store_bytes(&text))
+            .unwrap_or_default(),
+        None => HashMap::new(),
+    };
 }
 
 fn current_app_dir() -> Option<PathBuf> {
@@ -280,7 +315,13 @@ pub(crate) fn capture_from_doc(
         let s_sel = clamp_cell(view.sel);
         let sx = sanitize_scroll(view.scroll.x);
         let sy = sanitize_scroll(view.scroll.y);
-        if s_sel == (0, 0) && sx < 0.5 && sy < 0.5 {
+        let file_has_non_default_view = sh
+            .open_active_cell
+            .is_some_and(|c| clamp_cell(c) != (0, 0))
+            || sh
+                .open_top_left
+                .is_some_and(|tl| clamp_cell(tl) != (0, 0));
+        if s_sel == (0, 0) && sx < 0.5 && sy < 0.5 && !file_has_non_default_view {
             continue;
         }
         sheet_positions.push(SavedSheetPosition {
@@ -313,7 +354,8 @@ pub(crate) fn save_positions(batch: &[WorkbookPosition]) {
         return;
     };
     let mut cache = CACHE.lock().unwrap_or_else(|e| e.into_inner());
-    load_from_disk_into(&mut cache, &app_dir);
+    let _store_lock = acquire_store_lock(&app_dir);
+    reload_from_disk_unconditional(&mut cache, &app_dir);
     let mut changed = false;
     for pos in batch {
         if pos.path_key.is_empty() || pos.active_sheet_name.is_empty() {
@@ -391,7 +433,8 @@ pub(crate) fn rename_path(old_path: &Path, new_path: &Path) {
         return;
     };
     let mut cache = CACHE.lock().unwrap_or_else(|e| e.into_inner());
-    load_from_disk_into(&mut cache, &app_dir);
+    let _store_lock = acquire_store_lock(&app_dir);
+    reload_from_disk_unconditional(&mut cache, &app_dir);
     if let Some(mut entry) = cache.entries.remove(&old_key) {
         entry.path_key = new_key.clone();
         entry.updated_at = now_unix_secs();
@@ -546,7 +589,7 @@ pub(crate) fn resolve_open_view(
     let show_gridlines = !view_off && active_sh.show_gridlines;
     let show_headings = !view_off && active_sh.show_headings;
 
-    // 同步当前表的入口到 sheet_views（保持与本机恢复一致）
+    // 同步当前表的入口到 sheet_views（保持与本机恢复一致；回归 A1 时清除文件自带的非 A1 视图）
     if sel != (0, 0) || scroll.x >= 0.5 || scroll.y >= 0.5 {
         sheet_views.insert(
             active_sh.identity,
@@ -558,6 +601,8 @@ pub(crate) fn resolve_open_view(
                 ..Default::default()
             },
         );
+    } else {
+        sheet_views.remove(&active_sh.identity);
     }
 
     ResolvedOpenView {

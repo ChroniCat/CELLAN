@@ -1,6 +1,6 @@
 //! 打印页码范围、PDF 导出与外部工作簿/CSV 导入（M2-4b）。
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use eframe::egui;
 use sheetcore::Workbook;
@@ -75,11 +75,48 @@ pub(crate) fn export_pdf_dialog(host: &mut impl DocIoHost) {
     }
 }
 
+fn open_workbook_protected_paths(host: &impl DocIoHost) -> Vec<PathBuf> {
+    let (c, _) = host.io_ref();
+    let mut paths = save::other_document_paths(host, c.workspace.active_tab);
+    paths.extend(c.wb.path.iter().chain(c.tasks.open_path.iter()).cloned());
+    paths.extend(
+        c.doc
+            .collab
+            .shared_client_source
+            .as_ref()
+            .map(|(_, p)| p.clone()),
+    );
+    paths.extend(c.tasks.saving.iter().map(|s| s.target.clone()));
+    paths
+}
+
+fn open_workbook_conflict_message() -> &'static str {
+    crate::i18n::pick(
+        "目标文件正在工作簿中使用，不能覆盖已打开的工作簿，请选择其他路径",
+        "The destination matches an open workbook. Choose a different path.",
+    )
+}
+
+fn conflicts_with_open_workbook_text(host: &impl DocIoHost, path: &Path) -> bool {
+    open_workbook_protected_paths(host)
+        .iter()
+        .any(|p| crate::single_instance::same_path_text(p, path))
+}
+
+fn conflicts_with_open_workbook_resolved(protected: &[PathBuf], path: &Path) -> bool {
+    let probe = crate::single_instance::PathComparison::new(path);
+    protected.iter().any(|p| probe.matches(p))
+}
+
 /// 导出当前工作表为 PDF（内嵌常规/粗体 + Windows `.ttc` CJK 回退链零豆腐块；大表交互导出走后台线程）
 pub(crate) fn selected_export_target(
     host: &mut impl DocIoHost,
     path: &Path,
 ) -> Option<sheetcore::xlsx::SaveTarget> {
+    if conflicts_with_open_workbook_text(host, path) {
+        *host.io_mut().0.status = open_workbook_conflict_message().into();
+        return None;
+    }
     match save::confirm_export_path(path) {
         Ok(target) => target,
         Err(e) => {
@@ -93,6 +130,11 @@ pub(crate) fn capture_export_target(
     host: &mut impl DocIoHost,
     path: &Path,
 ) -> Option<sheetcore::xlsx::SaveTarget> {
+    let protected = open_workbook_protected_paths(host);
+    if conflicts_with_open_workbook_resolved(&protected, path) {
+        *host.io_mut().0.status = open_workbook_conflict_message().into();
+        return None;
+    }
     match sheetcore::xlsx::SaveTarget::capture(path) {
         Ok(target) => Some(target),
         Err(error) => {
@@ -115,6 +157,14 @@ pub(crate) fn export_pdf_selected(
     if !print_values_ready(host) {
         return;
     }
+    let protected = open_workbook_protected_paths(host);
+    if protected
+        .iter()
+        .any(|p| crate::single_instance::same_path_text(p, target.path()))
+    {
+        *host.io_mut().0.status = open_workbook_conflict_message().into();
+        return;
+    }
     let path = target.path();
     let (c, app) = host.io_mut();
     let async_eligible = !cfg!(test)
@@ -124,9 +174,16 @@ pub(crate) fn export_pdf_selected(
         let snapshot = c.wb.clone();
         *c.status = format!("正在后台导出 {}…", path.display());
         let scope = crate::output_jobs::PdfScope::Sheet(*c.sheet_idx, None);
-        if let Err(msg) = app.outputs.start_pdf(*c.doc_uid, snapshot, target, scope, None) {
+        if let Err(msg) = app
+            .outputs
+            .start_pdf_with_protected(*c.doc_uid, snapshot, target, scope, None, protected)
+        {
             *c.status = msg;
         }
+        return;
+    }
+    if conflicts_with_open_workbook_resolved(&protected, path) {
+        *c.status = open_workbook_conflict_message().into();
         return;
     }
     match print_studio::build_pdf_font_pack() {

@@ -211,11 +211,42 @@ pub(super) fn read_indices<R: Read + Seek>(
 }
 
 type Edit = (std::ops::Range<usize>, String);
-fn apply(xml: &mut String, mut edits: Vec<Edit>) {
-    edits.sort_by_key(|(r, _)| std::cmp::Reverse(r.start));
-    for (range, text) in edits {
-        xml.replace_range(range, &text);
+
+fn apply_to_new(xml: &str, edits: Vec<Edit>) -> String {
+    if edits.is_empty() {
+        return xml.to_owned();
     }
+    let mut indexed: Vec<(usize, Edit)> = edits.into_iter().enumerate().collect();
+    indexed.sort_by_key(|(idx, (r, _))| (r.start, r.end, std::cmp::Reverse(*idx)));
+    let mut final_len = xml.len();
+    for (_, (range, text)) in &indexed {
+        final_len = final_len
+            .saturating_sub(range.len())
+            .saturating_add(text.len());
+    }
+    let mut out = String::with_capacity(final_len);
+    let mut cursor = 0usize;
+    for (_, (range, text)) in indexed {
+        debug_assert!(range.start >= cursor && range.end <= xml.len());
+        if range.start > cursor {
+            out.push_str(&xml[cursor..range.start]);
+        }
+        out.push_str(&text);
+        cursor = range.end;
+    }
+    if cursor < xml.len() {
+        out.push_str(&xml[cursor..]);
+    }
+    #[cfg(test)]
+    crate::capacity::expansion_cost::add("rich_errors.apply_bytes", out.len());
+    out
+}
+
+fn apply(xml: &mut String, edits: Vec<Edit>) {
+    if edits.is_empty() {
+        return;
+    }
+    *xml = apply_to_new(xml, edits);
 }
 
 /// Insert an element without serializing its siblings (extension namespaces and
@@ -607,9 +638,7 @@ fn patch_cells(
     if edits.is_empty() {
         return Ok(None);
     }
-    let mut xml = xml.to_owned();
-    apply(&mut xml, edits);
-    Ok(Some(xml))
+    Ok(Some(apply_to_new(xml, edits)))
 }
 
 fn optional_part<R: Read + Seek>(zip: &mut zip::ZipArchive<R>, name: &str) -> Result<Option<String>> {
@@ -1045,5 +1074,164 @@ mod tests {
             .expect("stale vm on blank omitted spill must not fail")
             .expect("stale vm should be removed");
         assert!(!patched_stale.contains("vm="), "{patched_stale}");
+    }
+}
+
+#[cfg(test)]
+mod m5p3b_tests {
+    use super::{Edit, Indices, MAIN, RICH, Tables, apply, patch_cells, rich_cells};
+    use crate::formula::ErrKind;
+    use crate::model::{Cell, Value, Workbook};
+    use std::fmt::Write as _;
+
+    // #187: Verify apply() preserves same-start edits, untouched fragments, linear O(N) work,
+    // and batch rich-error save/reload roundtrips.
+    #[test]
+    fn m5p3b_187_rich_error_apply_same_start_and_batch_save_roundtrip() {
+        // 1. Empty edit list is a no-op with zero bytes copied.
+        let mut noop = String::from("<metadata/>");
+        let (_, noop_readings) = crate::capacity::expansion_cost::observe(None, || {
+            apply(&mut noop, Vec::new());
+        });
+        assert_eq!(noop, "<metadata/>");
+        assert_eq!(noop_readings.get("rich_errors.apply_bytes"), 0);
+
+        // 2. Same-start replacement + zero-length insertion (as emitted by insert() on self-closing tags).
+        let mut self_closing = String::from("<metadataTypes/>");
+        let edits: Vec<Edit> = vec![
+            (14..16, ">child</metadataTypes>".to_owned()),
+            (14..14, r#" count="1""#.to_owned()),
+        ];
+        apply(&mut self_closing, edits);
+        assert_eq!(
+            self_closing,
+            r#"<metadataTypes count="1">child</metadataTypes>"#
+        );
+
+        // 3. Two zero-length insertions at identical offset preserve deterministic order.
+        let mut same_point = String::from("<tag/>");
+        apply(
+            &mut same_point,
+            vec![(4..4, r#" b="2""#.to_owned()), (4..4, r#" a="1""#.to_owned())],
+        );
+        assert_eq!(same_point, r#"<tag a="1" b="2"/>"#);
+
+        // 4. Multiple disjoint edits keep untouched prefix, gaps, and suffix intact in one linear pass.
+        let mut disjoint = String::from(r#"<row><c r="A1"><v>#CALC!</v></c><c r="A2"><v>#SPILL!</v></c></row>"#);
+        let a1_r_end = disjoint.find(r#"r="A1""#).unwrap() + r#"r="A1""#.len();
+        let a1_v_start = disjoint.find("#CALC!").unwrap();
+        let a2_r_end = disjoint.find(r#"r="A2""#).unwrap() + r#"r="A2""#.len();
+        let a2_v_start = disjoint.find("#SPILL!").unwrap();
+        let (_, disjoint_readings) = crate::capacity::expansion_cost::observe(None, || {
+            apply(
+                &mut disjoint,
+                vec![
+                    (a1_r_end..a1_r_end, r#" vm="1""#.to_owned()),
+                    (a1_v_start..a1_v_start + "#CALC!".len(), "#VALUE!".to_owned()),
+                    (a2_r_end..a2_r_end, r#" vm="2""#.to_owned()),
+                    (a2_v_start..a2_v_start + "#SPILL!".len(), "#VALUE!".to_owned()),
+                ],
+            );
+        });
+        assert_eq!(
+            disjoint,
+            r#"<row><c r="A1" vm="1"><v>#VALUE!</v></c><c r="A2" vm="2"><v>#VALUE!</v></c></row>"#
+        );
+        assert_eq!(
+            disjoint_readings.get("rich_errors.apply_bytes"),
+            disjoint.len()
+        );
+
+        // 5. Direct patch_cells on 64 #CALC! cells must copy XML in O(N) (1x output length, not O(N^2)).
+        let mut sheet64 = crate::Sheet::new("S");
+        let mut raw_xml = format!(r#"<worksheet xmlns="{MAIN}"><sheetData>"#);
+        for r in 0..64u32 {
+            sheet64.set(
+                r,
+                0,
+                Cell {
+                    value: Value::Error(ErrKind::Calc),
+                    formula: None,
+                },
+            );
+            let row_1 = r + 1;
+            write!(
+                raw_xml,
+                r#"<row r="{row_1}"><c r="A{row_1}" t="e"><v>#CALC!</v></c></row>"#
+            )
+            .unwrap();
+        }
+        raw_xml.push_str("</sheetData></worksheet>");
+        let mut tables = Tables {
+            indices: Indices::default(),
+            meta: format!(r#"<metadata xmlns="{MAIN}"/>"#),
+            values: format!(r#"<rvData xmlns="{RICH}" count="0"/>"#),
+            structures: format!(r#"<rvStructures xmlns="{RICH}" count="0"/>"#),
+        };
+        // Pre-allocate vm(Calc) so we isolate worksheet XML patching bytes cleanly.
+        let _ = tables.vm(ErrKind::Calc).unwrap();
+        let (patched_res, patch_readings) = crate::capacity::expansion_cost::observe(None, || {
+            patch_cells(&raw_xml, &sheet64, &mut tables, true)
+        });
+        let patched_xml = patched_res.unwrap().expect("64 #CALC! cells must be patched");
+        let copied_bytes = patch_readings.get("rich_errors.apply_bytes");
+        assert_eq!(
+            copied_bytes,
+            patched_xml.len(),
+            "patch_cells must copy worksheet XML once (O(N)): copied={copied_bytes}, out_len={}",
+            patched_xml.len()
+        );
+        assert_eq!(rich_cells(&patched_xml).unwrap().len(), 64);
+
+        // 6. Batch save + reload roundtrip for modern rich errors vs legacy #DIV/0!.
+        let dir = tempfile::tempdir().unwrap();
+        for kind in [ErrKind::Calc, ErrKind::Spill, ErrKind::Field, ErrKind::Div0] {
+            let mut wb = Workbook::new_blank();
+            for r in 0..64u32 {
+                wb.sheets[0].set(
+                    r,
+                    0,
+                    Cell {
+                        value: Value::Error(kind),
+                        formula: None,
+                    },
+                );
+                wb.sheets[0].set(
+                    r,
+                    1,
+                    Cell {
+                        value: Value::Number((r + 1) as f64),
+                        formula: None,
+                    },
+                );
+            }
+            let path = dir.path().join(format!("m5p3b_187_{kind:?}.xlsx"));
+            let (save_res, save_readings) = crate::capacity::expansion_cost::observe(None, || {
+                crate::xlsx::save_atomic(&path, &wb)
+            });
+            save_res.unwrap();
+            let sheet_xml = String::from_utf8(
+                crate::fixups::read_part_file(&path, "xl/worksheets/sheet1.xml").unwrap(),
+            )
+            .unwrap();
+            let vms = rich_cells(&sheet_xml).unwrap();
+            if matches!(kind, ErrKind::Div0) {
+                assert!(vms.is_empty(), "legacy #DIV/0! must not add vm attributes");
+                assert_eq!(save_readings.get("rich_errors.apply_bytes"), 0);
+            } else {
+                assert_eq!(vms.len(), 64, "{kind:?} must assign vm to all 64 cells");
+                let total_bytes = save_readings.get("rich_errors.apply_bytes");
+                assert!(
+                    total_bytes > 0 && total_bytes <= sheet_xml.len() * 8,
+                    "{kind:?} save apply_bytes {total_bytes} exceeded linear bound for sheet len {}",
+                    sheet_xml.len()
+                );
+            }
+            let reopened = crate::xlsx::load(&path).unwrap();
+            for r in 0..64u32 {
+                assert_eq!(reopened.sheets[0].value(r, 0), Value::Error(kind));
+                assert_eq!(reopened.sheets[0].value(r, 1), Value::Number((r + 1) as f64));
+            }
+        }
     }
 }

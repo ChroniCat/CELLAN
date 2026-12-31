@@ -5140,7 +5140,13 @@ pub(crate) fn update_phase3_top_chrome_and_formula_bar(
     }
 
     if !host.ctx().workspace.show_start {
-        if let Some(peer_who) = host.ctx().doc.collab.fw_blocked_peer.clone() {
+        if let Some(peer_who) = host
+            .ctx()
+            .doc
+            .collab
+            .visible_fw_blocked_peer()
+            .map(str::to_owned)
+        {
             let fw_pal = theme::palette();
             egui::TopBottomPanel::top("fw_assist_bar")
                 .show_separator_line(false)
@@ -5157,7 +5163,7 @@ pub(crate) fn update_phase3_top_chrome_and_formula_bar(
                         ui.spacing_mut().item_spacing.x = 6.0;
                         if ui_kit::compact_button(ui, "暂不提示").clicked()
                         {
-                            host.ctx_mut().doc.collab.fw_blocked_peer = None;
+                            host.ctx_mut().doc.collab.dismiss_fw_blocked_prompt();
                         }
                         if ui_kit::compact_primary_button(ui, "一键放行协作端口").clicked()
                         {

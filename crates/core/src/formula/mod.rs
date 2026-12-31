@@ -2309,6 +2309,32 @@ impl Default for SharedCalcCaches {
     }
 }
 
+#[inline]
+fn try_reserve_budget(
+    counter: &std::sync::atomic::AtomicUsize,
+    add_len: usize,
+    cap: usize,
+) -> bool {
+    let mut cur = counter.load(std::sync::atomic::Ordering::Acquire);
+    loop {
+        let Some(next) = cur.checked_add(add_len) else {
+            return false;
+        };
+        if next > cap {
+            return false;
+        }
+        match counter.compare_exchange_weak(
+            cur,
+            next,
+            std::sync::atomic::Ordering::AcqRel,
+            std::sync::atomic::Ordering::Acquire,
+        ) {
+            Ok(_) => return true,
+            Err(observed) => cur = observed,
+        }
+    }
+}
+
 fn evict_shard_ranges_clock<K: Copy + Eq + std::hash::Hash>(
     map: &mut FxHashMap<K, SharedRangeEntry>,
     order: &mut std::collections::VecDeque<K>,
@@ -2334,7 +2360,7 @@ fn evict_shard_ranges_clock<K: Copy + Eq + std::hash::Hash>(
         if let Some(removed) = map.remove(&old_key) {
             let n = removed.vals.len();
             *shard_vals = shard_vals.saturating_sub(n);
-            total_vals.fetch_sub(n, std::sync::atomic::Ordering::Relaxed);
+            total_vals.fetch_sub(n, std::sync::atomic::Ordering::AcqRel);
             freed = freed.saturating_add(n);
         }
     }
@@ -2592,15 +2618,13 @@ impl SharedCalcCaches {
             if g.ranges.contains_key(&key) {
                 return;
             }
-            let cur = self.total_range_vals.load(std::sync::atomic::Ordering::Relaxed);
-            if cur.saturating_add(add_len) <= self.range_total_cap {
+            if try_reserve_budget(&self.total_range_vals, add_len, self.range_total_cap) {
                 g.range_vals += add_len;
-                self.total_range_vals
-                    .fetch_add(add_len, std::sync::atomic::Ordering::Relaxed);
                 g.range_order.push_back(key);
                 g.ranges.insert(key, SharedRangeEntry::new(vals.clone()));
                 return;
             }
+            let cur = self.total_range_vals.load(std::sync::atomic::Ordering::Acquire);
             let need = cur.saturating_add(add_len).saturating_sub(target_cap);
             let g = &mut *g;
             evict_shard_ranges_clock(
@@ -2610,15 +2634,8 @@ impl SharedCalcCaches {
                 &self.total_range_vals,
                 need,
             );
-            if self
-                .total_range_vals
-                .load(std::sync::atomic::Ordering::Relaxed)
-                .saturating_add(add_len)
-                <= self.range_total_cap
-            {
+            if try_reserve_budget(&self.total_range_vals, add_len, self.range_total_cap) {
                 g.range_vals += add_len;
-                self.total_range_vals
-                    .fetch_add(add_len, std::sync::atomic::Ordering::Relaxed);
                 g.range_order.push_back(key);
                 g.ranges.insert(key, SharedRangeEntry::new(vals.clone()));
                 return;
@@ -2632,8 +2649,8 @@ impl SharedCalcCaches {
                 if g.ranges.contains_key(&key) {
                     return;
                 }
-                let cur = self.total_range_vals.load(std::sync::atomic::Ordering::Relaxed);
-                if cur.saturating_add(add_len) > self.range_total_cap {
+                if !try_reserve_budget(&self.total_range_vals, add_len, self.range_total_cap) {
+                    let cur = self.total_range_vals.load(std::sync::atomic::Ordering::Acquire);
                     let need = cur.saturating_add(add_len).saturating_sub(target_cap);
                     let g = &mut *g;
                     evict_shard_ranges_clock(
@@ -2643,19 +2660,13 @@ impl SharedCalcCaches {
                         &self.total_range_vals,
                         need,
                     );
+                    if !try_reserve_budget(&self.total_range_vals, add_len, self.range_total_cap) {
+                        return;
+                    }
                 }
-                if self
-                    .total_range_vals
-                    .load(std::sync::atomic::Ordering::Relaxed)
-                    .saturating_add(add_len)
-                    <= self.range_total_cap
-                {
-                    g.range_vals += add_len;
-                    self.total_range_vals
-                        .fetch_add(add_len, std::sync::atomic::Ordering::Relaxed);
-                    g.range_order.push_back(key);
-                    g.ranges.insert(key, SharedRangeEntry::new(vals.clone()));
-                }
+                g.range_vals += add_len;
+                g.range_order.push_back(key);
+                g.ranges.insert(key, SharedRangeEntry::new(vals.clone()));
             }
         }
     }
@@ -3133,17 +3144,15 @@ impl SharedCalcCaches {
             if g.ext_ranges.contains_key(&key) {
                 return;
             }
-            let cur = self
-                .total_ext_range_vals
-                .load(std::sync::atomic::Ordering::Relaxed);
-            if cur.saturating_add(add_len) <= self.range_total_cap {
+            if try_reserve_budget(&self.total_ext_range_vals, add_len, self.range_total_cap) {
                 g.ext_range_vals += add_len;
-                self.total_ext_range_vals
-                    .fetch_add(add_len, std::sync::atomic::Ordering::Relaxed);
                 g.ext_range_order.push_back(key);
                 g.ext_ranges.insert(key, SharedRangeEntry::new(vals.clone()));
                 return;
             }
+            let cur = self
+                .total_ext_range_vals
+                .load(std::sync::atomic::Ordering::Acquire);
             let need = cur.saturating_add(add_len).saturating_sub(target_cap);
             let g = &mut *g;
             evict_shard_ranges_clock(
@@ -3153,15 +3162,8 @@ impl SharedCalcCaches {
                 &self.total_ext_range_vals,
                 need,
             );
-            if self
-                .total_ext_range_vals
-                .load(std::sync::atomic::Ordering::Relaxed)
-                .saturating_add(add_len)
-                <= self.range_total_cap
-            {
+            if try_reserve_budget(&self.total_ext_range_vals, add_len, self.range_total_cap) {
                 g.ext_range_vals += add_len;
-                self.total_ext_range_vals
-                    .fetch_add(add_len, std::sync::atomic::Ordering::Relaxed);
                 g.ext_range_order.push_back(key);
                 g.ext_ranges.insert(key, SharedRangeEntry::new(vals.clone()));
                 return;
@@ -3174,10 +3176,10 @@ impl SharedCalcCaches {
                 if g.ext_ranges.contains_key(&key) {
                     return;
                 }
-                let cur = self
-                    .total_ext_range_vals
-                    .load(std::sync::atomic::Ordering::Relaxed);
-                if cur.saturating_add(add_len) > self.range_total_cap {
+                if !try_reserve_budget(&self.total_ext_range_vals, add_len, self.range_total_cap) {
+                    let cur = self
+                        .total_ext_range_vals
+                        .load(std::sync::atomic::Ordering::Acquire);
                     let need = cur.saturating_add(add_len).saturating_sub(target_cap);
                     let g = &mut *g;
                     evict_shard_ranges_clock(
@@ -3187,19 +3189,17 @@ impl SharedCalcCaches {
                         &self.total_ext_range_vals,
                         need,
                     );
+                    if !try_reserve_budget(
+                        &self.total_ext_range_vals,
+                        add_len,
+                        self.range_total_cap,
+                    ) {
+                        return;
+                    }
                 }
-                if self
-                    .total_ext_range_vals
-                    .load(std::sync::atomic::Ordering::Relaxed)
-                    .saturating_add(add_len)
-                    <= self.range_total_cap
-                {
-                    g.ext_range_vals += add_len;
-                    self.total_ext_range_vals
-                        .fetch_add(add_len, std::sync::atomic::Ordering::Relaxed);
-                    g.ext_range_order.push_back(key);
-                    g.ext_ranges.insert(key, SharedRangeEntry::new(vals.clone()));
-                }
+                g.ext_range_vals += add_len;
+                g.ext_range_order.push_back(key);
+                g.ext_ranges.insert(key, SharedRangeEntry::new(vals.clone()));
             }
         }
     }
@@ -3350,7 +3350,7 @@ impl SharedCalcCaches {
                 if before_vals > g.range_vals {
                     self.total_range_vals.fetch_sub(
                         before_vals - g.range_vals,
-                        std::sync::atomic::Ordering::Relaxed,
+                        std::sync::atomic::Ordering::AcqRel,
                     );
                 }
                 g.lookups.retain(|(rk, _), _| !touches_range(rk));
@@ -3407,11 +3407,11 @@ impl SharedCalcCaches {
             if let Ok(mut g) = shard.write() {
                 if g.range_vals > 0 {
                     self.total_range_vals
-                        .fetch_sub(g.range_vals, std::sync::atomic::Ordering::Relaxed);
+                        .fetch_sub(g.range_vals, std::sync::atomic::Ordering::AcqRel);
                 }
                 if g.ext_range_vals > 0 {
                     self.total_ext_range_vals
-                        .fetch_sub(g.ext_range_vals, std::sync::atomic::Ordering::Relaxed);
+                        .fetch_sub(g.ext_range_vals, std::sync::atomic::Ordering::AcqRel);
                 }
                 *g = SharedCacheShard::default();
             }
@@ -32955,3 +32955,206 @@ mod m5p2d_named;
 
 #[cfg(test)]
 mod m5p2d_width;
+
+#[cfg(test)]
+mod m5p3b_tests {
+    use super::{FValue, RangeKey, SharedCalcCaches};
+    use std::collections::HashSet;
+    use std::sync::atomic::Ordering;
+    use std::sync::{Arc, Barrier};
+
+    // #84: Cross-shard put_range / put_ext_range must atomically reserve budget and never overshoot cap.
+    #[test]
+    fn m5p3b_84_cross_shard_range_budget_never_exceeds_cap() {
+        let mut distinct_range_keys: Vec<RangeKey> = Vec::new();
+        let mut used_shards = HashSet::new();
+        for c in 0..1024i64 {
+            let rk: RangeKey = (0, 0, c, 299, c);
+            if used_shards.insert(SharedCalcCaches::shard_idx(&rk)) {
+                distinct_range_keys.push(rk);
+                if distinct_range_keys.len() == 5 {
+                    break;
+                }
+            }
+        }
+        assert_eq!(distinct_range_keys.len(), 5);
+
+        let mut distinct_ext_keys: Vec<(usize, usize, u32, u32, u32, u32)> = Vec::new();
+        used_shards.clear();
+        for c in 0..1024u32 {
+            let ek = (0usize, 0usize, 0u32, c, 299u32, c);
+            if used_shards.insert(SharedCalcCaches::shard_idx(&ek)) {
+                distinct_ext_keys.push(ek);
+                if distinct_ext_keys.len() == 5 {
+                    break;
+                }
+            }
+        }
+        assert_eq!(distinct_ext_keys.len(), 5);
+
+        let target_shard = SharedCalcCaches::shard_idx(&distinct_range_keys[0]);
+        let mut same_shard_keys: Vec<RangeKey> = Vec::new();
+        for c in 1..4096i64 {
+            let rk: RangeKey = (0, 0, c, 299, c);
+            if rk != distinct_range_keys[0] && SharedCalcCaches::shard_idx(&rk) == target_shard {
+                same_shard_keys.push(rk);
+                if same_shard_keys.len() == 4 {
+                    break;
+                }
+            }
+        }
+        assert_eq!(same_shard_keys.len(), 4);
+
+        let seed_vals = Arc::new(vec![FValue::Number(1.0); 600]);
+        let add_vals = Arc::new(vec![FValue::Number(2.0); 300]);
+        let rounds = 512usize;
+
+        // 1. Cross-shard put_range race: 600 seeded + 4 threads x 300 across distinct shards vs cap 1000.
+        let cache = SharedCalcCaches::with_range_budget(1000, 1000);
+        let seed_key = distinct_range_keys[0];
+        let worker_keys: [RangeKey; 4] = [
+            distinct_range_keys[1],
+            distinct_range_keys[2],
+            distinct_range_keys[3],
+            distinct_range_keys[4],
+        ];
+        let start_b = Barrier::new(5);
+        let end_b = Barrier::new(5);
+        let mut max_range_total = 0usize;
+        std::thread::scope(|s| {
+            for &k in &worker_keys {
+                let cache = &cache;
+                let add_vals = &add_vals;
+                let start_b = &start_b;
+                let end_b = &end_b;
+                s.spawn(move || {
+                    for _ in 0..rounds {
+                        start_b.wait();
+                        cache.put_range(k, add_vals);
+                        end_b.wait();
+                    }
+                });
+            }
+            for _ in 0..rounds {
+                cache.clear_all();
+                cache.put_range(seed_key, &seed_vals);
+                assert_eq!(cache.total_range_vals.load(Ordering::SeqCst), 600);
+                start_b.wait();
+                end_b.wait();
+                let total = cache.total_range_vals.load(Ordering::SeqCst);
+                let shard_sum: usize = cache
+                    .shards
+                    .iter()
+                    .map(|sh| {
+                        let g = sh.read().unwrap();
+                        let actual: usize = g.ranges.values().map(|e| e.vals.len()).sum();
+                        assert_eq!(g.range_vals, actual, "shard range_vals drifted from map");
+                        g.range_vals
+                    })
+                    .sum();
+                assert_eq!(total, shard_sum, "total_range_vals drifted from shard sum");
+                max_range_total = max_range_total.max(total);
+            }
+        });
+        cache.clear_all();
+        assert_eq!(cache.total_range_vals.load(Ordering::SeqCst), 0);
+        assert!(
+            max_range_total <= 1000,
+            "cross-shard put_range exceeded total budget 1000: max={max_range_total}"
+        );
+
+        // 2. Cross-shard put_ext_range race: 600 seeded + 4 threads x 300 across distinct shards vs cap 1000.
+        let ext_seed_key = distinct_ext_keys[0];
+        let ext_worker_keys: [(usize, usize, u32, u32, u32, u32); 4] = [
+            distinct_ext_keys[1],
+            distinct_ext_keys[2],
+            distinct_ext_keys[3],
+            distinct_ext_keys[4],
+        ];
+        let mut max_ext_total = 0usize;
+        std::thread::scope(|s| {
+            for &k in &ext_worker_keys {
+                let cache = &cache;
+                let add_vals = &add_vals;
+                let start_b = &start_b;
+                let end_b = &end_b;
+                s.spawn(move || {
+                    for _ in 0..rounds {
+                        start_b.wait();
+                        cache.put_ext_range(k, add_vals);
+                        end_b.wait();
+                    }
+                });
+            }
+            for _ in 0..rounds {
+                cache.clear_all();
+                cache.put_ext_range(ext_seed_key, &seed_vals);
+                assert_eq!(cache.total_ext_range_vals.load(Ordering::SeqCst), 600);
+                start_b.wait();
+                end_b.wait();
+                let total = cache.total_ext_range_vals.load(Ordering::SeqCst);
+                let shard_sum: usize = cache
+                    .shards
+                    .iter()
+                    .map(|sh| {
+                        let g = sh.read().unwrap();
+                        let actual: usize = g.ext_ranges.values().map(|e| e.vals.len()).sum();
+                        assert_eq!(
+                            g.ext_range_vals, actual,
+                            "shard ext_range_vals drifted from map"
+                        );
+                        g.ext_range_vals
+                    })
+                    .sum();
+                assert_eq!(
+                    total, shard_sum,
+                    "total_ext_range_vals drifted from shard sum"
+                );
+                max_ext_total = max_ext_total.max(total);
+            }
+        });
+        cache.clear_all();
+        assert_eq!(cache.total_ext_range_vals.load(Ordering::SeqCst), 0);
+        assert!(
+            max_ext_total <= 1000,
+            "cross-shard put_ext_range exceeded total budget 1000: max={max_ext_total}"
+        );
+
+        // 3. Same-shard control must also remain <= 1000 with exact accounting.
+        let mut max_same_total = 0usize;
+        std::thread::scope(|s| {
+            for &k in &same_shard_keys {
+                let cache = &cache;
+                let add_vals = &add_vals;
+                let start_b = &start_b;
+                let end_b = &end_b;
+                s.spawn(move || {
+                    for _ in 0..64 {
+                        start_b.wait();
+                        cache.put_range(k, add_vals);
+                        end_b.wait();
+                    }
+                });
+            }
+            for _ in 0..64 {
+                cache.clear_all();
+                cache.put_range(seed_key, &seed_vals);
+                start_b.wait();
+                end_b.wait();
+                let total = cache.total_range_vals.load(Ordering::SeqCst);
+                let shard_sum: usize = cache
+                    .shards
+                    .iter()
+                    .map(|sh| sh.read().unwrap().range_vals)
+                    .sum();
+                assert_eq!(total, shard_sum);
+                max_same_total = max_same_total.max(total);
+            }
+        });
+        cache.clear_all();
+        assert!(
+            max_same_total <= 1000,
+            "same-shard put_range exceeded budget 1000: max={max_same_total}"
+        );
+    }
+}

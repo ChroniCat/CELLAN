@@ -692,6 +692,7 @@ impl SheetApp {
         if let Some(mut hb) = self.doc.collab.host_heartbeat.take() {
             hb.stop();
         }
+        self.doc.collab.clear_fw_blocked_state();
         self.doc.collab.office_editor = None;
         self.clear_notice_tag("collab_lock_publish_err");
     }
@@ -1194,6 +1195,7 @@ impl SheetApp {
         if let Some(mut hb) = doc.state.collab.host_heartbeat.take() {
             hb.stop();
         }
+        doc.state.collab.clear_fw_blocked_state();
         doc.state.collab.office_editor = None;
         let async_lock_io = doc.state.collab.host_start_wake_ctx.is_some()
             && reason != SessionExitReason::CloseWindow;
@@ -1242,6 +1244,7 @@ impl SheetApp {
         if let Some(mut hb) = doc.state.collab.host_heartbeat.take() {
             hb.stop();
         }
+        doc.state.collab.clear_fw_blocked_state();
         doc.state.collab.office_editor = None;
         let had_guests = room_has_guests(doc.core.net.as_ref(), &doc.state.collab.peers_list);
         let my_session = doc
@@ -1284,7 +1287,7 @@ impl SheetApp {
         doc.state.collab.in_snapshot = false;
         doc.state.collab.snapshot_is_delta = false;
         doc.state.collab.media.clear();
-        doc.state.collab.fw_blocked_peer = None;
+        doc.state.collab.clear_fw_blocked_state();
         doc.state.collab.lock_beat = None;
         doc.state.collab.collab_ui_cache = None;
         doc.state.collab.last_host_saved_hhmm = None;
@@ -1493,7 +1496,7 @@ impl SheetApp {
                 } else {
                     self.doc.collab.media.clear();
                 }
-                self.doc.collab.fw_blocked_peer = None;
+                self.doc.collab.clear_fw_blocked_state();
                 self.doc.collab.lock_beat = None;
                 self.doc.collab.last_host_saved_hhmm = None;
                 self.doc.calc.deps_pending = false;
@@ -1579,7 +1582,7 @@ impl SheetApp {
         } else {
             self.doc.collab.media.clear();
         }
-        self.doc.collab.fw_blocked_peer = None;
+        self.doc.collab.clear_fw_blocked_state();
         self.doc.collab.lock_beat = None;
         self.doc.collab.last_host_saved_hhmm = None;
         if matches!(
@@ -1666,7 +1669,7 @@ impl SheetApp {
         self.reset_room_tracking();
         self.doc.collab.snapshot_is_delta = false;
         self.doc.collab.media.clear();
-        self.doc.collab.fw_blocked_peer = None;
+        self.doc.collab.clear_fw_blocked_state();
         self.doc.collab.lock_beat = None;
         self.doc.collab.last_host_saved_hhmm = None;
         self.on_collab_session_boundary_changed("协作主持状态已变更，当前 AI 会话已重置。");
@@ -2500,7 +2503,7 @@ impl SheetApp {
         self.doc.collab.in_snapshot = false;
         self.doc.collab.snapshot_is_delta = false;
         self.doc.collab.media.clear();
-        self.doc.collab.fw_blocked_peer = None;
+        self.doc.collab.clear_fw_blocked_state();
         self.doc.collab.lock_beat = None;
         self.doc.collab.clear_foreign_host_block();
         self.doc.collab.last_host_saved_hhmm = None;
@@ -2566,7 +2569,7 @@ impl SheetApp {
         let mut cleared = false;
         if matches!(res, Ok(true)) && covered {
             if active {
-                self.doc.collab.fw_blocked_peer = None;
+                self.doc.collab.clear_fw_blocked_state();
                 cleared = true;
             }
             for tab in &mut self.workspace.tabs {
@@ -2574,7 +2577,7 @@ impl SheetApp {
                     && doc.core.doc_uid == job.doc_uid && doc.core.wb.path == job.path
                     && same_session(doc.core.net.as_ref(), doc.state.collab.collab_session_epoch)
                 {
-                    doc.state.collab.fw_blocked_peer = None;
+                    doc.state.collab.clear_fw_blocked_state();
                     cleared = true;
                 }
             }
@@ -2859,7 +2862,7 @@ impl SheetApp {
                 self.doc.collab.awaiting_initial_discovery = false;
                 self.doc.collab.delegated_save_pending = None;
                 self.doc.collab.media.clear();
-                self.doc.collab.fw_blocked_peer = None;
+                self.doc.collab.clear_fw_blocked_state();
                 self.doc.collab.collab_ui_cache = None;
                 self.clear_notice_tag("collab_fw_blocked");
                 self.clear_notice_tag("collab_join_blocked_dirty");
@@ -3307,7 +3310,7 @@ impl SheetApp {
         };
         let expected_session = (!info.session.is_empty()).then(|| info.session.clone());
         self.note_join_attempt(info, self.uses_card_secret(info));
-        match net::join_discovered_with_session(
+        match net::join_discovered_with_session_and_handoff(
             site,
             self.app.my_name.clone(),
             self.wb.title(),
@@ -3316,6 +3319,7 @@ impl SheetApp {
             base_hash,
             expected_session,
             self.wb.path.clone(),
+            net::SnapshotHandoff::Prepared(Some(self.wb.styles.clone())),
         ) {
             Ok(mut n) => {
                 self.cancel_pending_host_start();
@@ -3341,7 +3345,6 @@ impl SheetApp {
                 self.doc.collab.shift_intro.clear_peer_shift_tracking();
                 self.doc.collab.peer = Some(Peer::new(site));
                 self.doc.collab.peers_list = vec![(site, self.app.my_name.clone(), (site % 7) as u8)];
-                n.enable_fast_snapshot_handoff_with_styles(&self.wb.styles);
                 n.takeover = self.carry_guest_takeover(info);
                 self.doc.collab.outbox.clear();
                 if let Some(ctx) = self.async_host_start_wake_ctx() {
@@ -3567,7 +3570,7 @@ impl SheetApp {
                 hb.set_wake_ctx(ctx);
                 let status = hb.take_status();
                 if let Some(fw) = status.fw_blocked_update {
-                    self.doc.collab.fw_blocked_peer = fw;
+                    self.doc.collab.apply_fw_blocked_update(fw);
                 }
                 if let Some(editor) = status.office_editor_update {
                     self.doc.collab.office_editor = editor;
@@ -3630,6 +3633,7 @@ impl SheetApp {
                     if let Some(mut old) = doc.state.collab.host_heartbeat.take() {
                         old.stop();
                     }
+                    doc.state.collab.clear_fw_blocked_state();
                     doc.state.collab.office_editor = None;
                     doc.state.collab.host_heartbeat = Some(HostHeartbeat::start(
                         path,
@@ -3647,6 +3651,9 @@ impl SheetApp {
                 let (winner, lease_lost) = if let Some(hb) = doc.state.collab.host_heartbeat.as_ref() {
                     hb.set_wake_ctx(ctx);
                     let status = hb.take_status();
+                    if let Some(fw) = status.fw_blocked_update {
+                        doc.state.collab.apply_fw_blocked_update(fw);
+                    }
                     if let Some(editor) = status.office_editor_update {
                         doc.state.collab.office_editor = editor;
                     }
@@ -3680,6 +3687,7 @@ impl SheetApp {
                 }
             } else if let Some(mut old) = doc.state.collab.host_heartbeat.take() {
                 old.stop();
+                doc.state.collab.clear_fw_blocked_state();
                 doc.state.collab.office_editor = None;
             }
         }
@@ -4538,9 +4546,10 @@ impl SheetApp {
             None => self.doc.collab.join_backoff = None,
         }
         let mut forwardable = true;
+        let handoff = net::SnapshotHandoff::Prepared(Some(self.wb.styles.clone()));
         let join_res = if let Some((title, path, session, (secret, may_forward))) = source {
             forwardable = may_forward;
-            net::join_discovered_with_session(
+            net::join_discovered_with_session_and_handoff(
                 site,
                 self.app.my_name.clone(),
                 title,
@@ -4549,15 +4558,17 @@ impl SheetApp {
                 base_hash,
                 (!session.is_empty()).then_some(session),
                 path,
+                handoff,
             )
         } else {
-            net::join_with_base(
+            net::join_with_base_and_handoff(
                 site,
                 self.app.my_name.clone(),
                 self.wb.title(),
                 &addr,
                 self.doc.collab.room_password.trim().to_owned(),
                 base_hash,
+                handoff,
             )
         };
         match join_res {
@@ -4598,7 +4609,6 @@ impl SheetApp {
                 self.doc.collab.shift_intro.clear_peer_shift_tracking();
                 self.doc.collab.peer = Some(Peer::new(site));
                 self.doc.collab.peers_list = vec![(site, self.app.my_name.clone(), (site % 7) as u8)];
-                n.enable_fast_snapshot_handoff_with_styles(&self.wb.styles);
                 if same_shared_doc && let Some(info) = matching_lock.as_ref() {
                     n.takeover = self.carry_guest_takeover(info);
                 } else {
@@ -6819,3 +6829,305 @@ fn returning_to_an_idle_tab_forgets_its_departed_editor_without_a_new_name() {
 #[cfg(test)]
 #[path = "m5p2c_m_collab.rs"]
 mod m5p2c_m;
+
+#[cfg(test)]
+mod m5p3b_tests {
+    use std::path::PathBuf;
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn m5p3b_700_parked_host_receives_and_preserves_continuous_fw_blocked_prompt() {
+        let env = crate::test_env::TestEnv::new("m5p3b-700-parked-fw-prompt");
+        env.sc("SC_HOST_ADDR", "127.0.0.1");
+        env.sc("SC_AUTO_SHARE", "0");
+        let ctx = eframe::egui::Context::default();
+        let file = env.path("hosted_fw.xlsx");
+        sheetcore::xlsx::save_atomic(&file, &sheetcore::Workbook::new_blank()).unwrap();
+
+        let mut app = crate::SheetApp::new_with_context(&ctx, None);
+        app.workspace.show_start = false;
+        app.workspace.has_open_workbook = true;
+        app.app.autosave = false;
+        app.app.prefs.backup_enabled = false;
+        app.app.prefs.autorecover = false;
+        app.app.my_name = "Host700".into();
+        app.wb = sheetcore::xlsx::load(&file).unwrap();
+        app.doc.collab.auto_share = true;
+        app.start_host();
+        assert!(
+            app.net.as_ref().is_some_and(|n| n.hosting),
+            "host session must start on saved workbook"
+        );
+        let host_uid = app.doc_uid;
+
+        // Replace default 5s heartbeat with fast 30ms heartbeat for deterministic polling.
+        {
+            let net = app.net.as_ref().unwrap();
+            let port = net.port;
+            let sess = net.session_id.clone();
+            let started_ms = net.started_ms;
+            let secret = net.lock_secret.clone();
+            let peers = net.host_peer_counter();
+            let alive = Some(net.alive_flag());
+            app.stop_host_heartbeat();
+            app.doc.collab.host_heartbeat = Some(crate::HostHeartbeat::start_with_interval(
+                file.clone(),
+                port,
+                "Host700".into(),
+                sess,
+                started_ms,
+                secret,
+                peers,
+                alive,
+                Some(ctx.clone()),
+                true,
+                Duration::from_millis(30),
+            ));
+        }
+
+        // Wait for at least 1 initial clean beat so `last_blocked == None`.
+        let dl0 = Instant::now() + Duration::from_secs(5);
+        while app.doc.collab.host_heartbeat.as_ref().unwrap().beats() < 1 {
+            app.poll_host_heartbeats(&ctx);
+            assert!(Instant::now() < dl0, "initial host heartbeat did not tick");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        app.poll_host_heartbeats(&ctx);
+        assert_eq!(app.doc.collab.fw_blocked_peer, None);
+
+        // Part A: Park hosted workbook in background, then write `.fw` hint from a blocked peer.
+        app.open_in_new_tab(PathBuf::new());
+        assert_ne!(app.doc_uid, host_uid);
+        assert!(matches!(app.workspace.tabs[0], crate::TabSlot::Parked(_)));
+
+        crate::session_lock::write_join_blocked_hint(&file, "防墙同事甲");
+        let start_beats = match &app.workspace.tabs[0] {
+            crate::TabSlot::Parked(doc) => doc
+                .state
+                .collab
+                .host_heartbeat
+                .as_ref()
+                .expect("parked host heartbeat must stay alive")
+                .beats(),
+            crate::TabSlot::Active => panic!("tab 0 must be parked"),
+        };
+        let dl1 = Instant::now() + Duration::from_secs(5);
+        loop {
+            app.poll_host_heartbeats(&ctx);
+            let beats = match &app.workspace.tabs[0] {
+                crate::TabSlot::Parked(doc) => {
+                    doc.state.collab.host_heartbeat.as_ref().unwrap().beats()
+                }
+                crate::TabSlot::Active => panic!("tab 0 must be parked"),
+            };
+            if beats >= start_beats + 3 {
+                app.poll_host_heartbeats(&ctx);
+                break;
+            }
+            assert!(Instant::now() < dl1, "parked host heartbeat did not advance");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+
+        // Switch back to the hosted tab while the same colleague's `.fw` hint persists.
+        app.switch_tab(0);
+        assert_eq!(app.doc_uid, host_uid);
+        app.poll_host_heartbeats(&ctx);
+        assert_eq!(
+            app.doc.collab.fw_blocked_peer.as_deref(),
+            Some("防墙同事甲"),
+            "#700 Part A: firewall prompt received while hosted tab was parked must survive unparking"
+        );
+        assert_eq!(
+            app.doc.collab.visible_fw_blocked_peer(),
+            Some("防墙同事甲"),
+            "#700 Part A: unparked firewall prompt must be visible"
+        );
+
+        // Part B: With an active foreground prompt, switch away and back while the same
+        // colleague's `.fw` hint remains continuous (no edge transition on heartbeat).
+        crate::session_lock::write_join_blocked_hint(&file, "防墙同事乙");
+        let dl2 = Instant::now() + Duration::from_secs(5);
+        while app.doc.collab.fw_blocked_peer.as_deref() != Some("防墙同事乙") {
+            app.poll_host_heartbeats(&ctx);
+            assert!(
+                Instant::now() < dl2,
+                "foreground host did not pick up second blocked peer"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        app.switch_tab(1);
+        assert_ne!(app.doc_uid, host_uid);
+        let parked_beats = match &app.workspace.tabs[0] {
+            crate::TabSlot::Parked(doc) => {
+                doc.state.collab.host_heartbeat.as_ref().unwrap().beats()
+            }
+            crate::TabSlot::Active => panic!("tab 0 must be parked"),
+        };
+        let dl3 = Instant::now() + Duration::from_secs(5);
+        loop {
+            app.poll_host_heartbeats(&ctx);
+            let beats = match &app.workspace.tabs[0] {
+                crate::TabSlot::Parked(doc) => {
+                    doc.state.collab.host_heartbeat.as_ref().unwrap().beats()
+                }
+                crate::TabSlot::Active => panic!("tab 0 must be parked"),
+            };
+            if beats >= parked_beats + 2 {
+                app.poll_host_heartbeats(&ctx);
+                break;
+            }
+            assert!(
+                Instant::now() < dl3,
+                "parked host heartbeat did not tick during background stay"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        app.switch_tab(0);
+        assert_eq!(app.doc_uid, host_uid);
+        app.poll_host_heartbeats(&ctx);
+        assert_eq!(
+            app.doc.collab.fw_blocked_peer.as_deref(),
+            Some("防墙同事乙"),
+            "#700 Part B: continuous same-user firewall prompt must survive parking and switching back"
+        );
+        assert_eq!(
+            app.doc.collab.visible_fw_blocked_peer(),
+            Some("防墙同事乙"),
+            "#700 Part B: continuous same-user firewall prompt must remain visible after switching back"
+        );
+
+        app.leave_session();
+    }
+
+    #[test]
+    fn m5p3b_700_manual_dismiss_persists_across_park_until_peer_clears_or_changes() {
+        let env = crate::test_env::TestEnv::new("m5p3b-700-manual-dismiss");
+        env.sc("SC_HOST_ADDR", "127.0.0.1");
+        env.sc("SC_AUTO_SHARE", "0");
+        let ctx = eframe::egui::Context::default();
+        let file = env.path("hosted_fw_dismiss.xlsx");
+        sheetcore::xlsx::save_atomic(&file, &sheetcore::Workbook::new_blank()).unwrap();
+
+        let mut app = crate::SheetApp::new_with_context(&ctx, None);
+        app.workspace.show_start = false;
+        app.workspace.has_open_workbook = true;
+        app.app.autosave = false;
+        app.app.prefs.backup_enabled = false;
+        app.app.prefs.autorecover = false;
+        app.app.my_name = "Host700Dismiss".into();
+        app.wb = sheetcore::xlsx::load(&file).unwrap();
+        app.doc.collab.auto_share = true;
+        app.start_host();
+        assert!(app.net.as_ref().is_some_and(|n| n.hosting));
+        let host_uid = app.doc_uid;
+
+        {
+            let net = app.net.as_ref().unwrap();
+            let port = net.port;
+            let sess = net.session_id.clone();
+            let started_ms = net.started_ms;
+            let secret = net.lock_secret.clone();
+            let peers = net.host_peer_counter();
+            let alive = Some(net.alive_flag());
+            app.stop_host_heartbeat();
+            app.doc.collab.host_heartbeat = Some(crate::HostHeartbeat::start_with_interval(
+                file.clone(),
+                port,
+                "Host700Dismiss".into(),
+                sess,
+                started_ms,
+                secret,
+                peers,
+                alive,
+                Some(ctx.clone()),
+                true,
+                Duration::from_millis(30),
+            ));
+        }
+
+        // 1. Peer A triggers firewall prompt -> visible.
+        crate::session_lock::write_join_blocked_hint(&file, "防墙同事甲");
+        let dl1 = Instant::now() + Duration::from_secs(5);
+        while app.doc.collab.visible_fw_blocked_peer() != Some("防墙同事甲") {
+            app.poll_host_heartbeats(&ctx);
+            assert!(Instant::now() < dl1, "peer A firewall prompt did not appear");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+
+        // 2. User manually dismisses ("暂不提示") -> hidden locally, underlying peer kept,
+        //    and stays dismissed across parking and returning while peer A keeps retrying.
+        app.doc.collab.dismiss_fw_blocked_prompt();
+        assert_eq!(app.doc.collab.fw_blocked_peer.as_deref(), Some("防墙同事甲"));
+        assert_eq!(app.doc.collab.visible_fw_blocked_peer(), None);
+
+        app.open_in_new_tab(PathBuf::new());
+        assert_ne!(app.doc_uid, host_uid);
+        let start_beats = match &app.workspace.tabs[0] {
+            crate::TabSlot::Parked(doc) => {
+                doc.state.collab.host_heartbeat.as_ref().unwrap().beats()
+            }
+            crate::TabSlot::Active => panic!("tab 0 must be parked"),
+        };
+        let dl2 = Instant::now() + Duration::from_secs(5);
+        loop {
+            app.poll_host_heartbeats(&ctx);
+            let beats = match &app.workspace.tabs[0] {
+                crate::TabSlot::Parked(doc) => {
+                    doc.state.collab.host_heartbeat.as_ref().unwrap().beats()
+                }
+                crate::TabSlot::Active => panic!("tab 0 must be parked"),
+            };
+            if beats >= start_beats + 2 {
+                app.poll_host_heartbeats(&ctx);
+                break;
+            }
+            assert!(Instant::now() < dl2, "parked heartbeat did not advance");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        app.switch_tab(0);
+        assert_eq!(app.doc_uid, host_uid);
+        app.poll_host_heartbeats(&ctx);
+        assert_eq!(
+            app.doc.collab.visible_fw_blocked_peer(),
+            None,
+            "#700: manual dismissal must persist across park while same peer remains blocked"
+        );
+
+        // 3. When peer A clears and later returns, prompt must reappear.
+        crate::session_lock::clear_join_blocked_hint(&file);
+        let dl3 = Instant::now() + Duration::from_secs(5);
+        while app.doc.collab.fw_blocked_peer.is_some() {
+            app.poll_host_heartbeats(&ctx);
+            assert!(Instant::now() < dl3, "clearing .fw hint did not clear fw_blocked_peer");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(app.doc.collab.fw_blocked_dismissed, None);
+
+        crate::session_lock::write_join_blocked_hint(&file, "防墙同事甲");
+        let dl4 = Instant::now() + Duration::from_secs(5);
+        while app.doc.collab.visible_fw_blocked_peer() != Some("防墙同事甲") {
+            app.poll_host_heartbeats(&ctx);
+            assert!(
+                Instant::now() < dl4,
+                "#700: prompt must reappear when peer A clears and hits firewall again"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+
+        // 4. When dismissed for peer A and a different peer B hits the firewall, prompt shows peer B.
+        app.doc.collab.dismiss_fw_blocked_prompt();
+        assert_eq!(app.doc.collab.visible_fw_blocked_peer(), None);
+        crate::session_lock::write_join_blocked_hint(&file, "防墙同事丙");
+        let dl5 = Instant::now() + Duration::from_secs(5);
+        while app.doc.collab.visible_fw_blocked_peer() != Some("防墙同事丙") {
+            app.poll_host_heartbeats(&ctx);
+            assert!(
+                Instant::now() < dl5,
+                "#700: a different blocked peer must override prior dismissal and prompt"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+
+        app.leave_session();
+    }
+}

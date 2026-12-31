@@ -890,15 +890,65 @@ fn parse_css_color(raw: &str) -> Option<[u8; 3]> {
     }
 }
 
-fn push_non_overlapping_merge(sheet: &mut Sheet, r1: u32, c1: u32, r2: u32, c2: u32) {
-    if r1 > r2 || c1 > c2 || (r1 == r2 && c1 == c2) {
-        return;
+/// Incremental non-overlapping merge acceptance index preserving first-come source order.
+/// When merges arrive in non-decreasing top-row order (XMLSS and HTML), active merges spanning
+/// `r1` have pairwise disjoint column intervals `[c1, c2]`, so a single `BTreeMap::range(..=c2)`
+/// predecessor query detects any overlap in `O(log A)` time.
+#[derive(Default)]
+struct PseudoMergeIndex {
+    sweep_row: u32,
+    active: std::collections::BTreeMap<u32, (u32, u32)>,
+    expire: std::collections::BinaryHeap<std::cmp::Reverse<(u32, u32)>>,
+}
+
+impl PseudoMergeIndex {
+    fn clear(&mut self) {
+        self.sweep_row = 0;
+        self.active.clear();
+        self.expire.clear();
     }
-    let overlaps = sheet
-        .merges
-        .iter()
-        .any(|&(mr1, mc1, mr2, mc2)| r1 <= mr2 && r2 >= mr1 && c1 <= mc2 && c2 >= mc1);
-    if !overlaps {
+
+    fn push(&mut self, sheet: &mut Sheet, r1: u32, c1: u32, r2: u32, c2: u32) {
+        if r1 > r2 || c1 > c2 || (r1 == r2 && c1 == c2) {
+            return;
+        }
+        if r1 < self.sweep_row {
+            let overlaps = sheet.merges.iter().any(|&(mr1, mc1, mr2, mc2)| {
+                #[cfg(test)]
+                crate::capacity::expansion_cost::add("pseudo.merge_checks", 1);
+                r1 <= mr2 && r2 >= mr1 && c1 <= mc2 && c2 >= mc1
+            });
+            if !overlaps {
+                if r2 >= self.sweep_row {
+                    self.active.insert(c1, (c2, r2));
+                    self.expire.push(std::cmp::Reverse((r2, c1)));
+                }
+                sheet.merges.push((r1, c1, r2, c2));
+            }
+            return;
+        }
+        if r1 > self.sweep_row {
+            self.sweep_row = r1;
+            while let Some(&std::cmp::Reverse((mr2, mc1))) = self.expire.peek() {
+                if mr2 >= r1 {
+                    break;
+                }
+                self.expire.pop();
+                self.active.remove(&mc1);
+            }
+        }
+        #[cfg(test)]
+        crate::capacity::expansion_cost::add("pseudo.merge_checks", 1);
+        if self
+            .active
+            .range(..=c2)
+            .next_back()
+            .is_some_and(|(_, &(mc2, _))| mc2 >= c1)
+        {
+            return;
+        }
+        self.active.insert(c1, (c2, r2));
+        self.expire.push(std::cmp::Reverse((r2, c1)));
         sheet.merges.push((r1, c1, r2, c2));
     }
 }
@@ -1309,6 +1359,7 @@ fn parse_xmlss_workbook(xml: &str, ctrl: Option<&LoadControl>) -> Result<Option<
 
     // Active worksheet state
     let mut cur_sheet: Option<Sheet> = None;
+    let mut merge_index = PseudoMergeIndex::default();
     let mut col_styles: HashMap<u32, u16> = HashMap::new();
     let mut col_cursor = 0usize;
     let mut row_cursor = 0usize;
@@ -1385,6 +1436,7 @@ fn parse_xmlss_workbook(xml: &str, ctrl: Option<&LoadControl>) -> Result<Option<
                         let mut sh = Sheet::new_blank(name);
                         sh.loading = true;
                         cur_sheet = Some(sh);
+                        merge_index.clear();
                         col_styles.clear();
                         col_cursor = 0;
                         row_cursor = 0;
@@ -1557,6 +1609,7 @@ fn parse_xmlss_workbook(xml: &str, ctrl: Option<&LoadControl>) -> Result<Option<
                             commit_xmlss_cell(
                                 cell,
                                 cur_sheet.as_mut().unwrap(),
+                                &mut merge_index,
                                 &mut wb.styles,
                                 wb.date_system,
                                 &mut total_cells,
@@ -1664,6 +1717,7 @@ fn parse_xmlss_workbook(xml: &str, ctrl: Option<&LoadControl>) -> Result<Option<
                             commit_xmlss_cell(
                                 cell,
                                 sh,
+                                &mut merge_index,
                                 &mut wb.styles,
                                 wb.date_system,
                                 &mut total_cells,
@@ -1923,6 +1977,7 @@ fn begin_xmlss_cell(
 fn commit_xmlss_cell(
     cell: ActiveXmlssCell,
     sheet: &mut Sheet,
+    merge_index: &mut PseudoMergeIndex,
     styles: &mut crate::style::StyleTable,
     sys: DateSystem,
     total_cells: &mut usize,
@@ -2022,7 +2077,7 @@ fn commit_xmlss_cell(
         sheet.set_style_loaded(r, c, style_id);
     }
     if cell.colspan > 1 || cell.rowspan > 1 {
-        push_non_overlapping_merge(sheet, r, c, r + cell.rowspan - 1, c + cell.colspan - 1);
+        merge_index.push(sheet, r, c, r + cell.rowspan - 1, c + cell.colspan - 1);
     }
     if let Some(href) = cell.href.as_deref().and_then(make_hyperlink) {
         sheet.hyperlinks.insert((r, c), href);
@@ -3145,6 +3200,7 @@ fn parse_html_sheet(
 
     let mut sheet = Sheet::new_blank(sanitize_sheet_name(sheet_name, &wb.sheets, wb.sheets.len()));
     sheet.loading = true;
+    let mut merge_index = PseudoMergeIndex::default();
 
     let default_style = CellStyle::default_dark();
     let limit = MAX_PSEUDO_CELLS;
@@ -3660,7 +3716,7 @@ fn parse_html_sheet(
                 }
             }
             if colspan > 1 || rowspan > 1 {
-                push_non_overlapping_merge(
+                merge_index.push(
                     &mut sheet,
                     cell_r,
                     cell_c,
@@ -5526,5 +5582,121 @@ mod workbook_html_limits {
         assert_eq!(w.sheet(0).merges, vec![(0, 0, 1, 0)]);
         assert_eq!(w.sheet(0).value(1, 1), Value::Number(9.));
         assert_eq!(w.sheet(0).value(1, 2), Value::text("B"));
+    }
+}
+
+#[cfg(test)]
+mod m5p3b_tests {
+    use super::{PseudoMergeIndex, parse_html_workbook, parse_xmlss_workbook};
+    use crate::model::{Sheet, Value};
+    use std::fmt::Write as _;
+
+    // #290: Pseudo-XLS XMLSS & HTML merge acceptance must preserve first-come priority across
+    // blank, duplicate, partially overlapping, adjacent, and multi-sheet merges in O(N log A).
+    #[test]
+    fn m5p3b_290_pseudo_xls_merges_first_come_priority_and_variants() {
+        // 1. Disjoint 64-row merges (populated and blank) in both XMLSS and HTML must run in O(N) checks.
+        for blank in [false, true] {
+            let mut xmlss = String::from(
+                r#"<?xml version="1.0" encoding="UTF-8"?><Workbook xmlns="urn:schemas-microsoft-com:office:spreadsheet" xmlns:ss="urn:schemas-microsoft-com:office:spreadsheet"><Worksheet ss:Name="Report"><Table>"#,
+            );
+            let mut html = String::from("<html><body><table>");
+            for i in 0..64u32 {
+                if blank {
+                    xmlss.push_str(r#"<Row><Cell ss:MergeAcross="1"/></Row>"#);
+                    html.push_str(r#"<tr><td colspan="2"></td></tr>"#);
+                } else {
+                    write!(
+                        xmlss,
+                        r#"<Row><Cell ss:MergeAcross="1"><Data ss:Type="String">Sec {i}</Data></Cell></Row>"#
+                    )
+                    .unwrap();
+                    write!(html, r#"<tr><td colspan="2">Sec {i}</td></tr>"#).unwrap();
+                }
+            }
+            xmlss.push_str(
+                r#"<Row><Cell><Data ss:Type="String">End</Data></Cell></Row></Table></Worksheet></Workbook>"#,
+            );
+            html.push_str("<tr><td>End</td></tr></table></body></html>");
+
+            let (wb_xml_res, xml_readings) = crate::capacity::expansion_cost::observe(None, || {
+                parse_xmlss_workbook(&xmlss, None)
+            });
+            let (wb_html_res, html_readings) = crate::capacity::expansion_cost::observe(None, || {
+                parse_html_workbook(&html, None, None)
+            });
+            let xml_checks = xml_readings.get("pseudo.merge_checks");
+            let html_checks = html_readings.get("pseudo.merge_checks");
+            assert!(
+                xml_checks > 0 && xml_checks <= 128,
+                "xmlss 64 merges must stay O(N), got {xml_checks} checks (quadratic would be 2016)"
+            );
+            assert!(
+                html_checks > 0 && html_checks <= 128,
+                "html 64 merges must stay O(N), got {html_checks} checks (quadratic would be 2016)"
+            );
+            let wb_xml = wb_xml_res.unwrap().unwrap();
+            let wb_html = wb_html_res.unwrap().unwrap();
+            for sh in [&wb_xml.sheets[0], &wb_html.sheets[0]] {
+                assert_eq!(sh.merges.len(), 64);
+                for i in 0..64u32 {
+                    assert_eq!(sh.merges[i as usize], (i, 0, i, 1));
+                    if blank {
+                        assert_eq!(sh.value(i, 0), Value::Empty);
+                    } else {
+                        assert_eq!(sh.value(i, 0), Value::text(format!("Sec {i}")));
+                    }
+                }
+                assert_eq!(sh.value(64, 0), Value::text("End"));
+            }
+        }
+
+        // 2. Direct duplicate, partial overlap, vertical overlap, and adjacent priority check.
+        let mut sheet = Sheet::new("Check");
+        let mut index = PseudoMergeIndex::default();
+        for &(r1, c1, r2, c2) in &[
+            (0u32, 0u32, 0u32, 1u32),
+            (0, 0, 0, 1), // duplicate
+            (0, 1, 0, 2), // partial horizontal overlap
+            (0, 2, 0, 3), // adjacent -> accepted
+            (0, 0, 2, 0), // vertical overlap with (0,0,0,1)
+            (1, 0, 1, 1), // next row -> accepted
+        ] {
+            index.push(&mut sheet, r1, c1, r2, c2);
+        }
+        assert_eq!(sheet.merges, vec![(0, 0, 0, 1), (0, 2, 0, 3), (1, 0, 1, 1)]);
+
+        // 3. XMLSS vertical MergeDown overlapping a subsequent row's MergeAcross + adjacent cells,
+        //    plus a second Worksheet with identical coordinates (index must reset per sheet).
+        let xmlss_overlap = concat!(
+            r#"<?xml version="1.0" encoding="UTF-8"?>"#,
+            r#"<Workbook xmlns="urn:schemas-microsoft-com:office:spreadsheet" xmlns:ss="urn:schemas-microsoft-com:office:spreadsheet">"#,
+            r#"<Worksheet ss:Name="S1"><Table>"#,
+            r#"<Row><Cell ss:MergeDown="2"><Data ss:Type="String">Tall</Data></Cell></Row>"#,
+            r#"<Row><Cell ss:MergeAcross="1"><Data ss:Type="String">Overlap</Data></Cell>"#,
+            r#"<Cell ss:MergeAcross="1"><Data ss:Type="String">NextCol</Data></Cell></Row>"#,
+            r#"<Row><Cell ss:Index="2" ss:MergeAcross="1"><Data ss:Type="String">AdjToTall</Data></Cell></Row>"#,
+            r#"</Table></Worksheet>"#,
+            r#"<Worksheet ss:Name="S2"><Table>"#,
+            r#"<Row><Cell ss:MergeDown="2"><Data ss:Type="String">Tall2</Data></Cell></Row>"#,
+            r#"</Table></Worksheet></Workbook>"#
+        );
+        let wb = parse_xmlss_workbook(xmlss_overlap, None).unwrap().unwrap();
+        assert_eq!(wb.sheets.len(), 2);
+        assert_eq!(
+            wb.sheets[0].merges,
+            vec![(0, 0, 2, 0), (1, 2, 1, 3), (2, 1, 2, 2)]
+        );
+        assert_eq!(wb.sheets[1].merges, vec![(0, 0, 2, 0)]);
+
+        // 4. HTML rowspan + adjacent colspan.
+        let html_span = concat!(
+            r#"<html><body><table>"#,
+            r#"<tr><td rowspan="2">Tall</td><td colspan="2">Top</td></tr>"#,
+            r#"<tr><td colspan="2">Bot</td></tr>"#,
+            r#"</table></body></html>"#
+        );
+        let wb_h = parse_html_workbook(html_span, None, None).unwrap().unwrap();
+        assert_eq!(wb_h.sheets[0].merges, vec![(0, 0, 1, 0), (0, 1, 0, 2), (1, 1, 1, 2)]);
     }
 }

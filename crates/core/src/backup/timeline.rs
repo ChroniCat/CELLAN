@@ -74,6 +74,7 @@ fn read_chunk_full(reader: &mut impl Read, buf: &mut [u8]) -> io::Result<usize> 
 pub struct Version {
     path: PathBuf,
     sha256: String,
+    source_ext: Option<String>,
     pub created_unix_ms: u64,
     pub stamp: String,
     pub bytes: u64,
@@ -176,6 +177,7 @@ fn version(path: PathBuf, bytes: u64) -> Option<(u128, Version)> {
         Version {
             sha256: digest.into(),
             path,
+            source_ext: None,
             created_unix_ms,
             stamp,
             bytes,
@@ -205,8 +207,15 @@ fn entries(dir: &Path) -> Result<Vec<(u128, Version)>> {
     Ok(entries)
 }
 
+fn source_ext_of(file: &Path) -> Option<String> {
+    file.extension()
+        .and_then(|e| e.to_str())
+        .map(|e| e.trim().to_ascii_lowercase())
+        .filter(|e| !e.is_empty())
+}
+
 pub fn list(root: &Path, file: &Path) -> Result<Vec<Version>> {
-    versions_in(&current_directory(root, file)?)
+    versions_in(&current_directory(root, file)?, source_ext_of(file))
 }
 
 /// The archive catalog can contain old normalized IDs with an NFD display
@@ -214,17 +223,20 @@ pub fn list(root: &Path, file: &Path) -> Result<Vec<Version>> {
 pub fn list_for_catalog(root: &Path, file: &Path, doc_id: &str) -> Result<Vec<Version>> {
     if cfg!(windows) && super::vault::saved_doc_id_for_path(file) != doc_id {
         if super::vault::doc_id_for_path(file) == doc_id {
-            return versions_in(&directory(root, file)?);
+            return versions_in(&directory(root, file)?, source_ext_of(file));
         }
         return Ok(Vec::new());
     }
     list(root, file)
 }
 
-fn versions_in(dir: &Path) -> Result<Vec<Version>> {
+fn versions_in(dir: &Path, source_ext: Option<String>) -> Result<Vec<Version>> {
     Ok(entries(dir)?
         .into_iter()
-        .map(|(_, v)| v)
+        .map(|(_, mut v)| {
+            v.source_ext = source_ext.clone();
+            v
+        })
         .collect())
 }
 
@@ -617,6 +629,7 @@ fn capture_ordered(
         let staged = Version {
             path: tmp.path().to_owned(),
             sha256: digest.clone(),
+            source_ext: None,
             created_unix_ms: 0,
             stamp: String::new(),
             bytes: tmp.as_file().metadata()?.len(),
@@ -820,6 +833,14 @@ impl Version {
     /// The destination is always new. Existing originals, hard links and network
     /// aliases cannot be overwritten, even if another process creates one mid-copy.
     pub fn export_new(&self, to: &Path) -> Result<()> {
+        if let Some(expected) = self.source_ext.as_deref()
+            && let Some(actual) = to.extension().and_then(|e| e.to_str())
+            && !actual.eq_ignore_ascii_case(expected)
+        {
+            bail!(
+                "历史版本为原始格式副本（.{expected}），不支持直接另存为 .{actual}，请保留 .{expected} 扩展名"
+            );
+        }
         let absolute = std::path::absolute(to)?;
         let parent = absolute.parent().context("无目标目录")?.canonicalize()?;
         let to = parent.join(absolute.file_name().context("缺少副本文件名")?);
@@ -829,6 +850,23 @@ impl Version {
         tmp.as_file().sync_all()?;
         target.commit_export(&tmp.into_temp_path())?;
         Ok(())
+    }
+
+    /// Strict raw-copy export for user-facing Save As flows: requires `to` to carry the
+    /// exact original extension (case-insensitive) when `expected_ext` is non-empty.
+    pub fn export_new_with_expected_ext(&self, expected_ext: &str, to: &Path) -> Result<()> {
+        let expected = expected_ext.trim().trim_start_matches('.');
+        if !expected.is_empty() {
+            let matches = to
+                .extension()
+                .and_then(|e| e.to_str())
+                .is_some_and(|e| e.eq_ignore_ascii_case(expected));
+            ensure!(
+                matches,
+                "历史版本为原始格式副本（.{expected}），请使用 .{expected} 扩展名另存"
+            );
+        }
+        self.export_new(to)
     }
 
     pub fn preview<T>(&self, original: &Path, read: impl FnOnce(&Path) -> Result<T>) -> Result<T> {

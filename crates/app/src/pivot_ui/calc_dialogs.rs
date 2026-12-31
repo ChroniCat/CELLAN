@@ -129,20 +129,19 @@ impl SheetApp {
             return;
         }
         if let Some(reason) = self.pivot_new_sheet_unavailable_reason() {
-            self.status = reason.into();
+            self.set_status_warn(reason);
             return;
         }
         let Some(pidx) = self.active_pivot_index() else {
-            self.status = pick("请先选中一个数据透视表", "Select a PivotTable first").into();
+            self.set_status_warn(pick("请先选中一个数据透视表", "Select a PivotTable first"));
             return;
         };
         let model = self.wb.pivots[pidx].clone();
         if model.options.calc_fields.is_empty() && model.options.calc_items.is_empty() {
-            self.status = pick(
+            self.set_status_warn(pick(
                 "当前数据透视表尚未定义任何计算字段或计算项",
                 "No calculated fields or calculated items are defined in this PivotTable",
-            )
-            .into();
+            ));
             return;
         }
         let en = is_en();
@@ -263,11 +262,12 @@ impl SheetApp {
             self.load_sheet_view(focus.0);
             return;
         }
-        self.status = if en {
+        let msg = if en {
             format!("Listed PivotTable formulas on worksheet \"{sh_name}\"")
         } else {
             format!("已在工作表「{sh_name}」中列出数据透视表公式")
         };
+        self.set_status_info(msg);
     }
 
     pub(crate) fn draw_pivot_calc_field_dialog(&mut self, ctx: &egui::Context) {

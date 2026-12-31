@@ -757,15 +757,22 @@ impl HistoryPanel {
                 .source
                 .extension()
                 .unwrap_or_default()
-                .to_string_lossy();
-            if let Some(path) = crate::native_dialog::FileDialog::new()
-                .set_file_name(crate::i18n::format_ui!("{stem}-历史副本.{ext}", "{stem}-copy.{ext}"))
-                .save_file()
-            {
+                .to_string_lossy()
+                .into_owned();
+            let mut dialog = crate::native_dialog::FileDialog::new()
+                .set_file_name(crate::i18n::format_ui!("{stem}-历史副本.{ext}", "{stem}-copy.{ext}"));
+            if !ext.is_empty() {
+                let filter_name = crate::i18n::format_ui!(
+                    "原始格式副本 (*.{ext})",
+                    "Original format (*.{ext})"
+                );
+                dialog = dialog.add_filter(filter_name, &[ext.as_str()]);
+            }
+            if let Some(path) = dialog.save_file() {
                 self.message.clear();
                 self.message_is_error = false;
                 self.background(ctx, move || {
-                    version.export_new(&path)?;
+                    version.export_new_with_expected_ext(&ext, &path)?;
                     Ok(Response::Saved(path))
                 });
             }
