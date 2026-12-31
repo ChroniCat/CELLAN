@@ -1514,6 +1514,14 @@ pub(crate) struct WhatIfDialogsState {
     pub(crate) dtable_msg: String,
 }
 
+#[derive(Default)]
+pub(crate) struct SheetLinkDraft {
+    pub(crate) text: String,
+    /// Only present while the dialog is collapsed. Dropped with the dialog on document switch.
+    pub(crate) picking: Option<crate::app_dialogs::range_picker::DialogRangePick>,
+    pub(crate) picked_source: Option<sheet_edit_target::SheetEditTarget>,
+}
+
 /// 8f. 公式/名称/监视/外链/分级设置对话框状态（16 字段）。
 pub(crate) struct FormulaDialogsState {
     pub(crate) fn_wizard: Option<FnWizard>,
@@ -1529,10 +1537,16 @@ pub(crate) struct FormulaDialogsState {
     pub(crate) error_dlg: bool,
     pub(crate) error_list: Vec<sheetcore::errors::Issue>,
     pub(crate) ec_options: bool,
-    pub(crate) link_dlg: Option<(sheet_edit_target::SheetEditTarget, String)>,
+    pub(crate) link_dlg: Option<(sheet_edit_target::SheetEditTarget, Box<SheetLinkDraft>)>,
     pub(crate) link_err: String,
     pub(crate) xlink_dlg: bool,
     pub(crate) outline_set_dlg: bool,
+}
+
+impl FormulaDialogsState {
+    pub(crate) fn picking_sheet_link(&self) -> bool {
+        self.link_dlg.as_ref().is_some_and(|(_, draft)| draft.picking.is_some())
+    }
 }
 
 /// 8g. 单元格/条件格式/工作表操作对话框状态（26 字段）。
@@ -1547,7 +1561,7 @@ pub(crate) struct CellSheetDialogsState {
     pub(crate) cf_v1: String,
     pub(crate) cf_v2: String,
     pub(crate) cf_rule_dlg: Option<Box<wps_menus::CfRuleDlgState>>,
-    pub(crate) spark_dlg: Option<SparkDlg>,
+    pub(crate) spark_dlg: Option<Box<SparkDlg>>,
     pub(crate) rich_dlg: Option<RichDlg>,
     pub(crate) hyper_dlg: Option<crate::small_dialogs::cell_sheet::HyperlinkDraft>,
     /// 非网页外部超链接（本地文件 / UNC / `file://` / 自定义协议）二次安全确认弹窗。
@@ -1651,6 +1665,13 @@ pub(crate) struct DialogsState {
 }
 
 impl DialogsState {
+    /// Keep the input guards independent of which address field owns the pick.
+    /// The owning dialog also controls its own modal flag and document lifetime.
+    pub(crate) fn picking_dialog_range(&self) -> bool {
+        self.formula.picking_sheet_link()
+            || self.cell_sheet.spark_dlg.as_deref().is_some_and(SparkDlg::picking)
+    }
+
     /// 切换文档标签时关闭全部单文档绑定对话框，杜绝跨标签静默误写。
     /// `preserve_edit == true`（跨工作簿公式/函数向导拾取）时保留 `formula.fn_wizard`。
     pub(crate) fn close_doc_bound_on_switch(&mut self, preserve_edit: bool) {

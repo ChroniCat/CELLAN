@@ -2,6 +2,7 @@
 
 use super::*;
 
+use crate::app_dialogs::range_picker::{DialogRangePick, RangePickOutcome};
 use crate::sheet_edit_target::SheetEditTarget;
 use crate::workbook_views::{DraftSource, WindowReturn};
 
@@ -163,6 +164,95 @@ struct LinkRegistration {
 }
 
 impl SheetApp {
+    pub(crate) fn begin_dialog_range_pick(&self) -> DialogRangePick {
+        DialogRangePick::new(GridSelection::capture(self))
+    }
+
+    /// Omit the sheet qualifier only on the field's own sheet. A link always needs it.
+    pub(crate) fn dialog_range_preview(
+        &self,
+        local_sheet: Option<usize>,
+        limit: Option<(u64, &'static str)>,
+    ) -> Result<String, &'static str> {
+        let tr = i18n::pick;
+        if !self.doc.view.extra_sel.is_empty() {
+            return Err(tr("请选择一个连续区域", "Select one continuous range"));
+        }
+        let (r1, c1, r2, c2) = self.expand_single_merge_rect(self.sel_rect());
+        let cells = u64::from(r2 - r1 + 1) * u64::from(c2 - c1 + 1);
+        if let Some((max, reason)) = limit && cells > max {
+            return Err(reason);
+        }
+        if self.rect_sel_blocked((r1, c1), (r2, c2)) {
+            return Err(tr("工作表保护禁止选取该区域", "Selection blocked by sheet protection"));
+        }
+        let name = (local_sheet != Some(self.sheet_idx))
+            .then(|| sheet_ref_name(&self.wb.sheet(self.sheet_idx).name));
+        Ok(pick_qualified_range_label(name.as_deref(), false, (r1, c1), (r2, c2)))
+    }
+
+    pub(crate) fn picked_range_valid(&self, source: &SheetEditTarget, text: &str) -> bool {
+        source.valid(self) && sheetcore::sparkline::parse_ref(text)
+            .is_some_and(|(name, (r1, c1, r2, c2))| {
+                let sheet = self.wb.sheet(source.sheet);
+                !sheet.hidden
+                    && name.as_ref().map_or(source.sheet == self.sheet_idx, |n| n == &sheet.name)
+                    && !self.rect_sel_blocked_on(source.sheet, (r1, c1), (r2, c2))
+            })
+    }
+
+    /// The caller validates its destination before displaying either dialog.
+    /// An invalid preview stays open so the user can correct it or cancel.
+    pub(crate) fn update_dialog_range_pick(
+        &mut self,
+        ctx: &egui::Context,
+        mut pick: DialogRangePick,
+        origin: &SheetEditTarget,
+        title: &str,
+        hint: &str,
+        preview: Result<String, &str>,
+    ) -> RangePickOutcome {
+        use ui_kit::RangePickAction;
+
+        if self.editing.is_some() {
+            // Switching back must never submit an edit started on the source.
+            self.chrome.dialog_modal = true;
+            self.clear_grid_press();
+            self.set_status_warn(i18n::pick(
+                "已开始编辑，拾取已取消",
+                "Cell editing started. Selection canceled.",
+            ));
+            return RangePickOutcome::Invalidated;
+        }
+        if self.chrome.dialog_modal || self.dialogs.cell_sheet.sheet_list_open
+            || ui_kit::is_dialog_blocking(ctx)
+        {
+            return RangePickOutcome::Pending(pick);
+        }
+        let action = pick.action(ctx, title, hint, preview.as_deref().map_err(|e| *e), self.interaction.grid_press.is_some());
+        let outcome = match (action, preview) {
+            (RangePickAction::Cancel, _) => RangePickOutcome::Cancelled,
+            (RangePickAction::Accept, Ok(address)) => RangePickOutcome::Accepted {
+                address,
+                source: SheetEditTarget::current(self, self.sel),
+            },
+            _ => return RangePickOutcome::Pending(pick),
+        };
+
+        self.chrome.dialog_modal = true;
+        self.clear_grid_press();
+        if !self.switch_sheet_view(origin.sheet) || !origin.is_current(self) {
+            self.set_status_warn(i18n::pick(
+                "无法返回原表，请重新拾取",
+                "Cannot return to the original sheet. Start again.",
+            ));
+            return RangePickOutcome::Invalidated;
+        }
+        self.restore_grid_selection(pick.original);
+        ctx.request_repaint();
+        outcome
+    }
+
     fn link_registration_snapshot(&self) -> LinkRegistration {
         LinkRegistration {
             links: self.wb.capture_external_links(),

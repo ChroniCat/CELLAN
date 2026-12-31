@@ -1409,7 +1409,12 @@ impl SheetApp {
             resp.rect.max,
         )
         .intersect(painter.clip_rect());
-        let painting = self.clipboard.format_painter.is_some();
+        let range_pick = self.dialogs.picking_dialog_range();
+        if range_pick && !grid_input_enabled {
+            // Split panes paint their passive views first. Leave release to the active pane.
+            return;
+        }
+        let painting = self.clipboard.format_painter.is_some() && !range_pick;
         let dv_btn_rect = (self.editing.is_none() && !painting)
             .then(|| self.dv_arrow_rect(sel_box, grid_clip))
             .flatten();
@@ -1439,7 +1444,7 @@ impl SheetApp {
                 let press = ui.input(|i| primary_button(i, true));
                 let mods = press.map(|(_, m)| m).unwrap_or_else(|| ui.input(|i| i.modifiers));
                 let editing_formula = self.can_mouse_pick_formula_ref(mods.command || mods.ctrl);
-                let press_pos = if editing_formula {
+                let press_pos = if editing_formula || range_pick {
                     press.map(|(p, _)| p)
                 } else {
                     ui.input(|i| i.pointer.press_origin()).or_else(|| {
@@ -1470,7 +1475,7 @@ impl SheetApp {
                     // 按住 Shift 扩展选区时，旧选区外延边框/填充柄热区不得吞掉相邻单元格的点选；
                     // 单独按住 Ctrl 时保留完整填充柄与外框热区，以便直接发起 Ctrl+拖拽（未拖动松手仍回落为 Ctrl 多选）。
                     let in_outer_fringe = mods.shift && !sel_box.contains(p);
-                    let on_filter_arrow = self
+                    let on_filter_arrow = !range_pick && self
                         .hit_filter_arrow_at(
                             ui,
                             ctx,
@@ -1481,10 +1486,10 @@ impl SheetApp {
                             p,
                         )
                         .is_some();
-                    let on_dropdown_btn = dv_btn_rect.is_some_and(|r| r.contains(p))
+                    let on_dropdown_btn = !range_pick && (dv_btn_rect.is_some_and(|r| r.contains(p))
                         || totals_btn_rect.is_some_and(|r| r.contains(p))
                         || cell_img_btn_rect.is_some_and(|r| r.contains(p))
-                        || on_filter_arrow;
+                        || on_filter_arrow);
                     if on_filter_arrow {
                         self.interaction.grid_press = None;
                         self.interaction.grid_press_mode = GridPressMode::FilterArrow;
@@ -1640,7 +1645,7 @@ impl SheetApp {
                             (i.modifiers.shift, i.modifiers.command || i.modifiers.ctrl, i.time)
                         });
                         let ctrl = ctrl && !painting;
-                        if let Some(mode) = self.apply_cell_selection_press(hit, ctrl, shift, painting, now, p) {
+                        if let Some(mode) = self.apply_cell_selection_press(hit, ctrl, shift, painting || range_pick, now, p) {
                             if self.editing.is_none() && self.editor.wiz_pick.is_none() {
                                 self.release_grid_widget_focus(ctx);
                             }
@@ -1657,7 +1662,7 @@ impl SheetApp {
                                 self.interaction.grid_press_mode = mode;
                                 if self.editor.wiz_pick.is_some() {
                                     self.editor.wiz_pick_armed = true;
-                                } else {
+                                } else if !range_pick {
                                     self.on_pivot_cell_clicked();
                                 }
                                 ctx.request_repaint();
@@ -1666,6 +1671,26 @@ impl SheetApp {
                     }
                 }
             }
+        }
+        if range_pick {
+            // Press and release may share a frame, followed by an unrelated hover.
+            // Finish at the actual release before clearing the anchor or firing click actions.
+            if let Some((p, _)) = ui.input(primary_release)
+                && !ui.input(|i| i.pointer.button_clicked(egui::PointerButton::Primary))
+                && grid_clip.contains(p) && view.on_page_content(p)
+                && let GridPressMode::Replace { anchor } | GridPressMode::ShiftExtend { anchor }
+                    | GridPressMode::CtrlAdd { anchor } | GridPressMode::CtrlShiftExtend { anchor }
+                    = self.interaction.grid_press_mode
+            {
+                let end = (view.y.index_at(p.y), view.x.index_at(p.x));
+                let reverse = matches!(self.interaction.grid_press_mode, GridPressMode::ShiftExtend { .. });
+                self.apply_selection_span(anchor, end, reverse);
+                ctx.request_repaint();
+            }
+            if !ui.input(|i| i.pointer.primary_down()) {
+                self.clear_grid_press();
+            }
+            return;
         }
         // UI-11.5：按住拖动 = 把引用扩成「锚点:当前格」，原地改写上次插入的那串。
         // 仅允许由本轮网格单元格有效按下（非编辑框/非浮层）启动的 `FormulaPickDrag::Cells` 会话扩选，
@@ -2350,7 +2375,7 @@ impl SheetApp {
         hit: (u32, u32),
         ctrl: bool,
         shift: bool,
-        painting: bool,
+        suppress_links: bool,
         press_time: f64,
         press_pos: egui::Pos2,
     ) -> Option<GridPressMode> {
@@ -2359,7 +2384,7 @@ impl SheetApp {
                 self.block_selection();
                 return None;
             }
-            if !painting && self.editor.wiz_pick.is_none() && self.hyperlink_at_cell(hit).is_some() {
+            if !suppress_links && self.editor.wiz_pick.is_none() && self.hyperlink_at_cell(hit).is_some() {
                 return Some(GridPressMode::Hyperlink {
                     anchor: hit,
                     ctrl: true,
@@ -2428,7 +2453,7 @@ impl SheetApp {
             self.block_selection();
             return None;
         }
-        if !painting && self.editor.wiz_pick.is_none() && self.hyperlink_at_cell(hit).is_some() {
+        if !suppress_links && self.editor.wiz_pick.is_none() && self.hyperlink_at_cell(hit).is_some() {
             return Some(GridPressMode::Hyperlink {
                 anchor: hit,
                 ctrl: false,

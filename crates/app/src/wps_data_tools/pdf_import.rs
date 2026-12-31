@@ -484,7 +484,7 @@ impl PdfImportPanel {
 
         let mut open = true;
         let mut event = PdfImportEvent::None;
-        let win_w = 640.0_f32.min((ctx.screen_rect().width() - 24.0_f32).max(360.0_f32));
+        let win_w = 704.0_f32.min((ctx.screen_rect().width() - 24.0_f32).max(360.0_f32));
         ui_kit::window(ctx, pick("导入 PDF 表格", "Import PDF Tables"), win_w)
             .id_salt("wps_pdf_import")
             .open(&mut open)
@@ -506,14 +506,15 @@ impl PdfImportPanel {
     fn body(&mut self, ui: &mut egui::Ui, view: &SplitView<'_>) -> PdfImportEvent {
         let running = self.exec_job.is_some() || self.handoff_job.is_some();
         let mut event = PdfImportEvent::None;
-        let screen_h = ui.ctx().screen_rect().height();
-        let reserve = 156.0_f32 + if !self.error.is_empty() { 64.0_f32 } else { 0.0_f32 };
-        let body_max_h = (screen_h - reserve).clamp(140.0_f32, 540.0_f32);
+        // 留出进度或提示行，预览可使用其余高度。
+        let status_h = 34.0 + if self.error.is_empty() { 0.0 } else { 72.0 };
+        let body_max_h = (ui_kit::body_height_above_footer(ui) - status_h).max(1.0);
 
         ui_kit::style_list_scrollbar(ui);
         egui::ScrollArea::vertical()
             .id_salt("pdf_import_body_scroll")
             .max_height(body_max_h)
+            .min_scrolled_height(0.0)
             .auto_shrink([false, true])
             .show(ui, |ui| {
                 ui.spacing_mut().item_spacing.y = 8.0_f32;
@@ -998,19 +999,24 @@ impl PdfImportPanel {
                 ui_kit::dialog_list_frame(pal).show(ui, |ui| {
                     ui.set_width(ui.available_width());
                     ui_kit::style_list_scrollbar(ui);
+                    let row_h = 22.0;
+                    let row_label_w = 26.0;
+                    let gap = 2.0;
                     egui::ScrollArea::both()
                         .id_salt("pdf_preview_grid_scroll")
-                        .max_height(168.0_f32)
-                        .auto_shrink([false, false])
+                        .max_height(9.0 * (row_h + gap))
+                        .min_scrolled_height(96.0)
+                        .auto_shrink([false, true])
                         .show(ui, |ui| {
-                            let col_w = ((ui.available_width() - 32.0_f32) / n_cols as f32)
-                                .clamp(74.0_f32, 160.0_f32);
-                            let row_h = 22.0_f32;
+                            ui.spacing_mut().interact_size.y = row_h;
+                            ui.spacing_mut().item_spacing = egui::Vec2::splat(gap);
+                            let col_w = ui_kit::preview_column_width(
+                                ui, n_cols, row_label_w, gap, 74.0, 160.0,
+                            );
                             // 列字母头
                             ui.horizontal(|ui| {
-                                ui.spacing_mut().item_spacing.x = 2.0_f32;
                                 ui.allocate_ui_with_layout(
-                                    egui::vec2(26.0_f32, row_h),
+                                    egui::vec2(row_label_w, row_h),
                                     egui::Layout::centered_and_justified(
                                         egui::Direction::LeftToRight,
                                     ),
@@ -1048,9 +1054,8 @@ impl PdfImportPanel {
                                     pal.surface_subtle()
                                 };
                                 ui.horizontal(|ui| {
-                                    ui.spacing_mut().item_spacing.x = 2.0_f32;
                                     ui.allocate_ui_with_layout(
-                                        egui::vec2(26.0_f32, row_h),
+                                        egui::vec2(row_label_w, row_h),
                                         egui::Layout::centered_and_justified(
                                             egui::Direction::LeftToRight,
                                         ),

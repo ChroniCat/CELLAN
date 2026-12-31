@@ -1173,14 +1173,14 @@ pub(crate) fn csv_dlg_ui(host: &mut impl DocIoHost, ctx: &egui::Context) {
     let en = crate::i18n::is_en();
     let tr = crate::i18n::pick;
     let pal = theme::palette();
-    ui_kit::window(ctx, tr("导入 CSV 文本向导", "Import CSV Text Wizard"), 620.0)
+    let window = ui_kit::window(ctx, tr("导入 CSV 文本向导", "Import CSV Text Wizard"), 760.0)
         .open(&mut win_open)
         .collapsible(false)
         .resizable(true)
-        .default_width(620.0)
-        .show(ctx, |ui| {
-            ui.spacing_mut().item_spacing.y = 8.0;
-
+        .scrollable(false);
+    window.show(ctx, |ui| {
+        ui.spacing_mut().item_spacing.y = 8.0;
+        ui_kit::body_above_footer(ui, |ui| {
             // 顶部文件信息卡（单行中间省略 + 悬停完整路径 + 右侧预览统计/加载态）
             let full_path = dlg.path.display().to_string();
             let short_path = crate::small_dialogs::elide_middle(&full_path, 56);
@@ -1352,20 +1352,14 @@ pub(crate) fn csv_dlg_ui(host: &mut impl DocIoHost, ctx: &egui::Context) {
             ui_kit::dialog_list_frame(pal)
                 .inner_margin(egui::Margin::same(6))
                 .show(ui, |ui| {
-                    let table_avail = ui.available_width().max(240.0);
-                    ui.set_width(table_avail);
+                    ui.set_width(ui.available_width());
                     ui_kit::style_list_scrollbar(ui);
-                    let col_min_w = if cols > 0 {
-                        ((table_avail - 42.0 - (cols as f32) * 12.0) / cols as f32).clamp(108.0, 260.0)
-                    } else {
-                        120.0
-                    };
                     egui::ScrollArea::both()
                         .id_salt("csv_preview_scroll")
-                        .max_height(250.0)
-                        .auto_shrink([false, false])
+                        .max_height(420.0)
+                        .min_scrolled_height(96.0)
+                        .auto_shrink([false, true])
                         .show(ui, |ui| {
-                            ui.set_min_width(table_avail - 4.0);
                             if cols == 0 {
                                 ui.label(
                                     egui::RichText::new(tr(
@@ -1376,10 +1370,15 @@ pub(crate) fn csv_dlg_ui(host: &mut impl DocIoHost, ctx: &egui::Context) {
                                     .color(pal.text_muted),
                                 );
                             } else {
+                                // 每列表头的两侧各含 6pt 内边距和 1pt 描边。
+                                let gap = 10.0;
+                                let col_min_w = ui_kit::preview_column_width(
+                                    ui, cols, 24.0, gap + 14.0, 86.0, 260.0,
+                                );
                                 egui::Grid::new("csv_preview")
                                     .striped(true)
                                     .min_col_width(24.0)
-                                    .spacing([10.0, 5.0])
+                                    .spacing([gap, 5.0])
                                     .show(ui, |ui| {
                                         // 表头行：行号列 + 每列「按文本导入」勾选头
                                         ui.label(
@@ -1404,8 +1403,9 @@ pub(crate) fn csv_dlg_ui(host: &mut impl DocIoHost, ctx: &egui::Context) {
                                                 .corner_radius(4.0)
                                                 .inner_margin(egui::Margin::symmetric(6, 3))
                                                 .show(ui, |ui| {
-                                                    ui.set_min_width(col_min_w);
+                                                    ui.set_width(col_min_w);
                                                     ui.horizontal(|ui| {
+                                                        ui.spacing_mut().item_spacing.x = 4.0;
                                                         if ui.checkbox(&mut on, col_lbl).changed() {
                                                             if on {
                                                                 dlg.text_cols.insert(c as u32);
@@ -1446,7 +1446,7 @@ pub(crate) fn csv_dlg_ui(host: &mut impl DocIoHost, ctx: &egui::Context) {
                                                     egui::RichText::new(val).color(pal.text)
                                                 };
                                                 ui.horizontal(|ui| {
-                                                    ui.set_min_width(col_min_w);
+                                                    ui.set_width(col_min_w + 14.0);
                                                     ui.add(egui::Label::new(rt).truncate())
                                                         .on_hover_text(val);
                                                 });
@@ -1460,20 +1460,21 @@ pub(crate) fn csv_dlg_ui(host: &mut impl DocIoHost, ctx: &egui::Context) {
             if let Some(e) = &dlg.err {
                 ui_kit::state_banner(ui, ui_kit::StateKind::Error, e, "");
             }
-            let can_import = !loading && !changed && dlg.err.is_none();
-            let (ok, cancel) = ui_kit::footer_ok_cancel(
-                ui,
-                tr("导入", "Import"),
-                can_import,
-                tr("取消", "Cancel"),
-            );
-            if ok {
-                import = true;
-            }
-            if cancel {
-                close = true;
-            }
         });
+        let can_import = !loading && !changed && dlg.err.is_none();
+        let (ok, cancel) = ui_kit::footer_ok_cancel(
+            ui,
+            tr("导入", "Import"),
+            can_import,
+            tr("取消", "Cancel"),
+        );
+        if ok {
+            import = true;
+        }
+        if cancel {
+            close = true;
+        }
+    });
     if close || !win_open {
         return;
     }

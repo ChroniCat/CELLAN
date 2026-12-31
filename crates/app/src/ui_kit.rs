@@ -14,6 +14,8 @@ use std::cell::Cell;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 
+mod range_input;
+pub(crate) use range_input::{RangePickAction, range_input, range_pick_bar};
 mod slider;
 pub(crate) use slider::{slider_edit_finished, vector_zoom_slider, VectorSlider};
 mod checkmark;
@@ -2792,13 +2794,27 @@ fn footer_separator(ui: &mut egui::Ui) {
     ui.add_space(12.0);
 }
 
+/// Space for a scrollable body followed by the standard separator and action row.
+pub(crate) fn body_height_above_footer(ui: &egui::Ui) -> f32 {
+    let reserved = 22.0 + crate::tokens::dialog::ACTION_MIN[1] + ui.spacing().item_spacing.y;
+    (ui.available_height() - reserved).max(1.0)
+}
+
+/// Measure inside the scroll area so a vertical scrollbar cannot push the
+/// last column off the right edge. The gap includes any per-column padding.
+pub(crate) fn preview_column_width(
+    ui: &egui::Ui, columns: usize, row_label_width: f32, gap: f32, min: f32, max: f32,
+) -> f32 {
+    let available = ui.available_width() - row_label_width - 2.0;
+    (available / columns.max(1) as f32 - gap).floor().clamp(min, max)
+}
+
 /// Keep the standard action row outside the scroll area on short screens.
 /// The parent dialog opts out of scrolling so its body height is bounded.
 pub(crate) fn body_above_footer(ui: &mut egui::Ui, add: impl FnOnce(&mut egui::Ui)) {
-    let reserved = 22.0 + 32.0 + ui.spacing().item_spacing.y;
     egui::ScrollArea::vertical()
         .id_salt("body_above_footer")
-        .max_height((ui.available_height() - reserved).max(1.0))
+        .max_height(body_height_above_footer(ui))
         .min_scrolled_height(0.0)
         .auto_shrink([false, true])
         .animated(false)
@@ -5472,8 +5488,21 @@ impl Dlg {
         });
         let screen = ctx.screen_rect();
         let measured = ctx.memory(|m| m.area_rect(id.with("area")));
+        // Only a drag gives the dialog a preferred size. A temporary viewport
+        // constraint (small window, high DPI) must not replace its default.
+        let preferred = ctx.data(|d| d.get_temp::<Vec2>(id.with("preferred_size")))
+            .unwrap_or(Vec2::new(self.width, self.height));
+        let min_w = self.min_width.min((screen.width() - 16.0).max(200.0));
+        let mut w = dialog_width(preferred.x.max(min_w), screen);
+        if let Some(max_w) = self.max_width {
+            w = w.min(max_w.max(min_w));
+        }
+        let mut h = preferred.y;
+        let mut resized = false;
         let mut pos = ctx
-            .data(|d| d.get_temp::<egui::Pos2>(id.with("pos")))
+            .data(|d| d.get_temp::<(Rect, egui::Pos2)>(id.with("pos")))
+            .filter(|(previous, _)| *previous == screen)
+            .map(|(_, pos)| pos)
             .unwrap_or_else(|| {
                 if let Some(p) = self.default_pos {
                     return p;
@@ -5482,33 +5511,22 @@ impl Dlg {
                     .anchor
                     .unwrap_or((egui::Align2::CENTER_CENTER, [0.0, 0.0]));
                 let est_h = measured.map_or_else(
-                    || if self.height > 0.0 { self.height + 80.0 } else { 420.0 },
+                    || if h > 0.0 { h + 80.0 } else { 420.0 },
                     |r| r.height(),
                 ).min(screen.height() - 8.0);
                 if self.companion && self.anchor.is_none() {
                     // 让开功能区与编辑栏，靠右停放，左侧数据保持可见；矮屏则上移以免底部按钮出界。
-                    let dock = beside_grid_pos(ctx, self.width);
+                    let dock = beside_grid_pos(ctx, w);
                     return egui::pos2(dock.x, dock.y.min(screen.bottom() - est_h - 8.0));
                 }
                 let p = a.align_size_within_rect(
-                    egui::vec2(dialog_width(self.width, screen), est_h),
+                    egui::vec2(w, est_h),
                     screen,
                 );
                 p.min + egui::vec2(off[0], off[1])
             });
-        let min_w = self.min_width.min((screen.width() - 16.0).max(200.0));
-        let w = ctx
-            .data(|d| d.get_temp::<f32>(id.with("w")))
-            .unwrap_or(self.width);
-        let mut w = dialog_width(w.max(min_w), screen);
-        if let Some(max_w) = self.max_width {
-            w = w.min(max_w.max(min_w));
-        }
         pos.x = pos.x.clamp(screen.left() + 4.0, (screen.right() - w - 4.0).max(screen.left() + 4.0));
         pos.y = pos.y.clamp(screen.top() + 4.0, (screen.bottom() - 40.0).max(screen.top() + 4.0));
-        let mut h = ctx
-            .data(|d| d.get_temp::<f32>(id.with("h")))
-            .unwrap_or(self.height);
         let mut closed = false;
         let born = ctx.data(|d| d.get_temp::<f64>(id.with("born"))).unwrap_or(now);
         ctx.data_mut(|d| {
@@ -5727,6 +5745,7 @@ impl Dlg {
                                 );
                             }
                             if g.dragged() {
+                                resized = true;
                                 let d = g.drag_delta();
                                 w = (w + d.x).max(min_w);
                                 let cur_h = if h > 0.0 { h } else { bottom - trect.bottom() };
@@ -5848,10 +5867,11 @@ impl Dlg {
         ctx.data_mut(|d| {
             // Area 首帧只测量。等真实高度可用再保存初始锚点，并保留后续拖动的位置。
             if measured.is_some() {
-                d.insert_temp(id.with("pos"), pos);
+                d.insert_temp(id.with("pos"), (screen, pos));
             }
-            d.insert_temp(id.with("w"), w);
-            d.insert_temp(id.with("h"), h);
+            if resized {
+                d.insert_temp(id.with("preferred_size"), Vec2::new(w, h));
+            }
         });
         let _ = self.resizable;
         Some(out.response)
@@ -9035,6 +9055,44 @@ mod state_tests {
                 });
             });
         }
+    }
+
+    #[test]
+    fn dialog_restores_preferred_width_after_a_temporary_small_viewport() {
+        let _env = crate::test_env::TestEnv::new("dialog-restore-width");
+        let ctx = egui::Context::default();
+        let id = egui::Id::new(("dlgwin", "Responsive"));
+        let draw = |width: f32, events| {
+            let screen = Rect::from_min_size(egui::Pos2::ZERO, Vec2::new(width, 800.0));
+            let _ = ctx.run(egui::RawInput {
+                screen_rect: Some(screen), events, ..Default::default()
+            }, |ctx| {
+                window(ctx, "Responsive", 860.0).resizable(true).fade_in(false).show(ctx, |ui| {
+                    ui.label("Short body");
+                });
+            });
+            ctx.memory(|m| m.area_rect(id.with("area"))).unwrap()
+        };
+        let settle = |width| {
+            for _ in 0..3 { draw(width, vec![]); }
+            draw(width, vec![])
+        };
+        assert!(settle(520.0).width() <= 508.0);
+        let full = settle(1280.0);
+        assert!((860.0..=864.0).contains(&full.width()), "{full:?}");
+        let start = full.max - Vec2::splat(7.0);
+        let end = start - Vec2::new(72.0, 0.0);
+        let button = |pos, pressed| egui::Event::PointerButton {
+            pos, pressed, button: egui::PointerButton::Primary, modifiers: egui::Modifiers::NONE,
+        };
+        draw(1280.0, vec![egui::Event::PointerMoved(start)]);
+        draw(1280.0, vec![button(start, true)]);
+        draw(1280.0, vec![egui::Event::PointerMoved(end)]);
+        draw(1280.0, vec![button(end, false)]);
+        let resized = settle(1280.0);
+        assert!(resized.width() < full.width() - 20.0, "{resized:?}");
+        assert!(settle(520.0).width() <= 508.0);
+        assert!((settle(1280.0).width() - resized.width()).abs() < 1.0);
     }
 
     #[test]

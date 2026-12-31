@@ -5,7 +5,7 @@
 //! - 公式求值入口、跨表追踪弹窗、名称管理器、监视窗口 (`open_evaluate_formula`, `draw_cross_trace_popup`, `name_manager_window`, `watch_window`)
 //! - 跨表取数弹窗与 VBA 宏运行/只读查看弹窗 (`link_dialog`, `macro_run_dialog`, `open_macro_view`, `macro_window`)
 
-use crate::app_state::{FormulaDialogsState, WhatIfDialogsState};
+use crate::app_state::{FormulaDialogsState, SheetLinkDraft, WhatIfDialogsState};
 use crate::doc_session::{DocAnalysisState, DocCalcState, DocViewState};
 use crate::{parse_a1_ref, theme, ui_kit, EvalFormulaDlg};
 use eframe::egui;
@@ -2580,17 +2580,19 @@ mod watch_window_perf_tests {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum LinkDialogOutcome {
     KeepOpen,
+    Pick,
     Apply,
     Close,
 }
 
 /// 从另一张表取数弹窗纯 UI 渲染（调用方负责预检 `target.valid(...)` 与执行 `start_sheet_link`）。
-pub(crate) fn draw_link_dialog(ctx: &egui::Context, text: &mut String) -> LinkDialogOutcome {
+pub(crate) fn draw_link_dialog(ctx: &egui::Context, draft: &mut SheetLinkDraft) -> LinkDialogOutcome {
     let en = crate::i18n::is_en();
     let tr = crate::i18n::pick;
     let mut open = true;
     let mut apply = false;
     let mut cancel = false;
+    let mut pick = false;
     let w = if en { 380.0_f32 } else { 360.0_f32 };
     ui_kit::window(ctx, tr("从另一张表取数", "Link from Another Sheet"), w)
         .collapsible(false)
@@ -2609,11 +2611,21 @@ pub(crate) fn draw_link_dialog(ctx: &egui::Context, text: &mut String) -> LinkDi
                         .color(pal.text_weak),
                 );
                 ui.add_space(6.0);
-                let r = ui_kit::text_input(ui, text, tr("销售!A1:C100", "Sales!A1:C100"));
-                ui_kit::autofocus(ui, &r);
+                let (response, clicked) = ui_kit::range_input(
+                    ui, &mut draft.text, tr("销售!A1:C100", "Sales!A1:C100"),
+                    tr("切换工作表并拖选来源区域", "Switch sheets and select the source range"),
+                );
+                if !clicked {
+                    ui_kit::autofocus(ui, &response);
+                }
+                if response.changed() {
+                    draft.picked_source = None;
+                }
+                pick = clicked;
             });
-            let (ok_c, cancel_c) =
-                ui_kit::footer_ok_cancel(ui, tr("确定", "OK"), true, tr("取消", "Cancel"));
+            let (ok_c, cancel_c) = ui_kit::footer_ok_cancel(
+                ui, tr("确定", "OK"), !draft.text.trim().is_empty() && !pick, tr("取消", "Cancel"),
+            );
             if ok_c {
                 apply = true;
             }
@@ -2621,7 +2633,9 @@ pub(crate) fn draw_link_dialog(ctx: &egui::Context, text: &mut String) -> LinkDi
                 cancel = true;
             }
         });
-    if apply {
+    if pick {
+        LinkDialogOutcome::Pick
+    } else if apply {
         LinkDialogOutcome::Apply
     } else if open && !cancel {
         LinkDialogOutcome::KeepOpen
@@ -2842,9 +2856,10 @@ pub(crate) fn macro_window(
     let en = crate::i18n::is_en();
     let tr = crate::i18n::pick;
     let mut open = true;
-    ui_kit::window(ctx, tr("宏代码（只读）", "Macro Code (Read-Only)"), 420.0)
+    ui_kit::window(ctx, tr("宏代码（只读）", "Macro Code (Read-Only)"), 780.0)
         .open(&mut open)
-        .default_size([720.0, 480.0])
+        .resizable(true)
+        .default_size([780.0, 560.0])
         .show(ctx, |ui| {
             let pal = theme::palette();
             ui_kit::dialog_card_frame(pal).show(ui, |ui| {
@@ -2892,6 +2907,7 @@ pub(crate) fn macro_window(
                 };
                 ui_kit::dialog_section_title(ui, &format!("{} · {}", m.name, kind_disp));
                 ui.add_space(4.0);
+                let code_height = (ui_kit::body_height_above_footer(ui) - 12.0).max(64.0);
                 ui_kit::dialog_list_frame(pal).show(ui, |ui| {
                     ui.set_width(ui.available_width());
                     let base_widgets = ui.visuals().widgets.clone();
@@ -2899,7 +2915,8 @@ pub(crate) fn macro_window(
                     egui::ScrollArea::both()
                         .id_salt("macro_code_scroll")
                         .auto_shrink([false, false])
-                        .max_height(360.0)
+                        .min_scrolled_height(0.0)
+                        .max_height(code_height)
                         .show(ui, |ui: &mut egui::Ui| {
                             ui.visuals_mut().widgets = base_widgets;
                             let mut text = m.source.clone();
@@ -3271,7 +3288,7 @@ mod tests {
         host.what_if.dtable_dlg = true;
         host.formula_dlg.name_mgr = true;
         host.formula_dlg.watch_open = true;
-        let mut link_text = "Sheet1!A1:B2".to_string();
+        let mut link_text = SheetLinkDraft { text: "Sheet1!A1:B2".into(), ..Default::default() };
         let mut macro_run = Some("Module1.Test".to_string());
         let mut macro_win = Some((Vec::new(), 0usize));
         let mut status = String::new();

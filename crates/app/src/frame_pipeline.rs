@@ -280,7 +280,8 @@ pub(crate) fn compute_base_dialog_modal(
         || workspace.tab_close_confirm.is_some()
         || doc.load.show_load_diag
         || dialogs.formula.xlink_dlg
-        || dialogs.formula.link_dlg.is_some()
+        || (dialogs.formula.link_dlg.is_some() && !dialogs.formula.picking_sheet_link())
+        || dialogs.cell_sheet.spark_dlg.as_ref().is_some_and(|d| !d.picking())
         || dialogs.cell_sheet.shift_cells_dlg.is_some()
         || dialogs.formula.eval_formula_dlg.is_some()
         || doc.analysis.cross_trace_popup.is_some()
@@ -3608,8 +3609,8 @@ pub(crate) fn update_phase2_floating_dialogs_and_popups(
         host.ctx_mut().chrome.ribbon_tab = 1;
     }
     let show_slicers = {
-        let r = host.ctx();
-        !r.workspace.show_start && !r.app.backstage
+        let r = host.ctx_mut();
+        !r.workspace.show_start && !r.app.backstage && !r.dialogs.picking_dialog_range()
     };
     host.run_phase2_pivot_dialogs(ctx, show_slicers);
     host.run_phase2_tool_and_overlay_dialogs(ctx);
@@ -4170,6 +4171,9 @@ pub(crate) fn update_phase3_top_chrome_and_formula_bar(
             .exact_height(panel_h)
             .frame(egui::Frame::NONE.fill(ribbon_pal.page_bg))
             .show(ctx, |ui| {
+                if host.ctx_mut().dialogs.picking_dialog_range() {
+                    ui.disable();
+                }
                 ui.spacing_mut().item_spacing = Vec2::ZERO;
                 let full = ui.max_rect();
                 let tab_row = Rect::from_min_max(
@@ -5260,6 +5264,9 @@ pub(crate) fn update_phase3_top_chrome_and_formula_bar(
             .exact_height(fx_card_h)
             .frame(egui::Frame::NONE.fill(fx_pal.grid_bg))
             .show(ctx, |ui| {
+                if host.ctx_mut().dialogs.picking_dialog_range() {
+                    ui.disable();
+                }
                 let avail = ui.max_rect();
                 let rect = Rect::from_min_size(avail.min, Vec2::new(avail.width(), fx_card_h));
                 let painter = ui.painter().clone();
@@ -7986,12 +7993,15 @@ pub(crate) fn update_phase4_status_bar_and_sidebars(
             }
         }
     }
-    let show_workspace_sidebars = {
+    let in_workspace = {
         let r = host.ctx();
         !r.workspace.show_start && !r.app.backstage
     };
-    if show_workspace_sidebars {
+    if in_workspace {
         host.poll_external_pivot_pending(ctx);
+    }
+    let show_workspace_sidebars = in_workspace && !host.ctx_mut().dialogs.picking_dialog_range();
+    if show_workspace_sidebars {
         host.sync_pivot_sidebar_selection();
     }
     // 单一非 AI 侧边栏槽位校验：全应用仅允许「AI 助手」+ 最多 1 个非 AI 侧边栏同时展开
@@ -8103,7 +8113,10 @@ pub(crate) fn update_phase5_central_grid_and_chrome_sync(
             egui::Frame::NONE.fill(center_pal.grid_bg)
         })
         .show(ctx, |ui| {
-            let cmd_consumed = if !host.ctx().app.backstage {
+            let cmd_consumed = if host.ctx_mut().dialogs.picking_dialog_range() {
+                // The picker owns Enter/Esc. Do not send typing, Delete or paste to the source.
+                true
+            } else if !host.ctx().app.backstage {
                 // 应用级命令（保存/打开/新建/打印/撤销）先过命令表：
                 // 开始页也要能用 Ctrl+N / Ctrl+O，模态对话框与编辑态则让路。
                 host.handle_command_keys(ctx)
@@ -8198,7 +8211,7 @@ pub(crate) fn update_phase5_central_grid_and_chrome_sync(
 
     // 网格指针点击与键盘导航可能改变活动单元格或切入/切出透视表，
     // 在计算 `post_center_chrome` 前立即同步透视表侧边栏状态，确保 `overlay_fp` 当帧翻转并零滞后重排。
-    if !show_start_panel {
+    if !show_start_panel && !host.ctx_mut().dialogs.picking_dialog_range() {
         host.sync_pivot_sidebar_selection();
         let _ = host.enforce_sidebar_slots();
     }

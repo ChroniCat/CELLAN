@@ -3696,7 +3696,16 @@ impl SheetApp {
     fn new_document(&mut self) { doc_io::open::new_document(self); }
     pub(crate) fn drop_pointer_pos(&self, ctx: &egui::Context) -> Option<egui::Pos2> { doc_io::open::drop_pointer_pos(ctx) }
     pub(crate) fn drop_shift_held(&self, ctx: &egui::Context) -> bool { doc_io::open::drop_shift_held(ctx) }
-    fn open_dropped_workbooks(&mut self, ctx: &egui::Context) { doc_io::open::open_dropped_workbooks(self, ctx); }
+    fn open_dropped_workbooks(&mut self, ctx: &egui::Context) {
+        if self.dialogs.picking_dialog_range() {
+            // Never queue a source-sheet image drop for replay on the destination.
+            if ctx.input_mut(|i| !std::mem::take(&mut i.raw.dropped_files).is_empty()) {
+                self.set_status_warn(i18n::pick("请先完成区域拾取，再拖入文件", "Finish picking a range before dropping files."));
+            }
+            return;
+        }
+        doc_io::open::open_dropped_workbooks(self, ctx);
+    }
     fn open_dialog(&mut self) { doc_io::open::open_dialog(self); }
     pub(crate) fn open_multiple_paths(&mut self, paths: impl IntoIterator<Item = PathBuf>) { doc_io::open::open_multiple_paths(self, paths); }
     pub(crate) fn focus_existing_tab_by_path(&mut self, path: &std::path::Path) -> bool { doc_io::open::focus_existing_tab_by_path(self, path) }
@@ -15402,25 +15411,6 @@ impl note_editor_dialog::NoteDialogHost for SheetApp {
 }
 
 impl SheetApp {
-    /// 从另一张表取数：输入 "表名!A1:C10"，结果贴到当前选区左上角，
-    /// 并登记成可刷新的数据源
-    fn link_dialog(&mut self, ctx: &egui::Context) {
-        let Some((target, mut text)) = self.dialogs.formula.link_dlg.take() else { return };
-        if !target.valid(self) {
-            self.status = "目标工作表已改变，请重新取数".into();
-            return;
-        }
-        match small_dialogs::what_if_formula::draw_link_dialog(ctx, &mut text) {
-            small_dialogs::what_if_formula::LinkDialogOutcome::Apply => {
-                self.start_sheet_link(&text, target);
-            }
-            small_dialogs::what_if_formula::LinkDialogOutcome::KeepOpen => {
-                self.dialogs.formula.link_dlg = Some((target, text));
-            }
-            small_dialogs::what_if_formula::LinkDialogOutcome::Close => {}
-        }
-    }
-
     fn saved_macro_receipt(exit_ok: bool, text: &str) -> bool {
         exit_ok && text.trim() == "CELLAN_MACRO_COPY_SAVED"
     }
@@ -20895,7 +20885,7 @@ impl headless_probes::HeadlessProbeHost for SheetApp {
     }
 
     fn clone_spark_dlg(&self) -> Option<spark_edit::SparkDlg> {
-        self.dialogs.cell_sheet.spark_dlg.clone()
+        self.dialogs.cell_sheet.spark_dlg.as_deref().cloned()
     }
 
     fn clear_spark_dlg(&mut self) {

@@ -1,5 +1,15 @@
-use crate::{cell_name, ui_kit, SheetApp};
+use crate::app_dialogs::range_picker::{DialogRangePick, RangePickOutcome};
+use crate::sheet_edit_target::SheetEditTarget;
+use crate::{cell_name, i18n::pick as tr, ui_kit, SheetApp};
 use eframe::egui;
+
+const MAX_LOCATIONS: u64 = 4096;
+
+#[derive(Clone, Copy)]
+enum SparkField {
+    Source,
+    Location,
+}
 
 struct SparkOriginal {
     gate: crate::bg_gate::CoordGate,
@@ -16,6 +26,11 @@ pub(super) struct SparkDlg {
     pub(super) source: String,
     /// 位置范围文本
     pub(super) location: String,
+    origin: Option<SheetEditTarget>,
+    active_field: SparkField,
+    picking: Option<DialogRangePick>,
+    picked_source: Option<SheetEditTarget>,
+    picked_location: bool,
     color: [u8; 3],
     markers: bool,
     pub(super) high: bool,
@@ -37,6 +52,11 @@ impl Default for SparkDlg {
             kind: sheetcore::sparkline::SparkKind::Line,
             source: String::new(),
             location: String::new(),
+            origin: None,
+            active_field: SparkField::Source,
+            picking: None,
+            picked_source: None,
+            picked_location: false,
             color: [0x37, 0x60, 0x92],
             markers: false,
             high: false,
@@ -50,6 +70,29 @@ impl Default for SparkDlg {
             original: None,
             msg: String::new(),
         }
+    }
+}
+
+impl SparkDlg {
+    pub(super) fn picking(&self) -> bool {
+        self.picking.is_some()
+    }
+
+    fn location_rect(&self, own: &str) -> Result<crate::grid::CellRect, String> {
+        let txt = self.location.trim();
+        if txt.is_empty() {
+            return Err("请填写位置范围（迷你图放在哪个单元格）".into());
+        }
+        let Some((sheet, loc)) = sheetcore::sparkline::parse_ref(txt) else {
+            return Err(format!("位置范围「{txt}」看不懂"));
+        };
+        if sheet.is_some_and(|name| name != own) {
+            return Err("迷你图只能放在当前工作表上".into());
+        }
+        if u64::from(loc.2 - loc.0 + 1) * u64::from(loc.3 - loc.1 + 1) > MAX_LOCATIONS {
+            return Err("位置范围太大（上限 4096 格）".into());
+        }
+        Ok(loc)
     }
 }
 
@@ -101,17 +144,13 @@ impl SheetApp {
         } else {
             format!("{}:{}", cell_name(r1, c1), cell_name(r2, c2))
         };
-        let location = if single {
-            cell_name(r2, c2 + 1)
-        } else {
-            cell_name(r2, c2 + 1)
-        };
-        self.dialogs.cell_sheet.spark_dlg = Some(SparkDlg {
+        self.dialogs.cell_sheet.spark_dlg = Some(Box::new(SparkDlg {
             kind,
             source,
-            location,
+            location: cell_name(r2, c2 + 1),
+            origin: Some(SheetEditTarget::current(self, self.sel)),
             ..Default::default()
-        });
+        }));
     }
 
     /// 打开「编辑迷你图」：用选区内第一条的属性填表，多格编辑时自动合并源数据包围盒。
@@ -153,7 +192,7 @@ impl SheetApp {
                 let c2 = matched.iter().map(|s| s.rect.3).max().unwrap();
                 let range_str = format!("{}:{}", cell_name(r1, c1), cell_name(r2, c2));
                 match sp.source_sheet.as_deref() {
-                    Some(sn) if sn != own => format!("'{sn}'!{range_str}"),
+                    Some(sn) if sn != own => format!("{}!{range_str}", crate::sheet_ref_name(sn)),
                     _ => range_str,
                 }
             } else {
@@ -161,8 +200,9 @@ impl SheetApp {
             };
             (loc, src)
         };
-        self.dialogs.cell_sheet.spark_dlg = Some(SparkDlg {
+        self.dialogs.cell_sheet.spark_dlg = Some(Box::new(SparkDlg {
             kind: sp.kind,
+            origin: Some(SheetEditTarget::current(self, self.sel)),
             original: Some(std::sync::Arc::new(SparkOriginal {
                 gate,
                 terms,
@@ -181,8 +221,8 @@ impl SheetApp {
             axis: sp.axis,
             empty: sp.empty,
             edit: anchors,
-            msg: String::new(),
-        });
+            ..Default::default()
+        }));
     }
 
     /// 对选区内所有迷你图改一处属性
@@ -242,6 +282,14 @@ impl SheetApp {
 
     /// 把对话框里的设置写进模型。返回错误文本（对话框里显示）。
     pub(super) fn spark_commit(&mut self, d: &SparkDlg) -> Result<usize, String> {
+        if d.picking() || d.origin.as_ref().is_some_and(|origin| {
+            !origin.is_current(self) || (d.picked_location && !self.picked_range_valid(origin, &d.location))
+        }) {
+            return Err(tr("位置已失效，请重新选择", "Select the location again.").into());
+        }
+        if let Some(source) = &d.picked_source && !self.picked_range_valid(source, &d.source) {
+            return Err(tr("数据范围已失效，请重新拾取", "Select the data range again.").into());
+        }
         if let Some(original) = &d.original {
             let si = self.sheet_idx;
             let selected =
@@ -263,13 +311,34 @@ impl SheetApp {
             }
             // The two boxes show bounding rectangles. They need not identify a mapping.
             if d.source.trim() == original.displayed_source.trim()
-                && d.location.trim() == original.displayed_location.trim()
+                && (d.location.trim() == original.displayed_location.trim() || d.edit.len() > 1)
                 && let Some(first) = original.terms.first()
             {
                 let before = self.wb.capture_sparklines_canonical(si).unwrap_or_default();
+                // Moving a group must keep each sparkline's own reference and style,
+                // even if the data rows were reversed, shared or on different sheets.
+                let destination = if d.location.trim() != original.displayed_location.trim() {
+                    let (r1, c1, r2, c2) = d.location_rect(&self.wb.sheet(si).name)?;
+                    if (r1 != r2 && c1 != c2) || ((r2 - r1 + 1) * (c2 - c1 + 1)) as usize != d.edit.len() {
+                        return Err(tr("请为每条迷你图选择一格，排成一行或一列",
+                            "Select one cell per sparkline in a single row or column.").into());
+                    }
+                    if before.iter().any(|s| !selected(s)
+                        && (r1..=r2).contains(&s.r) && (c1..=c2).contains(&s.c))
+                    {
+                        return Err(tr("位置范围内已有其他迷你图", "Another sparkline occupies the location.").into());
+                    }
+                    Some((r1, c1, c1 == c2))
+                } else {
+                    None
+                };
                 let mut after = before.clone();
-                let mut count = 0;
+                let mut count = 0usize;
                 for item in after.iter_mut().filter(|s| selected(s)) {
+                    if let Some((r, c, vertical)) = destination {
+                        item.r = if vertical { r + count as u32 } else { r };
+                        item.c = if vertical { c } else { c + count as u32 };
+                    }
                     if d.kind != first.kind {
                         item.kind = d.kind;
                     }
@@ -302,12 +371,19 @@ impl SheetApp {
                     }
                     count += 1;
                 }
+                if destination.is_some() {
+                    after.sort_by_key(|s| (s.c, s.r));
+                }
                 if after != before {
                     self.commit_peer_eq_meta(
                         si,
                         "编辑迷你图",
                         sheetcore::sync::SheetMetaKind::Sparklines { before, after },
                     )?;
+                    if let Some((r, c, _)) = destination && !self.sel_blocked_at(r, c) {
+                        self.sel = (r, c);
+                        self.sel_end = (r, c);
+                    }
                 }
                 return Ok(count);
             }
@@ -329,26 +405,12 @@ impl SheetApp {
             }
             _ => None,
         };
-        let loc_txt = d.location.trim();
-        if loc_txt.is_empty() {
-            return Err("请填写位置范围（迷你图放在哪个单元格）".into());
-        }
-        let Some((loc_sheet, loc)) = sheetcore::sparkline::parse_ref(loc_txt) else {
-            return Err(format!("位置范围「{loc_txt}」看不懂"));
-        };
-        if let Some(n) = loc_sheet {
-            if n != own {
-                return Err("迷你图只能放在当前工作表上".into());
-            }
-        }
+        let loc = d.location_rect(&own)?;
         let loc_rows = loc.2 - loc.0 + 1;
         let loc_cols = loc.3 - loc.1 + 1;
         let n_loc = loc_rows * loc_cols;
         let src_rows = srect.2 - srect.0 + 1;
         let src_cols = srect.3 - srect.1 + 1;
-        if n_loc > 4096 {
-            return Err("位置范围太大（上限 4096 格）".into());
-        }
         // 数据区与位置怎么一一对应：单格 → 整段；多行单列 → 逐行；单行多列 → 逐列
         let mut plan: Vec<((u32, u32), (u32, u32, u32, u32))> = Vec::new();
         if n_loc == 1 {
@@ -361,7 +423,7 @@ impl SheetApp {
             for j in 0..loc_cols {
                 plan.push(((loc.0, loc.1 + j), (srect.0, srect.1 + j, srect.2, srect.1 + j)));
             }
-        } else if d.edit.len() > 1 {
+        } else if d.edit.len() > 1 && d.picked_source.is_none() && !d.picked_location {
             // 多格批量编辑且各迷你图源区域无法按单一矩形 1:1 重映射时：保留各条原数据范围，批量同步类型与样式属性
             let si = self.sheet_idx;
             let before_sparks = self
@@ -468,9 +530,58 @@ impl SheetApp {
 
     /// 「创建/编辑迷你图」对话框
     pub(super) fn spark_dialog(&mut self, ctx: &egui::Context) {
-        let Some(d0) = self.dialogs.cell_sheet.spark_dlg.clone() else { return };
+        let Some(mut d) = self.dialogs.cell_sheet.spark_dlg.take() else { return };
+        let origin = d.origin.get_or_insert_with(|| SheetEditTarget::current(self, self.sel));
+        if !origin.valid(self) || self.wb.sheet(origin.sheet).hidden
+            || (d.picking.is_none() && origin.sheet != self.sheet_idx)
+        {
+            self.chrome.dialog_modal = true;
+            self.clear_grid_press();
+            self.set_status_warn(tr("目标工作表已改变，请重新打开迷你图", "Destination changed. Reopen Sparklines."));
+            return;
+        }
+        if let Some(pick) = d.picking.take() {
+            let (title, hint, preview) = match d.active_field {
+                SparkField::Source => (
+                    tr("拾取数据范围", "Select Data Range"),
+                    tr("可跨表拖选数据。Enter 确认，Esc 取消。", "Select data on any sheet. Enter to accept, Esc to cancel."),
+                    self.dialog_range_preview(Some(origin.sheet), None),
+                ),
+                SparkField::Location => (
+                    tr("拾取位置范围", "Select Location Range"),
+                    tr("在原表选取放置位置。Enter 确认，Esc 取消。", "Select on the original sheet. Enter to accept, Esc to cancel."),
+                    if self.sheet_idx != origin.sheet {
+                        Err(tr("请返回原工作表选择位置", "Select a location on the original sheet"))
+                    } else {
+                        self.dialog_range_preview(Some(origin.sheet), Some((
+                            MAX_LOCATIONS, tr("位置最多 4096 格", "Select up to 4,096 locations"),
+                        )))
+                    },
+                ),
+            };
+            match self.update_dialog_range_pick(ctx, pick, origin, title, hint, preview) {
+                RangePickOutcome::Pending(pick) => d.picking = Some(pick),
+                RangePickOutcome::Accepted { address, source } => {
+                    d.msg.clear();
+                    match d.active_field {
+                        SparkField::Source => {
+                            d.source = address;
+                            d.picked_source = Some(source);
+                        }
+                        SparkField::Location => {
+                            d.location = address;
+                            d.picked_location = true;
+                        }
+                    }
+                }
+                RangePickOutcome::Cancelled => {}
+                RangePickOutcome::Invalidated => return,
+            }
+            self.dialogs.cell_sheet.spark_dlg = Some(d);
+            return;
+        }
         let en = crate::i18n::is_en();
-        let mut d = d0;
+        let mut pick_field = None;
         let mut open = true;
         let mut ok = false;
         let editing = !d.edit.is_empty();
@@ -495,20 +606,32 @@ impl SheetApp {
                     );
                     ui.add_space(4.0);
                     ui_kit::field(ui, if en { "Data Range" } else { "数据范围" }, |ui| {
-                        let resp = ui_kit::singleline_input(
-                            ui,
-                            &mut d.source,
-                            300.0,
-                            if en {
-                                "A1:E1 (or with sheet name: Sheet2!A1:E1)"
-                            } else {
-                                "A1:E1（可带表名：Sheet2!A1:E1）"
-                            },
+                        let (resp, pick) = ui_kit::range_input(
+                            ui, &mut d.source, tr("A1:E1 或 Sheet2!A1:E1", "A1:E1 or Sheet2!A1:E1"),
+                            tr("可切换工作表选择数据范围", "Select data on any sheet"),
                         );
-                        ui_kit::autofocus(ui, &resp);
+                        if resp.changed() {
+                            d.picked_source = None;
+                        }
+                        if pick {
+                            pick_field = Some(SparkField::Source);
+                        } else if matches!(d.active_field, SparkField::Source) {
+                            ui_kit::autofocus(ui, &resp);
+                        }
                     });
                     ui_kit::field(ui, if en { "Location Range" } else { "位置范围" }, |ui| {
-                        let _ = ui_kit::singleline_input(ui, &mut d.location, 300.0, "F1");
+                        let (resp, pick) = ui_kit::range_input(
+                            ui, &mut d.location, "F1",
+                            tr("在当前工作表选择放置位置", "Select a location on this sheet"),
+                        );
+                        if resp.changed() {
+                            d.picked_location = false;
+                        }
+                        if pick {
+                            pick_field = Some(SparkField::Location);
+                        } else if matches!(d.active_field, SparkField::Location) {
+                            ui_kit::autofocus(ui, &resp);
+                        }
                     });
                 });
 
@@ -697,7 +820,12 @@ impl SheetApp {
                     open = false;
                 }
             });
-        if ok {
+        if let Some(field) = pick_field {
+            d.active_field = field;
+            d.picking = Some(self.begin_dialog_range_pick());
+            self.dialogs.cell_sheet.spark_dlg = Some(d);
+            ctx.request_repaint();
+        } else if ok {
             match self.spark_commit(&d) {
                 Ok(_) => {
                     eprintln!(

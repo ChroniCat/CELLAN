@@ -3722,8 +3722,10 @@ impl SheetApp {
         let mut needs_rebuild = false;
         let mut reanalyze_range = false;
         let en = is_en();
-        let wiz_w = if en { 940.0_f32 } else { 880.0_f32 };
-        let wiz_h = if en { 616.0_f32 } else { 568.0_f32 };
+        // Logical points. Leave room for both rows of themes and the sizing
+        // presets, including the longer English checkboxes and chips.
+        let wiz_w = if en { 1040.0_f32 } else { 960.0_f32 };
+        let wiz_h = if en { 672.0_f32 } else { 640.0_f32 };
 
         ui_kit::window(ctx, pick("新建智能图表", "Smart Chart Studio"), wiz_w)
             .collapsible(false)
@@ -3832,30 +3834,22 @@ impl SheetApp {
                         });
                     });
 
-                // 固定底栏留空（ui_kit::footer 占 10 + 12 留白 + 32 按钮高度 + 2pt 缓冲），
-                // 确保「插入图表 / 取消」在任意屏高或缩放下始终直接可见，无需先向下滚动。
-                const FOOTER_RESERVE: f32 = 56.0;
-                let body_w = ui.available_width().max(180.0);
-                let body_h =
-                    (ui.available_height() - ui.spacing().item_spacing.y - FOOTER_RESERVE).max(80.0);
-                let right_controls_est = if en { 256.0_f32 } else { 216.0_f32 };
-                let preview_h = (body_h - right_controls_est).clamp(180.0, 260.0);
-                let left_scroll_h = (body_h - 34.0).clamp(120.0, 560.0);
+                let body_h = (ui_kit::body_height_above_footer(ui) - 2.0).max(80.0);
                 let min_columns_w = if en { 700.0_f32 } else { 660.0_f32 };
 
                 ui.scope(|ui| {
                     let body_widgets = ui.visuals().widgets.clone();
                     ui_kit::style_list_scrollbar(ui);
-                    egui::ScrollArea::both()
+                    let _body = egui::ScrollArea::both()
                         .id_salt("chart_wiz_body")
-                        .max_width(body_w)
                         .max_height(body_h)
                         .min_scrolled_height(0.0)
                         .auto_shrink([false, true])
                         .show(ui, |ui| {
                             ui.visuals_mut().widgets = body_widgets;
-                            // 极窄窗口下保留双栏可读宽度并在主体内横向滚动，防止撑破屏幕宽度
-                            ui.set_width(body_w.max(min_columns_w));
+                            // Use the viewport *after* the scrollbar gutter is deducted.
+                            // A genuinely narrow viewport still scrolls across both columns.
+                            ui.set_width((ui.available_width() - 1.0).max(min_columns_w));
                             ui.columns(2, |cols| {
                                 // 左侧：智能推荐 + 22 种分类图型库
                                 cols[0].vertical(|ui| {
@@ -3867,10 +3861,11 @@ impl SheetApp {
                                     ui.scope(|ui| {
                                         let base_widgets = ui.visuals().widgets.clone();
                                         ui_kit::style_list_scrollbar(ui);
+                                        let left_scroll_h = (ui.available_height() - 2.0).max(80.0);
                                         egui::ScrollArea::vertical()
                                             .id_salt("chart_wiz_left")
                                             .max_height(left_scroll_h)
-                                            .auto_shrink([false, false])
+                                            .auto_shrink([false, true])
                                             .show(ui, |ui| {
                                                 ui.visuals_mut().widgets = base_widgets;
                                                 for rec in &w.recs {
@@ -3966,8 +3961,15 @@ impl SheetApp {
 
                                 // 右侧：大尺寸实时交互预览 + 4×2 主题色板 + 标题/增强选项
                                 cols[1].vertical(|ui| {
-                                    ui.spacing_mut().item_spacing.y = 6.0;
+                                    let compact = ui.available_height() < 460.0;
+                                    let section_gap = if compact { 0.0 } else { 4.0 };
+                                    ui.spacing_mut().item_spacing.y = if compact { 3.0 } else { 6.0 };
                                     let avail_w = ui.available_width().max(180.0);
+                                    // Keep axis labels legible on short screens. Prefer
+                                    // tighter gaps, then scroll if the controls must wrap.
+                                    let controls_h = if compact { 222.0 } else { 254.0 };
+                                    let wrap_h = if en && avail_w < 480.0 { 48.0 } else { 0.0 };
+                                    let preview_h = (ui.available_height() - controls_h - wrap_h).clamp(184.0, 280.0);
                                     let (prev_outer, prev_resp) = ui.allocate_exact_size(
                                         Vec2::new(avail_w, preview_h),
                                         Sense::hover(),
@@ -3998,9 +4000,9 @@ impl SheetApp {
                                         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
                                     }
 
-                                    ui.add_space(4.0);
+                                    ui.add_space(section_gap);
                                     ui_kit::dialog_section_title(ui, pick("出版配色主题", "Chart Themes"));
-                                    let swatch_gap = 6.0_f32;
+                                    let swatch_gap = if compact { 4.0_f32 } else { 6.0 };
                                     let swatch_cols: usize = if avail_w >= if en { 420.0 } else { 360.0 } {
                                         4
                                     } else if avail_w >= 260.0 {
@@ -4073,9 +4075,9 @@ impl SheetApp {
                                         }
                                     });
 
-                                    ui.add_space(4.0);
+                                    ui.add_space(section_gap);
                                     ui_kit::dialog_card_frame(pal)
-                                        .inner_margin(egui::Margin::symmetric(10, 7))
+                                        .inner_margin(egui::Margin::symmetric(10, if compact { 4 } else { 7 }))
                                         .show(ui, |ui| {
                                             ui.set_width(ui.available_width());
                                             let input_w = (ui.available_width()
@@ -4110,7 +4112,7 @@ impl SheetApp {
                                                     }
                                                     ui.end_row();
                                                 });
-                                            ui.add_space(4.0);
+                                            ui.add_space(section_gap);
                                             ui.horizontal_wrapped(|ui| {
                                                 ui.spacing_mut().item_spacing = Vec2::new(10.0, 5.0);
                                                 if ui_kit::checkbox(
@@ -4150,7 +4152,7 @@ impl SheetApp {
                                                     needs_rebuild = true;
                                                 }
                                             });
-                                            ui.add_space(4.0);
+                                            ui.add_space(section_gap);
                                             ui.horizontal_wrapped(|ui| {
                                                 ui.label(
                                                     egui::RichText::new(pick("尺寸模式：", "Sizing:"))
@@ -4186,6 +4188,11 @@ impl SheetApp {
                             });
                             ui_kit::scroll_to_focused_control(ui);
                         });
+                    #[cfg(test)]
+                    ctx.data_mut(|d| d.insert_temp(
+                        egui::Id::new("chart_wizard_extents"),
+                        (_body.content_size, _body.inner_rect.size()),
+                    ));
                 });
 
                 let summary_text = if en {
@@ -9782,6 +9789,8 @@ mod tests {
                 (1920.0_f32, 1080.0_f32, 1.0_f32, true),
                 (1280.0, 800.0, 1.0, true),
                 (1280.0, 720.0, 1.25, true),
+                (1280.0, 720.0, 1.5, true),
+                (1092.0, 614.0, 1.0, true),
                 (1024.0, 600.0, 1.0, false),
                 (760.0, 420.0, 1.5, false),
                 (560.0, 480.0, 1.0, false),
@@ -9835,6 +9844,16 @@ mod tests {
                 );
 
                 if expect_full_unscrolled {
+                    let (content, viewport) = ctx.data(|d| {
+                        d.get_temp::<(Vec2, Vec2)>(egui::Id::new("chart_wizard_extents")).unwrap()
+                    });
+                    assert!(
+                        content.x <= viewport.x && content.y <= viewport.y,
+                        "{lang:?} {width}x{height}@{scale}: wizard body {content:?} exceeds {viewport:?}"
+                    );
+                    let last = crate::i18n::pick("贴合单元格", "Fit to Cells");
+                    let preset = find_visible_text(&out, last).expect("last sizing preset must be visible");
+                    assert!(dlg_rect.contains_rect(preset) && preset.bottom() < ok_rect.top());
                     // 常规屏下一屏直接可见全部 8 套配色（4×2 两行）以及底部选项复选框
                     let mut theme_ys: Vec<f32> = Vec::new();
                     for &tid in ChartThemeId::all() {

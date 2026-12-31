@@ -55,13 +55,17 @@ impl Window {
     }
 
     fn frame(&mut self, events: Vec<Event>) -> egui::FullOutput {
-        self.time += 0.04;
         let modifiers = events.iter().find_map(|event| match event {
-            Event::Key { modifiers, .. } => Some(*modifiers),
+            Event::Key { modifiers, .. } | Event::PointerButton { modifiers, .. } => Some(*modifiers),
             _ => None,
         }).unwrap_or_default();
+        self.frame_with_files(events, modifiers, vec![])
+    }
+
+    fn frame_with_files(&mut self, events: Vec<Event>, modifiers: Modifiers, dropped_files: Vec<egui::DroppedFile>) -> egui::FullOutput {
+        self.time += 0.04;
         let input = egui::RawInput {
-            events, modifiers, time: Some(self.time),
+            events, modifiers, dropped_files, time: Some(self.time),
             screen_rect: Some(Rect::from_min_size(Pos2::ZERO, egui::vec2(1900.0, 980.0))),
             ..Default::default()
         };
@@ -101,6 +105,11 @@ impl Window {
     }
 
     fn click_label(&mut self, label: &str) {
+        let pos = self.label_position(label);
+        self.click(pos, PointerButton::Primary);
+    }
+
+    fn label_position(&mut self, label: &str) -> Pos2 {
         fn rendered(shape: &Shape, label: &str) -> Option<Pos2> {
             match shape {
                 Shape::Text(t) if t.galley.text() == label => {
@@ -112,7 +121,7 @@ impl Window {
         }
         self.settle();
         let out = self.frame(vec![]);
-        let pos = out.platform_output.accesskit_update.as_ref().and_then(|tree| {
+        out.platform_output.accesskit_update.as_ref().and_then(|tree| {
             tree.nodes.iter().find_map(|(_, node)| {
                 if node.label() != Some(label) {
                     return None;
@@ -121,8 +130,7 @@ impl Window {
                 Some(egui::pos2((b.x0 + b.x1) as f32 * 0.5, (b.y0 + b.y1) as f32 * 0.5))
             })
         }).or_else(|| out.shapes.iter().find_map(|s| rendered(&s.shape, label)))
-            .unwrap_or_else(|| panic!("missing control: {label}"));
-        self.click(pos, PointerButton::Primary);
+            .unwrap_or_else(|| panic!("missing control: {label}"))
     }
 
     fn ctrl_s_and_reopen(&mut self, path: &Path) -> Workbook {
@@ -3764,3 +3772,6 @@ mod m5p2d_shape_drag;
 
 #[cfg(test)]
 mod m5p2d_trace_popup;
+
+#[cfg(test)]
+mod sheet_link_picker;
