@@ -10137,7 +10137,7 @@ impl Net {
     }
 
     pub fn is_live(&self) -> bool {
-        self.hosting || self.connected.load(Ordering::SeqCst)
+        self.alive.load(Ordering::SeqCst) && (self.hosting || self.connected.load(Ordering::SeqCst))
     }
 
     /// 供 `CollabOutbox` 绑定分片的会话级唯一标识：宿主绑定 `(handle_id, session_id)`，
@@ -14061,6 +14061,7 @@ impl Net {
         if !self.alive.swap(false, Ordering::SeqCst) {
             return;
         }
+        self.connected.store(false, Ordering::SeqCst);
         signal_stop(&self.stop_signal);
         if let Ok(mut guard) = self.wake_ctx.lock() {
             guard.ctx = None;
