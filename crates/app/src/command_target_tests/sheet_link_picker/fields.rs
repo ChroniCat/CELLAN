@@ -65,7 +65,7 @@ fn picking_ignores_auto_repeat_and_invalidates_a_renamed_source_before_return() 
         w.click(w.cell(1, 2), PointerButton::Primary);
         w.frame(vec![event(true, false)]);
         if key == Key::Enter {
-            w.app.wb.sheet_mut(1).name = "New name".into();
+            w.app.wb.fixture_sheet_mut(1).name = "New name".into();
         }
         w.settle();
         w.frame(vec![event(true, true)]);
@@ -88,7 +88,7 @@ fn compact_chart_wizard_accepts_a_reverse_drag_with_the_done_button() {
     w.viewport = egui::vec2(1092.0, 614.0);
     for r in 0..5 {
         for c in 0..3 {
-            w.app.wb.sheet_mut(0).set(r, c, number(f64::from(10 * r + c + 1)));
+            w.app.wb.fixture_sheet_mut(0).set(r, c, number(f64::from(10 * r + c + 1)));
         }
     }
     w.app.sel = (0, 0);
@@ -114,7 +114,7 @@ fn switching_workbooks_restores_the_view_and_drops_the_chart_wizard() {
     let env = TestEnv::new("pick-wizard-switch");
     let mut w = window(&env);
     // The wizard requires a data region. Keep E4 as the active cell.
-    w.app.wb.sheet_mut(0).set(4, 4, number(101.0));
+    w.app.wb.fixture_sheet_mut(0).set(4, 4, number(101.0));
     w.app.sel_end = (4, 4);
     assert_eq!(w.app.sel_rect(), (3, 4, 4, 4));
     w.app.ribbon_action("ChartWizard", &w.ctx);

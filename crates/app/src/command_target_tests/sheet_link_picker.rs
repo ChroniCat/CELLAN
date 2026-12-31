@@ -1,5 +1,6 @@
 use super::*;
 use crate::i18n::pick as tr;
+use crate::test_env::FixtureSheets;
 use sheetcore::external::Kind;
 
 mod fields;
@@ -13,7 +14,7 @@ fn window(env: &TestEnv) -> Window {
     sales.set(0, 0, number(11.0));
     sales.set(1, 2, number(23.0));
     w.app.wb.sheets.push(sales);
-    w.app.wb.sheet_mut(0).set(3, 4, number(99.0));
+    w.app.wb.fixture_sheet_mut(0).set(3, 4, number(99.0));
     let path = env.path("link.xlsx");
     xlsx::save_atomic(&path, &w.app.wb).unwrap();
     w.app.wb = xlsx::load(&path).unwrap();
@@ -134,7 +135,7 @@ fn done_rejects_replaced_source_and_invalid_destination() {
     w.app.wb.sheets[1] = Sheet::new(SALES);
     w.click_label(tr("确定", "OK"));
     untouched(&w);
-    w.app.wb.sheet_mut(1).set(1, 2, number(42.0));
+    w.app.wb.fixture_sheet_mut(1).set(1, 2, number(42.0));
     pick(&mut w);
     w.click(w.cell(1, 2), PointerButton::Primary);
     w.app.wb.sheets[0].hidden = true;
@@ -226,11 +227,11 @@ fn protection_and_document_change_never_retarget_a_pending_pick() {
     w.click(w.cell(0, 0), PointerButton::Primary);
     press(&mut w, Key::Enter);
     assert_eq!(draft(&w), "'Q1 O''Brien'!A1");
-    w.app.wb.sheet_mut(0).protection = Some(Default::default());
+    w.app.wb.fixture_sheet_mut(0).protection = Some(Default::default());
     w.click_label(tr("确定", "OK"));
     w.app.finish_csv_probe();
     untouched(&w);
-    w.app.wb.sheet_mut(0).protection = None;
+    w.app.wb.fixture_sheet_mut(0).protection = None;
     w.app.ribbon_action("LinkSheet", &w.ctx);
     pick(&mut w);
     let old = w.app.doc_uid;
@@ -324,7 +325,7 @@ fn sparkline_moving_a_group_keeps_reverse_references_and_individual_styles() {
     let env = TestEnv::new("spark-pick-move");
     let mut w = window(&env);
     for r in 0..2 {
-        w.app.wb.sheet_mut(0).sparklines.push(sheetcore::sparkline::Sparkline {
+        w.app.wb.fixture_sheet_mut(0).sparklines.push(sheetcore::sparkline::Sparkline {
             r, c: 3, rect: (1 - r, 0, 1 - r, 2), high: r == 1, color: [10, 20, r as u8],
             ..Default::default()
         });
