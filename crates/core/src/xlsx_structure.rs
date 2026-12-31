@@ -717,7 +717,7 @@ pub(super) fn prepare_base(base: &Path, output: &Path, wb: &Workbook) -> Result<
         tag.push_attribute((rid_attr_name.as_str(), rid.as_str()));
         manifest.push(tag.into_owned());
         added_rels.push(crate::package_rels::Rel::new(rid, format!("{rels_ns}/worksheet"), part.trim_start_matches("xl/")));
-        added.push(part);
+        added.push((part, index));
     }
 
     let mut writer = Writer::new(Vec::new());
@@ -797,7 +797,7 @@ pub(super) fn prepare_base(base: &Path, output: &Path, wb: &Workbook) -> Result<
         types_stripped
     } else {
         let types_text = crate::xlsx::patch_xml_text(&types_stripped, "[Content_Types].xml")?;
-        let new_parts = added.iter().map(|part| (part.as_str(), WORKSHEET));
+        let new_parts = added.iter().map(|(part, _)| (part.as_str(), WORKSHEET));
         crate::fixups::append_content_types(&types_text, None, new_parts)?.map(String::into_bytes)
             .unwrap_or(types_stripped)
     };
@@ -841,10 +841,15 @@ pub(super) fn prepare_base(base: &Path, output: &Path, wb: &Workbook) -> Result<
             out.raw_copy_file(zip.by_index_raw(i)?)?;
         }
     }
-    for part in added {
+    for (part, index) in added {
         prepared.modified_parts.insert(part.clone());
         out.start_file(&part, crate::patch::zip_options_for_part(&part, Some(2)))?;
-        out.write_all(b"<?xml version=\"1.0\" encoding=\"UTF-8\"?><worksheet xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\"><sheetData/></worksheet>")?;
+        out.write_all(b"<?xml version=\"1.0\" encoding=\"UTF-8\"?><worksheet xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\">")?;
+        if let Some((format, columns)) = super::fresh::shape_grid(&wb.sheets[index]) {
+            out.write_all(format.as_bytes())?;
+            out.write_all(columns.as_bytes())?;
+        }
+        out.write_all(b"<sheetData/></worksheet>")?;
     }
     out.finish()?;
     Ok(prepared)

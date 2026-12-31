@@ -401,6 +401,12 @@ pub(super) fn update_dimension_in_header(
     out
 }
 
+// Shapes and text boxes store their two handles as cell addresses plus
+// offsets. A different row grid on first save changes their size and position.
+pub(super) fn shape_grid(sheet: &Sheet) -> Option<(String, String)> {
+    (!sheet.textboxes.is_empty()).then(|| sheet_format_pr_and_init_cols(sheet, false))
+}
+
 fn sheet_format_pr_and_init_cols(sheet: &Sheet, include_outline_levels: bool) -> (String, String) {
     use std::fmt::Write as _;
     let mut fmt_pr = String::from("<sheetFormatPr");
@@ -409,6 +415,7 @@ fn sheet_format_pr_and_init_cols(sheet: &Sheet, include_outline_levels: bool) ->
         fmt_pr.push_str(" defaultRowHeight=\"15\" zeroHeight=\"1\"");
     } else if (default_height - crate::layout::DEFAULT_ROW_H).abs() > 0.01
         || (default_height - sheet.rows.default_size()).abs() > 0.01
+        || !sheet.textboxes.is_empty()
     {
         let _ = write!(
             fmt_pr,
@@ -11774,3 +11781,7 @@ mod tests {
         assert!(declare_sst(&mut invalid, TYPES).is_err());
     }
 }
+
+#[cfg(test)]
+#[path = "xlsx_fresh/m5p2c_grid.rs"]
+mod m5p2c_grid;

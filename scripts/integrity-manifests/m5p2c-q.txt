@@ -42,3 +42,6 @@ core-lib print::m5p2c_q::m5p2c_q_1265_opaque_floating_image_paints_after_grid_te
 core-lib print::m5p2c_q::m5p2c_q_1270_rotated_chart_shapes_keep_outline_and_label_angle
 core-lib print::m5p2c_q::m5p2c_q_1273_sparkline_zero_gap_connect_keep_points_inside_row
 core-lib textbox::m5p2c_q::m5p2c_q_1293_imported_group_flips_compose_down_to_label_positions
+core-lib xlsx::fresh::m5p2c_grid::m5p2c_1455_drawing_bounds_and_cell_anchors_survive_fresh_and_delta_saves
+core-lib xlsx::fresh::m5p2c_grid::m5p2c_1455_new_shape_tab_keeps_width_height_and_untouched_neighbors
+core-lib xlsx::fresh::m5p2c_grid::m5p2c_1455_rotated_photo_and_textbox_share_one_grid
