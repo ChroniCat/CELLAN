@@ -758,6 +758,7 @@ pub struct PivotTableOptions {
     pub show_tooltips: bool,
     pub show_drill: bool,
     pub show_headers: bool,
+    pub show_drop_downs: bool,
     pub classic_layout: bool,
     pub show_empty_rows: bool,
     pub show_empty_cols: bool,
@@ -839,6 +840,7 @@ impl Default for PivotTableOptions {
             show_tooltips: true,
             show_drill: true,
             show_headers: true,
+            show_drop_downs: true,
             classic_layout: false,
             show_empty_rows: false,
             show_empty_cols: false,
@@ -6135,21 +6137,32 @@ fn collect_distinct_field_summary_raw(
     let items = col_acc.direct;
     let n_items = items.len();
 
-    // Only compute zh-CN sort keys for non-numeric/non-date items, batched into one flat arena
-    // using the pure-ASCII fast path + parallel data pool.
+    // Only compute zh-CN sort keys for non-numeric/non-date/non-bucket items, batched into one flat
+    // arena using the pure-ASCII fast path + parallel data pool.
     let mut text_labels: Vec<&str> = Vec::with_capacity(n_items);
-    let mut item_meta: Vec<(u8, Option<f64>, u32)> = Vec::with_capacity(n_items);
+    let mut item_meta: Vec<(u8, Option<f64>, u8, Option<(u8, f64)>, u32)> =
+        Vec::with_capacity(n_items);
     for (serial, it) in &items {
         let cls = member_class(&it.key);
         let num = member_number(&it.key);
-        let sk_slot = if serial.is_none() && num.is_none() {
+        let date_lim = if serial.is_none() && num.is_none() {
+            crate::pivot::date_limit_rank(&it.key)
+        } else {
+            1
+        };
+        let bucket = if serial.is_none() && num.is_none() {
+            crate::pivot::bucket_sort_key(&it.key)
+        } else {
+            None
+        };
+        let sk_slot = if serial.is_none() && num.is_none() && bucket.is_none() {
             let slot = text_labels.len() as u32;
             text_labels.push(it.label.as_str());
             slot
         } else {
             u32::MAX
         };
-        item_meta.push((cls, num, sk_slot));
+        item_meta.push((cls, num, date_lim, bucket, sk_slot));
     }
 
     let (key_arena, key_spans) = crate::collate::build_sort_key_arena_from_strs(&text_labels);
@@ -6159,7 +6172,7 @@ fn collect_distinct_field_summary_raw(
     // Compact Copy entry: `(prefix_or_bits, item_idx)` for fast parallel sorting.
     let mut order: Vec<(u64, u32)> = (0..n_items)
         .map(|i| {
-            let sk_slot = item_meta[i].2;
+            let sk_slot = item_meta[i].4;
             let pref = if sk_slot != u32::MAX {
                 let (off, len) = ks[sk_slot as usize];
                 prefix_u64(&ka[off as usize..(off + len) as usize])
@@ -6180,35 +6193,45 @@ fn collect_distinct_field_summary_raw(
                 .total_cmp(&sb)
                 .then_with(|| items_ref[ia].1.key.cmp(&items_ref[ib].1.key)),
             _ => {
-                let (ca, na, ska) = meta_ref[ia];
-                let (cb, nb, skb) = meta_ref[ib];
+                let (ca, na, dla, ba, ska) = meta_ref[ia];
+                let (cb, nb, dlb, bb, skb) = meta_ref[ib];
                 ca.cmp(&cb).then_with(|| match (na, nb) {
                     (Some(x), Some(y)) => x.total_cmp(&y),
-                    _ => {
-                        let cmp_sk = if ska != u32::MAX && skb != u32::MAX {
-                            a.0.cmp(&b.0).then_with(|| {
-                                let (oa, la) = ks[ska as usize];
-                                let (ob, lb) = ks[skb as usize];
-                                ka[oa as usize..(oa + la) as usize]
-                                    .cmp(&ka[ob as usize..(ob + lb) as usize])
-                            })
-                        } else {
-                            let sa_bytes: &[u8] = if ska != u32::MAX {
-                                let (oa, la) = ks[ska as usize];
-                                &ka[oa as usize..(oa + la) as usize]
+                    (Some(_), None) => std::cmp::Ordering::Less,
+                    (None, Some(_)) => std::cmp::Ordering::Greater,
+                    (None, None) => dla.cmp(&dlb).then_with(|| match (ba, bb) {
+                        (Some((ga, xa)), Some((gb, xb))) => ga
+                            .cmp(&gb)
+                            .then_with(|| xa.total_cmp(&xb))
+                            .then_with(|| items_ref[ia].1.key.cmp(&items_ref[ib].1.key)),
+                        (Some(_), None) => std::cmp::Ordering::Less,
+                        (None, Some(_)) => std::cmp::Ordering::Greater,
+                        (None, None) => {
+                            let cmp_sk = if ska != u32::MAX && skb != u32::MAX {
+                                a.0.cmp(&b.0).then_with(|| {
+                                    let (oa, la) = ks[ska as usize];
+                                    let (ob, lb) = ks[skb as usize];
+                                    ka[oa as usize..(oa + la) as usize]
+                                        .cmp(&ka[ob as usize..(ob + lb) as usize])
+                                })
                             } else {
-                                &[]
+                                let sa_bytes: &[u8] = if ska != u32::MAX {
+                                    let (oa, la) = ks[ska as usize];
+                                    &ka[oa as usize..(oa + la) as usize]
+                                } else {
+                                    &[]
+                                };
+                                let sb_bytes: &[u8] = if skb != u32::MAX {
+                                    let (ob, lb) = ks[skb as usize];
+                                    &ka[ob as usize..(ob + lb) as usize]
+                                } else {
+                                    &[]
+                                };
+                                sa_bytes.cmp(sb_bytes)
                             };
-                            let sb_bytes: &[u8] = if skb != u32::MAX {
-                                let (ob, lb) = ks[skb as usize];
-                                &ka[ob as usize..(ob + lb) as usize]
-                            } else {
-                                &[]
-                            };
-                            sa_bytes.cmp(sb_bytes)
-                        };
-                        cmp_sk.then_with(|| items_ref[ia].1.key.cmp(&items_ref[ib].1.key))
-                    }
+                            cmp_sk.then_with(|| items_ref[ia].1.key.cmp(&items_ref[ib].1.key))
+                        }
+                    }),
                 })
             }
         }
@@ -14009,6 +14032,9 @@ fn try_compute_table_with_preagg(
     if !opts.show_drill {
         meta.collapse_buttons.clear();
     }
+    if !opts.show_drop_downs {
+        meta.filter_buttons.clear();
+    }
 
     // 11. 空单元格与错误值替换（含回退路径计算项行）
     if !opts.empty_cell_text.is_empty() || opts.error_cell_text.is_some() {
@@ -15012,17 +15038,29 @@ fn apply_rich_show_as(
                         | (_, Value::Error(e), _)
                         | (_, _, Value::Error(e)) => Value::Error(*e),
                         (Value::Number(g), Value::Number(rs), Value::Number(ct)) => {
-                            let den = *rs * *ct;
-                            if den == 0.0 {
+                            if !g.is_finite() || !rs.is_finite() || !ct.is_finite() {
+                                Value::Error(ErrKind::Num)
+                            } else if *rs == 0.0 || *ct == 0.0 {
                                 Value::Error(ErrKind::Div0)
+                            } else if v == 0.0 || *g == 0.0 {
+                                Value::Number(0.0)
                             } else {
-                                let q = (v * *g) / den;
-                                if q.is_finite() {
-                                    finite_or_num(q)
-                                } else if *rs != 0.0 && *ct != 0.0 {
-                                    finite_or_num((v / *rs) * (*g / *ct))
+                                let num = v * *g;
+                                let den = *rs * *ct;
+                                if num.is_normal() && den.is_normal() {
+                                    finite_or_num(num / den)
                                 } else {
-                                    Value::Error(ErrKind::Num)
+                                    let q1 = (v / *rs) * (*g / *ct);
+                                    if q1.is_finite() && q1 != 0.0 {
+                                        finite_or_num(q1)
+                                    } else {
+                                        let q2 = (v / *ct) * (*g / *rs);
+                                        if q2.is_finite() {
+                                            finite_or_num(q2)
+                                        } else {
+                                            finite_or_num(q1)
+                                        }
+                                    }
                                 }
                             }
                         }

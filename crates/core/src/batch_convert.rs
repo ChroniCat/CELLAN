@@ -1424,7 +1424,7 @@ fn export_single_csv(
 /// - F: `耗时(ms)`
 /// - G: `说明/错误原因`
 pub fn build_report_sheet(result: &BatchResult) -> (Sheet, StyleTable) {
-    let mut styles = StyleTable::default();
+    let mut styles = StyleTable::new();
     let mut header_border = [Border::default(); 4];
     header_border[BorderSide::Bottom.idx()] = Border {
         style: Border::from_ooxml_name("thin"),

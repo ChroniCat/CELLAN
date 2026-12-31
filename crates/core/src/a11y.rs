@@ -73,17 +73,31 @@ pub fn scan(wb: &Workbook) -> Vec<Issue> {
                 ),
             });
         }
-        // 表头：有筛选/表格就用它们的表头行与列范围，否则用已用区域的左上角那一行
-        let header_span: Option<(u32, u32, u32)> = sh
-            .filter
-            .as_ref()
-            .map(|f| (f.range.0, f.range.1, f.range.3))
-            .or_else(|| sh.tables.first().map(|t| (t.range.0, t.range.1, t.range.3)))
-            .or_else(|| sh.used_bounds().map(|(r1, c1, _, c2)| (r1, c1, c2)));
-        let header_row = header_span.map(|(r, _, _)| r);
-        if let Some((hr, hc1, hc2)) = header_span {
-            for c in hc1..=hc2.min(hc1 + 200) {
-                if sh.value(hr, c).is_empty() {
+        // 表头：检查筛选区域与所有启用表头行的表格，按位置去重且不截断列数；
+        // 仅当工作表既无筛选也无表格时，才回退到已用区域首行。
+        let mut header_spans: Vec<(u32, u32, u32)> = Vec::new();
+        if let Some(f) = &sh.filter {
+            header_spans.push((f.range.0, f.range.1, f.range.3));
+        }
+        for t in &sh.tables {
+            if t.header_row {
+                header_spans.push((t.range.0, t.range.1, t.range.3));
+            }
+        }
+        if sh.filter.is_none()
+            && sh.tables.is_empty()
+            && let Some((r1, c1, _, c2)) = sh.used_bounds()
+        {
+            header_spans.push((r1, c1, c2));
+        }
+        let default_header_row = header_spans.first().map(|&(r, _, _)| r);
+        let mut seen_empty_headers = std::collections::HashSet::new();
+        for &(hr, hc1, hc2) in &header_spans {
+            if hc1 > hc2 {
+                continue;
+            }
+            for c in hc1..=hc2 {
+                if sh.value(hr, c).is_empty() && seen_empty_headers.insert((hr, c)) {
                     out.push(Issue {
                         sheet: si,
                         sheet_name: sh.name.clone(),
@@ -125,7 +139,19 @@ pub fn scan(wb: &Workbook) -> Vec<Issue> {
         }
         // 迷你图：表头行同一列要有文字
         for sp in &sh.sparklines {
-            let hr = header_row.unwrap_or(0);
+            let hr = sh
+                .tables
+                .iter()
+                .find(|t| {
+                    t.header_row
+                        && sp.r >= t.range.0
+                        && sp.r <= t.range.2
+                        && sp.c >= t.range.1
+                        && sp.c <= t.range.3
+                })
+                .map(|t| t.range.0)
+                .or(default_header_row)
+                .unwrap_or(0);
             if hr != sp.r && sh.value(hr, sp.c).is_empty() {
                 out.push(Issue {
                     sheet: si,

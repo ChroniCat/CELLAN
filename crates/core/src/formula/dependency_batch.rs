@@ -1736,6 +1736,19 @@ fn dirty_batch_has_parallel_work(wb: &Workbook, keys: &[CellKey]) -> bool {
     false
 }
 
+#[inline]
+fn publish_progress_value(done: Option<&AtomicUsize>, value: usize) {
+    if let Some(d) = done {
+        d.fetch_max(value, Ordering::Relaxed);
+    }
+}
+
+#[inline]
+fn publish_progress(completed_total: &AtomicUsize, done: Option<&AtomicUsize>, delta: usize) {
+    let next = completed_total.fetch_add(delta, Ordering::Relaxed) + delta;
+    publish_progress_value(done, next);
+}
+
 fn evaluate_with_workers<'a>(
     wb: &'a Workbook,
     keys: &[CellKey],
@@ -1799,6 +1812,9 @@ fn evaluate_with_workers<'a>(
     let pvals = ParallelValues::new(keys, &states, &slots, &sheet_ranges);
 
     let initial_completed = n_real - pending;
+    if let Some(d) = done {
+        d.store(initial_completed, Ordering::Relaxed);
+    }
     let completed_total = AtomicUsize::new(initial_completed);
     let waiting_workers = AtomicUsize::new(0);
     let queue_mu = Mutex::new(DagQueue {
@@ -1850,10 +1866,7 @@ fn evaluate_with_workers<'a>(
                 s
             } else {
                 if local_done > 0 {
-                    let prev = completed_total.fetch_add(local_done, Ordering::Relaxed);
-                    if let Some(d) = done {
-                        d.store(prev + local_done, Ordering::Relaxed);
-                    }
+                    publish_progress(&completed_total, done, local_done);
                     local_done = 0;
                 }
                 let mut q = queue_mu.lock().unwrap_or_else(|e| e.into_inner());
@@ -2029,10 +2042,7 @@ fn evaluate_with_workers<'a>(
             states[slot].store(2, Ordering::Release);
             local_done += 1;
             if local_done >= 64 {
-                let prev = completed_total.fetch_add(local_done, Ordering::Relaxed);
-                if let Some(d) = done {
-                    d.store(prev + local_done, Ordering::Relaxed);
-                }
+                publish_progress(&completed_total, done, local_done);
                 local_done = 0;
             }
 
@@ -2117,9 +2127,7 @@ fn evaluate_with_workers<'a>(
     }
 
     let completed = completed_total.load(Ordering::Relaxed);
-    if let Some(d) = done {
-        d.store(completed, Ordering::Relaxed);
-    }
+    publish_progress_value(done, completed);
     if completed == initial_completed || cancelled(cancel) {
         return initial;
     }
@@ -3176,5 +3184,210 @@ mod tests {
                 "worker must observe propagated ctx.now_snapshot={sentinel} at row {r}"
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod m5p3a_tests {
+    use super::*;
+    use crate::formula::set_formula;
+    use crate::{Cell, Value};
+
+    fn build_parallel_sheet(cols: u32, rows: u32) -> (Workbook, Vec<CellKey>) {
+        let mut wb = Workbook::new_blank();
+        let mut keys = Vec::with_capacity((cols * rows) as usize);
+        {
+            let sh = wb.sheet_mut(0);
+            for r in 0..rows {
+                sh.set(
+                    r,
+                    0,
+                    Cell {
+                        value: Value::Number((r + 1) as f64),
+                        formula: None,
+                    },
+                );
+            }
+            for c in 1..=cols {
+                let col_lbl = crate::model::col_label(c);
+                for r in 0..rows {
+                    let fx = if r == 0 {
+                        format!("=A1+{c}")
+                    } else {
+                        format!("={col_lbl}{r}+A{}", r + 1)
+                    };
+                    set_formula(sh, r, c, &fx, FValue::Empty);
+                    keys.push((0, r, c));
+                }
+            }
+        }
+        keys.sort_unstable();
+        (wb, keys)
+    }
+
+    // #149: parallel recalc progress publication must never overwrite `done` backwards within a stage
+    #[test]
+    fn m5p3a_149_parallel_progress_publication_never_regresses() {
+        // 1. Code-path monotonicity check: workers inside `evaluate_with_workers` must not
+        //    publish progress with plain non-monotonic `d.store(...)` / `done.store(...)`.
+        let src = include_str!("dependency_batch.rs");
+        let prod = src
+            .split("mod tests {")
+            .next()
+            .expect("production source before tests");
+        let eval_fn = prod
+            .split("fn evaluate_with_workers")
+            .nth(1)
+            .expect("evaluate_with_workers body");
+        let worker_closure = eval_fn
+            .split("pool::run_parallel(")
+            .nth(1)
+            .and_then(|rest| rest.split("let (w_cells, w_heads, w_hits)").next())
+            .expect("pool::run_parallel worker closure");
+        assert!(
+            !worker_closure.contains("d.store(") && !worker_closure.contains("done.store("),
+            "parallel workers must publish progress monotonically (e.g. fetch_max / fetch_add), not plain store overwrite"
+        );
+
+        // 2. Deterministic 2-thread Barrier reverse-order publication test:
+        //    Thread A claims 64 and pauses; Thread B claims and publishes 128; Thread A then
+        //    publishes stale 64 and must NOT regress `done` below 128.
+        {
+            let completed_total = AtomicUsize::new(0);
+            let done = AtomicUsize::new(0);
+            let claimed_a = std::sync::Barrier::new(2);
+            let published_b = std::sync::Barrier::new(2);
+            std::thread::scope(|s| {
+                let t_a = s.spawn(|| {
+                    let stale_a = completed_total.fetch_add(64, Ordering::Relaxed) + 64;
+                    assert_eq!(stale_a, 64);
+                    claimed_a.wait();
+                    published_b.wait();
+                    assert_eq!(done.load(Ordering::Relaxed), 128);
+                    publish_progress_value(Some(&done), stale_a);
+                    assert_eq!(
+                        done.load(Ordering::Relaxed),
+                        128,
+                        "stale out-of-order publication must never move progress backwards"
+                    );
+                });
+                let t_b = s.spawn(|| {
+                    claimed_a.wait();
+                    publish_progress(&completed_total, Some(&done), 64);
+                    assert_eq!(done.load(Ordering::Relaxed), 128);
+                    published_b.wait();
+                });
+                t_a.join().expect("thread A");
+                t_b.join().expect("thread B");
+            });
+            assert_eq!(done.load(Ordering::Relaxed), 128);
+        }
+
+        // 3. Real multi-worker execution with concurrent observer verifying monotonicity within
+        //    a stage, followed by cross-stage reset into a smaller stage.
+        let (wb1, keys1) = build_parallel_sheet(8, 400); // 3,200 formulas
+        let progress = Arc::new(AtomicUsize::new(0));
+        let stop = Arc::new(AtomicBool::new(false));
+        let obs_progress = Arc::clone(&progress);
+        let obs_stop = Arc::clone(&stop);
+        let observer = std::thread::spawn(move || {
+            let mut max_seen = 0usize;
+            let mut regression = None;
+            while !obs_stop.load(Ordering::Relaxed) {
+                let cur = obs_progress.load(Ordering::Relaxed);
+                if cur < max_seen {
+                    regression = Some((max_seen, cur));
+                    break;
+                }
+                max_seen = cur;
+            }
+            let cur = obs_progress.load(Ordering::Relaxed);
+            if cur < max_seen && regression.is_none() {
+                regression = Some((max_seen, cur));
+            }
+            regression
+        });
+
+        let ctx1 = EvalCtx::from_workbook(&wb1);
+        let batch1 = evaluate_with_workers(
+            &wb1,
+            &keys1,
+            None,
+            None,
+            None,
+            ctx1,
+            None,
+            Some(&progress),
+            4,
+        )
+        .expect("stage 1 should execute in parallel");
+        stop.store(true, Ordering::Relaxed);
+        let reg1 = observer.join().expect("observer thread");
+        assert_eq!(reg1, None, "stage 1 progress regressed: {reg1:?}");
+        assert_eq!(
+            progress.load(Ordering::Relaxed),
+            keys1.len() - batch1.pending.len()
+        );
+
+        // Cross-stage reset into a smaller stage (1,400 formulas < 3,200)
+        progress.store(0, Ordering::Relaxed);
+        let (wb2, keys2) = build_parallel_sheet(4, 350);
+        let stop2 = Arc::new(AtomicBool::new(false));
+        let obs_progress2 = Arc::clone(&progress);
+        let obs_stop2 = Arc::clone(&stop2);
+        let observer2 = std::thread::spawn(move || {
+            let mut max_seen = 0usize;
+            let mut regression = None;
+            while !obs_stop2.load(Ordering::Relaxed) {
+                let cur = obs_progress2.load(Ordering::Relaxed);
+                if cur < max_seen {
+                    regression = Some((max_seen, cur));
+                    break;
+                }
+                max_seen = cur;
+            }
+            regression
+        });
+
+        let ctx2 = EvalCtx::from_workbook(&wb2);
+        let batch2 = evaluate_with_workers(
+            &wb2,
+            &keys2,
+            None,
+            None,
+            None,
+            ctx2,
+            None,
+            Some(&progress),
+            4,
+        )
+        .expect("stage 2 should execute in parallel");
+        stop2.store(true, Ordering::Relaxed);
+        let reg2 = observer2.join().expect("observer2 thread");
+        assert_eq!(reg2, None, "stage 2 progress regressed: {reg2:?}");
+        assert_eq!(
+            progress.load(Ordering::Relaxed),
+            keys2.len() - batch2.pending.len()
+        );
+        assert!(progress.load(Ordering::Relaxed) < keys1.len());
+
+        // Cross-stage reset even when caller reuses a higher previous-stage count
+        progress.store(keys1.len() + 999, Ordering::Relaxed);
+        let batch3 = evaluate_with_workers(
+            &wb2,
+            &keys2,
+            None,
+            None,
+            None,
+            EvalCtx::from_workbook(&wb2),
+            None,
+            Some(&progress),
+            4,
+        )
+        .expect("stage 3 should execute in parallel");
+        assert_eq!(
+            progress.load(Ordering::Relaxed),
+            keys2.len() - batch3.pending.len()
+        );
     }
 }

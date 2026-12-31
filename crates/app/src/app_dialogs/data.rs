@@ -3084,12 +3084,16 @@ impl SheetApp {
                 .and_then(|f| f.top_filters.get(&col))
                 .copied();
             st.top_dlg = Some(match old {
-                Some(tf) => (tf.top, tf.percent, tf.count),
+                Some(tf) => {
+                    let tf = tf.normalized();
+                    (tf.top, tf.percent, tf.count)
+                }
                 None => (true, false, 10),
             });
             st.ops_open = false;
         }
         if let Some((mut is_top, mut is_pct, mut count_v)) = st.top_dlg {
+            count_v = sheetcore::sort_filter::TopFilter::clamped_count(is_pct, count_v);
             let mut top_open = true;
             let mut top_ok = false;
             let mut top_cancel = false;
@@ -3113,17 +3117,26 @@ impl SheetApp {
                                 &[(true, tr("最大", "Top")), (false, tr("最小", "Bottom"))],
                                 if en { 96.0_f32 } else { 88.0_f32 },
                             );
+                            let max_n = sheetcore::sort_filter::TopFilter::max_count(is_pct);
                             let mut n = count_v as f64;
-                            if ui_kit::spin(ui, &mut n, 1.0, 500.0, 1.0, 68.0) {
-                                count_v = n as u32;
+                            if ui_kit::spin(ui, &mut n, 1.0, max_n as f64, 1.0, 68.0) {
+                                count_v = sheetcore::sort_filter::TopFilter::clamped_count(
+                                    is_pct,
+                                    n.round() as u32,
+                                );
                             }
-                            ui_kit::combo_box(
+                            if ui_kit::combo_box(
                                 ui,
                                 "top_unit",
                                 &mut is_pct,
                                 &[(false, tr("项", "Items")), (true, tr("百分比", "Percent"))],
                                 if en { 104.0_f32 } else { 92.0_f32 },
-                            );
+                            ) {
+                                count_v = sheetcore::sort_filter::TopFilter::clamped_count(
+                                    is_pct,
+                                    count_v,
+                                );
+                            }
                         });
                     });
                     let (ok_clicked, cancel_clicked) = ui_kit::footer_ok_cancel(
@@ -3140,16 +3153,23 @@ impl SheetApp {
                     }
                 });
             if top_ok {
-                top_req = Some(sheetcore::sort_filter::TopFilter {
-                    top: is_top,
-                    percent: is_pct,
-                    count: count_v.max(1),
-                });
+                top_req = Some(
+                    sheetcore::sort_filter::TopFilter {
+                        top: is_top,
+                        percent: is_pct,
+                        count: count_v,
+                    }
+                    .normalized(),
+                );
                 st.top_dlg = None;
             } else if top_cancel || !top_open {
                 st.top_dlg = None;
             } else {
-                st.top_dlg = Some((is_top, is_pct, count_v));
+                st.top_dlg = Some((
+                    is_top,
+                    is_pct,
+                    sheetcore::sort_filter::TopFilter::clamped_count(is_pct, count_v),
+                ));
             }
         }
 

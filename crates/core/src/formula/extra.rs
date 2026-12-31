@@ -1641,7 +1641,7 @@ pub(crate) fn call_extra_in(sys: DateSystem, name: &str, args: &[Arg]) -> Option
             if s == 0.0 {
                 return Err(ErrKind::Div0);
             }
-            Ok(FValue::number(1.0 - dist::norm_cdf((mean - x) / (s / n.sqrt()))))
+            Ok(FValue::number(dist::norm_cdf(-((mean - x) / (s / n.sqrt())))))
         }),
 
         // ============================ 工程
@@ -4028,9 +4028,18 @@ pub(crate) fn call_extra_in(sys: DateSystem, name: &str, args: &[Arg]) -> Option
 
         // ============================ 文本补充
         "CLEAN" => r(|| {
-            let s = text(args, 0)?;
+            let ct = arg(args, 0).cell_text()?;
             // Excel retains DEL (U+007F) but removes the C0 and C1 controls.
-            let cleaned: String = s.chars()
+            if let Some(units) = ct.unpaired_units() {
+                let cleaned: Vec<u16> = units
+                    .iter()
+                    .copied()
+                    .filter(|&u| !matches!(u, 0x0000..=0x001F | 0x0080..=0x009F))
+                    .collect();
+                return Ok(FValue::Text(crate::model::CellText::from_utf16(cleaned)));
+            }
+            let cleaned: String = ct
+                .chars()
                 .filter(|c| !matches!(*c, '\u{0000}'..='\u{001F}' | '\u{0080}'..='\u{009F}'))
                 .collect();
             Ok(FValue::Text(crate::model::CellText::from_interned_owned(cleaned)))
@@ -5211,13 +5220,29 @@ fn complex_fn(name: &str, args: &[Arg]) -> Result<FValue, ErrKind> {
                     im: a.re * b.im + a.im * b.re,
                 },
                 _ => {
-                    let d = b.re * b.re + b.im * b.im;
-                    if d == 0.0 {
+                    if b.re == 0.0 && b.im == 0.0 {
                         return Err(ErrKind::Num);
                     }
-                    Complex {
-                        re: (a.re * b.re + a.im * b.im) / d,
-                        im: (a.im * b.re - a.re * b.im) / d,
+                    // Smith's scaled complex division avoids intermediate squaring overflow/underflow.
+                    let (ar, ai, br, bi) = if b.re.abs().max(b.im.abs()) > f64::MAX * 0.25 {
+                        (a.re * 0.5, a.im * 0.5, b.re * 0.5, b.im * 0.5)
+                    } else {
+                        (a.re, a.im, b.re, b.im)
+                    };
+                    if br.abs() >= bi.abs() {
+                        let r = bi / br;
+                        let d = br + bi * r;
+                        Complex {
+                            re: (ar + ai * r) / d,
+                            im: (ai - ar * r) / d,
+                        }
+                    } else {
+                        let r = br / bi;
+                        let d = bi + br * r;
+                        Complex {
+                            re: (ar * r + ai) / d,
+                            im: (ai * r - ar) / d,
+                        }
                     }
                 }
             };

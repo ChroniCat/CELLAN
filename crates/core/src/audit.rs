@@ -3911,20 +3911,21 @@ impl AuditLog {
             let over_count = self.commits.len() > max_commits;
             // F50: Fold over-count commits BEFORE measuring compressed size so we never run a
             // throwaway JSON + Varint + Level-6 DEFLATE pass on commits we are about to drain.
-            let (over_bytes, unreadable) = if over_count {
-                (false, false)
+            let over_bytes = if over_count {
+                false
             } else {
                 match self.encode_compact_shared_mut() {
-                    Ok(bytes) => (bytes.len() > max_bytes, false),
-                    Err(e) if e.is::<PlainTooLarge>() => (true, true),
+                    Ok(bytes) => bytes.len() > max_bytes,
+                    Err(e) if e.is::<PlainTooLarge>() => true,
                     Err(e) => return Err(e),
                 }
             };
             if !over_count && !over_bytes {
                 break;
             }
-            // 始终至少保留最新的 2 条详细提交（确保最近状态与增量审计可见）；若因此读不回来，则只留最新 1 条
-            let keep = if unreadable { 1 } else { 2 };
+            // 按条数折叠时保留最新 2 条详细提交；超出体积预算或解压上限时优先满足容量预算，
+            // 最多折叠至仅保留最新 1 条详细提交以维持状态哈希与可验真性。
+            let keep = if over_bytes { 1 } else { 2 };
             if self.commits.len() <= keep {
                 // 若 Blame 自身导致超限，按最老 ts_ms 裁剪一部分 Blame
                 if over_bytes && self.blame.len() > 256 {
@@ -4949,6 +4950,12 @@ impl AuditLog {
 
     pub fn encoded_compact_len(&self) -> Result<usize> {
         Ok(self.encode_compact_shared()?.len())
+    }
+
+    /// 当前审计载荷的压缩字节数是否仍超过 `max_embedded_bytes` 预算（例如单条超高密度提交本身超限）。
+    pub fn exceeds_embedded_budget(&self) -> Result<bool> {
+        let max_bytes = self.max_embedded_bytes.max(1024) as usize;
+        Ok(self.encoded_compact_len()? > max_bytes)
     }
 
     pub fn encode_compact_bytes(&self) -> Result<Vec<u8>> {

@@ -980,6 +980,109 @@ pub(crate) fn relative_to(from_rels: &str, abs: &str) -> String {
 }
 
 
+fn xml_tag_attr_value<'a>(tag: &'a str, key: &str) -> Option<&'a str> {
+    let bytes = tag.as_bytes();
+    let kb = key.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i].is_ascii_whitespace() {
+            while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+                i += 1;
+            }
+            if bytes[i..].starts_with(kb) {
+                let mut j = i + kb.len();
+                while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+                    j += 1;
+                }
+                if bytes.get(j) == Some(&b'=') {
+                    j += 1;
+                    while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+                        j += 1;
+                    }
+                    if let Some(&q @ (b'"' | b'\'')) = bytes.get(j) {
+                        let vstart = j + 1;
+                        if let Some(rel) = bytes[vstart..].iter().position(|&b| b == q) {
+                            return Some(&tag[vstart..vstart + rel]);
+                        }
+                    }
+                }
+            }
+        } else if matches!(bytes[i], b'"' | b'\'') {
+            let q = bytes[i];
+            i += 1;
+            while i < bytes.len() && bytes[i] != q {
+                i += 1;
+            }
+        }
+        i += 1;
+    }
+    None
+}
+
+fn set_xml_tag_attr(tag: &mut String, key: &str, val: &str) {
+    let bytes = tag.as_bytes();
+    let kb = key.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i].is_ascii_whitespace() {
+            while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+                i += 1;
+            }
+            if bytes[i..].starts_with(kb) {
+                let mut j = i + kb.len();
+                while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+                    j += 1;
+                }
+                if bytes.get(j) == Some(&b'=') {
+                    j += 1;
+                    while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+                        j += 1;
+                    }
+                    if let Some(&q @ (b'"' | b'\'')) = bytes.get(j) {
+                        let vstart = j + 1;
+                        if let Some(rel) = bytes[vstart..].iter().position(|&b| b == q) {
+                            tag.replace_range(vstart..vstart + rel, val);
+                            return;
+                        }
+                    }
+                }
+            }
+        } else if matches!(bytes[i], b'"' | b'\'') {
+            let q = bytes[i];
+            i += 1;
+            while i < bytes.len() && bytes[i] != q {
+                i += 1;
+            }
+        }
+        i += 1;
+    }
+    if let Some(g) = tag.find('>') {
+        let at = if g > 0 && tag.as_bytes()[g - 1] == b'/' {
+            g - 1
+        } else {
+            g
+        };
+        tag.insert_str(at, &format!(" {key}=\"{val}\""));
+    }
+}
+
+fn find_alignment_tag_span(xf: &str) -> Option<(usize, usize)> {
+    let mut cursor = 0;
+    while let Some(rel) = xf[cursor..].find("<alignment") {
+        let start = cursor + rel;
+        let after = start + "<alignment".len();
+        if matches!(
+            xf.as_bytes().get(after),
+            Some(b' ' | b'\t' | b'\r' | b'\n' | b'/' | b'>')
+        ) && let Some(gt_rel) = xf[after..].find('>')
+        {
+            return Some((start, after + gt_rel));
+        }
+        cursor = after;
+    }
+    None
+}
+
 /// quotePrefix 是 xf 上的未建模属性，umya 不认它：一旦保存时重建样式表就会丢。
 /// 保存后按「哪些格需要它」补一条带 quotePrefix="1" 的 xf，并把格的 s= 指过去。
 /// 采用单遍 O(XML_LEN) 线性扫描与一次性批量回写，彻底消除万格表的二次方查找与 memmove。
@@ -1005,7 +1108,11 @@ pub fn ensure_quote_prefix(path: &Path, sheets: &[(String, Vec<(u32, u32)>)]) ->
             return idx;
         }
         if let Some(existing) = xfs.get(old) {
-            if existing.contains("quotePrefix=\"1\"") || existing.contains("quotePrefix=\"true\"") {
+            let open_end = existing.find('>').map_or(existing.len(), |g| g + 1);
+            if matches!(
+                xml_tag_attr_value(&existing[..open_end], "quotePrefix"),
+                Some("1" | "true")
+            ) {
                 added.insert(old, old);
                 return old;
             }
@@ -1013,12 +1120,10 @@ pub fn ensure_quote_prefix(path: &Path, sheets: &[(String, Vec<(u32, u32)>)]) ->
         let mut base = xfs.get(old).cloned().unwrap_or_else(|| {
             "<xf numFmtId=\"0\" fontId=\"0\" fillId=\"0\" borderId=\"0\" xfId=\"0\"/>".to_string()
         });
-        if !base.contains("quotePrefix=") {
-            if let Some(g) = base.find('>') {
-                // 自闭合 <xf .../> 要把属性插在 / 前面
-                let at = if base[..g].ends_with('/') { g - 1 } else { g };
-                base.insert_str(at, " quotePrefix=\"1\"");
-            }
+        if let Some(g) = base.find('>') {
+            let mut open = base[..=g].to_string();
+            set_xml_tag_attr(&mut open, "quotePrefix", "1");
+            base.replace_range(..=g, &open);
         }
         xfs.push(base);
         let idx = xfs.len() - 1;
@@ -1162,7 +1267,18 @@ pub fn ensure_shrink_to_fit(
             return idx;
         }
         if let Some(existing) = xfs.get(old) {
-            if existing.contains("shrinkToFit=\"1\"") || existing.contains("shrinkToFit=\"true\"") {
+            let open_end = existing.find('>').map_or(existing.len(), |g| g + 1);
+            let apply_ok = !matches!(
+                xml_tag_attr_value(&existing[..open_end], "applyAlignment"),
+                Some("0" | "false")
+            );
+            let shrink_ok = find_alignment_tag_span(existing).is_some_and(|(a, b)| {
+                matches!(
+                    xml_tag_attr_value(&existing[a..=b], "shrinkToFit"),
+                    Some("1" | "true")
+                )
+            });
+            if apply_ok && shrink_ok {
                 added.insert(old, old);
                 return old;
             }
@@ -1170,18 +1286,18 @@ pub fn ensure_shrink_to_fit(
         let mut base = xfs.get(old).cloned().unwrap_or_else(|| {
             "<xf numFmtId=\"0\" fontId=\"0\" fillId=\"0\" borderId=\"0\" xfId=\"0\"/>".to_string()
         });
-        if !base.contains(" applyAlignment=") {
-            if let Some(g) = base.find('>') {
-                let at = if g > 0 && base.as_bytes()[g - 1] == b'/' { g - 1 } else { g };
-                base.insert_str(at, " applyAlignment=\"1\"");
-            }
+        if let Some(g) = base.find('>') {
+            let mut open = base[..=g].to_string();
+            set_xml_tag_attr(&mut open, "applyAlignment", "1");
+            base.replace_range(..=g, &open);
         }
         if base.ends_with("/>") {
             base.truncate(base.len() - 2);
             base.push_str("><alignment shrinkToFit=\"1\"/></xf>");
-        } else if let Some(ap) = base.find("<alignment") {
-            let ins = ap + "<alignment".len();
-            base.insert_str(ins, " shrinkToFit=\"1\"");
+        } else if let Some((a, b)) = find_alignment_tag_span(&base) {
+            let mut align_tag = base[a..=b].to_string();
+            set_xml_tag_attr(&mut align_tag, "shrinkToFit", "1");
+            base.replace_range(a..=b, &align_tag);
         } else if let Some(ce) = base.rfind("</xf>") {
             base.insert_str(ce, "<alignment shrinkToFit=\"1\"/>");
         }

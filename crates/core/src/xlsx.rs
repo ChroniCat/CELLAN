@@ -2933,6 +2933,7 @@ pub struct SaveReceipt {
         Vec<(String, Option<usize>, String)>,
         std::collections::BTreeSet<(String, Option<usize>)>,
     )>,
+    biff8_committed_active_sheet: Option<Option<usize>>,
     biff8_committed_sheet_dirty: Vec<(u64, Biff8SheetDirtySnapshot)>,
     document_signature_source: Option<[u8;32]>,
     office_source: Option<std::sync::Arc<crate::office_compat::Source>>,
@@ -3257,6 +3258,12 @@ impl SaveReceipt {
                     self.biff8_committed_names
                         .as_ref()
                         .map(|(names, hidden)| wb.names == *names && wb.hidden_names == *hidden),
+                    &mut any_post_snapshot_dirty,
+                );
+                reconcile_biff8_dirty_flag(
+                    &mut wb.active_sheet_dirty,
+                    self.biff8_committed_active_sheet
+                        .map(|saved| wb.active_sheet == saved),
                     &mut any_post_snapshot_dirty,
                 );
                 for (ordinal, (identity, committed)) in self.biff8_committed_sheet_dirty.iter().enumerate() {
@@ -3756,6 +3763,12 @@ impl SaveReceipt {
                 wb.file_sharing_dirty = false;
             }
             if let Some(saved_active) = self.ooxml_committed_active_sheet
+                && wb.active_sheet == saved_active
+            {
+                wb.active_sheet_dirty = false;
+            }
+        } else if self.biff8_source.is_some() {
+            if let Some(saved_active) = self.biff8_committed_active_sheet
                 && wb.active_sheet == saved_active
             {
                 wb.active_sheet_dirty = false;
@@ -4324,6 +4337,7 @@ fn package_receipt_from_zip<R: std::io::Read + std::io::Seek>(
         ooxml_committed_shifts: crate::model::CommittedShifts::capture(wb),
         biff8_committed_pivots: Vec::new(),
         biff8_committed_names: None,
+        biff8_committed_active_sheet: None,
         biff8_committed_sheet_dirty: Vec::new(),
         document_signature_source:None,
         office_source:None,
@@ -6891,6 +6905,7 @@ fn save_atomic_model_inner(
         biff8_committed_names: wb
             .names_dirty
             .then(|| (wb.names.clone(), wb.hidden_names.clone())),
+        biff8_committed_active_sheet: wb.active_sheet_dirty.then_some(wb.active_sheet),
         biff8_committed_sheet_dirty: wb
             .sheets
             .iter()

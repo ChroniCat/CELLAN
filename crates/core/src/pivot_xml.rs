@@ -1563,7 +1563,7 @@ pub fn add_calculated_item(
         pivot_field_part(name) || name == "xl/workbook.xml" || name.ends_with(".rels")
     })?;
     let mut changed = Vec::new();
-    let mut modified_caches: HashSet<String> = HashSet::new();
+    let mut modified_caches: HashMap<String, (usize, usize)> = HashMap::new();
 
     for (name, buf) in &entries {
         if !name.contains("pivotCacheDefinition") || !name.ends_with(".xml") {
@@ -1575,12 +1575,21 @@ pub fn add_calculated_item(
         if root.tag_name().name() != "pivotCacheDefinition" {
             continue;
         }
-        let Some(cache_field) = doc.descendants().find(|n| {
-            n.is_element()
-                && n.tag_name().name() == "cacheField"
-                && n.attribute("name")
+        let Some(cf_container) = root
+            .children()
+            .find(|n| n.is_element() && n.tag_name().name() == "cacheFields")
+        else {
+            continue;
+        };
+        let Some((actual_field_idx, cache_field)) = cf_container
+            .children()
+            .filter(|n| n.is_element() && n.tag_name().name() == "cacheField")
+            .enumerate()
+            .find(|(_, n)| {
+                n.attribute("name")
                     .is_some_and(|v| crate::xlsx::decode_xstring(v) == field)
-        }) else {
+            })
+        else {
             continue;
         };
         let Some(shared_items) = cache_field
@@ -1589,6 +1598,7 @@ pub fn add_calculated_item(
         else {
             continue;
         };
+        let actual_item_idx = shared_items.children().filter(|n| n.is_element()).count();
         let pfx = element_prefix(&text[shared_items.range()], "sharedItems");
         let new_item = format!("<{pfx}s v=\"{}\" f=\"1\"/>", esc(item));
         let Some(mut out) = patch_container_children(text, shared_items, None, &new_item, 1) else {
@@ -1596,7 +1606,7 @@ pub fn add_calculated_item(
         };
         // ECMA-376 CT_PivotArea/@cacheIndex is xsd:boolean ("1" = indices refer to cache items).
         let calc_item_xml = format!(
-            "<{pfx}calculatedItem formula=\"{}\"><{pfx}pivotArea cacheIndex=\"1\" outline=\"0\" fieldPosition=\"0\"><{pfx}references count=\"1\"><{pfx}reference field=\"{field_idx}\" count=\"1\"><{pfx}x v=\"{item_idx}\"/></{pfx}reference></{pfx}references></{pfx}pivotArea></{pfx}calculatedItem>",
+            "<{pfx}calculatedItem formula=\"{}\"><{pfx}pivotArea cacheIndex=\"1\" outline=\"0\" fieldPosition=\"0\"><{pfx}references count=\"1\"><{pfx}reference field=\"{actual_field_idx}\" count=\"1\"><{pfx}x v=\"{actual_item_idx}\"/></{pfx}reference></{pfx}references></{pfx}pivotArea></{pfx}calculatedItem>",
             esc(formula),
         );
         let Ok(doc2) = roxmltree::Document::parse(&out) else { continue };
@@ -1632,7 +1642,7 @@ pub fn add_calculated_item(
             );
             out.insert_str(anchor, &block);
         }
-        modified_caches.insert(name.clone());
+        modified_caches.insert(name.clone(), (actual_field_idx, actual_item_idx));
         changed.push((name.clone(), out.into_bytes()));
     }
 
@@ -1642,11 +1652,29 @@ pub fn add_calculated_item(
                 continue;
             }
             let Ok(text) = std::str::from_utf8(buf) else { continue };
-            if let Some(cache_part) = resolve_table_cache_part(&entries, name, text)
-                && !modified_caches.contains(&cache_part)
-            {
-                continue;
-            }
+            let (target_pf_idx, target_item_idx) = match resolve_table_cache_part(&entries, name, text) {
+                Some(cache_part) => {
+                    let Some(&(actual_field_idx, actual_item_idx)) = modified_caches.get(&cache_part) else {
+                        continue;
+                    };
+                    let pf_idx = if actual_field_idx == field_idx {
+                        pivot_field_idx
+                    } else {
+                        actual_field_idx
+                    };
+                    (pf_idx, actual_item_idx)
+                }
+                None if modified_caches.len() == 1 => {
+                    let &(actual_field_idx, actual_item_idx) = modified_caches.values().next().unwrap();
+                    let pf_idx = if actual_field_idx == field_idx {
+                        pivot_field_idx
+                    } else {
+                        actual_field_idx
+                    };
+                    (pf_idx, actual_item_idx)
+                }
+                None => (pivot_field_idx, item_idx),
+            };
             let Ok(doc) = roxmltree::Document::parse(text) else { continue };
             let root = doc.root_element();
             if root.tag_name().name() != "pivotTableDefinition" {
@@ -1661,12 +1689,12 @@ pub fn add_calculated_item(
             let Some(target_pf) = pf_container
                 .children()
                 .filter(|n| n.is_element() && n.tag_name().name() == "pivotField")
-                .nth(pivot_field_idx)
+                .nth(target_pf_idx)
             else {
                 continue;
             };
             let pfx = element_prefix(&text[target_pf.range()], "pivotField");
-            let item_tag = format!("<{pfx}item f=\"1\" x=\"{item_idx}\"/>");
+            let item_tag = format!("<{pfx}item f=\"1\" x=\"{target_item_idx}\"/>");
             let updated = if let Some(items_node) = target_pf
                 .children()
                 .find(|n| n.is_element() && n.tag_name().name() == "items")

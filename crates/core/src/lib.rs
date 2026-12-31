@@ -139,6 +139,14 @@ mod m5p1_table_fills;
 mod m5p1_guest_saves;
 #[cfg(test)]
 mod m5p1_edit_pivot;
+#[cfg(test)]
+mod m5p3a_formula;
+#[cfg(test)]
+mod m5p3a_core_pivot;
+#[cfg(test)]
+mod m5p3a_biff_io;
+#[cfg(test)]
+mod m5p3a_filter;
 pub mod transform;
 pub mod transfer;
 pub mod tx;

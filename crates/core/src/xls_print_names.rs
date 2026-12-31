@@ -390,7 +390,8 @@ pub(crate) fn decode_print_name(
     }
 }
 
-/// True iff this sheet's `print_area`, `title_rows`, and `title_cols` fit BIFF8 `65536 x 256` bounds.
+/// True iff this sheet's `print_area`, `title_rows`, and `title_cols` fit BIFF8 `65536 x 256`
+/// bounds and are unambiguous when encoded into BIFF8 `Print_Titles` `PtgArea3d` records.
 pub(crate) fn can_write_sheet(sheet: &Sheet) -> bool {
     if let Some((r1, c1, r2, c2)) = sheet.page.print_area
         && (r1 > r2 || c1 > c2 || r2 > BIFF8_MAX_ROW || c2 > BIFF8_MAX_COL)
@@ -398,12 +399,12 @@ pub(crate) fn can_write_sheet(sheet: &Sheet) -> bool {
         return false;
     }
     if let Some((r1, r2)) = sheet.page.title_rows
-        && (r1 > r2 || r2 > BIFF8_MAX_ROW)
+        && (r1 > r2 || r2 > BIFF8_MAX_ROW || (r1 == 0 && r2 == BIFF8_MAX_ROW))
     {
         return false;
     }
     if let Some((c1, c2)) = sheet.page.title_cols
-        && (c1 > c2 || c2 > BIFF8_MAX_COL)
+        && (c1 > c2 || c2 > BIFF8_MAX_COL || (c1 == 0 && c2 == BIFF8_MAX_COL))
     {
         return false;
     }
@@ -439,11 +440,11 @@ pub(crate) fn encode_builtin_print_names(wb: &Workbook, externs: &mut Externs) -
         let valid_rows = sheet
             .page
             .title_rows
-            .filter(|&(r1, r2)| r1 <= r2 && r2 <= BIFF8_MAX_ROW);
+            .filter(|&(r1, r2)| r1 <= r2 && r2 <= BIFF8_MAX_ROW && !(r1 == 0 && r2 == BIFF8_MAX_ROW));
         let valid_cols = sheet
             .page
             .title_cols
-            .filter(|&(c1, c2)| c1 <= c2 && c2 <= BIFF8_MAX_COL);
+            .filter(|&(c1, c2)| c1 <= c2 && c2 <= BIFF8_MAX_COL && !(c1 == 0 && c2 == BIFF8_MAX_COL));
         match (valid_rows, valid_cols) {
             (Some((r1, r2)), None) => {
                 let ixti = externs.add(0, si as u16, si as u16);

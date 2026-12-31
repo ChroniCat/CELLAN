@@ -858,7 +858,7 @@ fn scan_csv_bounded(
     if strict && in_quotes {
         return Err(CsvBoundedErr::Syntax);
     }
-    if field_nonempty || cur_cols > 0 {
+    if field_nonempty || quoted_field || cur_cols > 0 {
         finish_row(&mut out, cur_cols, &mut total_rows, &mut total_cols);
     }
     touch_progress(progress);

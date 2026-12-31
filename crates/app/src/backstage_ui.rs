@@ -26,10 +26,15 @@ pub(crate) struct BackstageShareInfo {
     pub(crate) doc_name: String,
 }
 
+pub(crate) fn clean_copy_ext(has_vba: bool) -> &'static str {
+    if has_vba { "xlsm" } else { "xlsx" }
+}
+
 pub(crate) struct BackstageCtx {
     pub(crate) page: u8,
     pub(crate) wb_path: Option<PathBuf>,
     pub(crate) wb_title: Option<String>,
+    pub(crate) has_vba: bool,
     pub(crate) sheet_count: usize,
     pub(crate) cell_count: usize,
     pub(crate) link_count: usize,
@@ -654,12 +659,18 @@ pub(crate) fn show_backstage(
                                     actions.push(BackstageAction::WorkbookSlimmer);
                                     close = true;
                                 }
-                                if ui_kit::secondary_button(
-                                    ui,
-                                    pick("导出对外副本（无审计记录）(.xlsx)…", "Export Clean Copy (No Audit) (.xlsx)…"),
-                                )
-                                .clicked()
-                                {
+                                let clean_copy_lbl = if bs.has_vba {
+                                    pick(
+                                        "导出对外副本（无审计记录）(.xlsm)…",
+                                        "Export Clean Copy (No Audit) (.xlsm)…",
+                                    )
+                                } else {
+                                    pick(
+                                        "导出对外副本（无审计记录）(.xlsx)…",
+                                        "Export Clean Copy (No Audit) (.xlsx)…",
+                                    )
+                                };
+                                if ui_kit::secondary_button(ui, clean_copy_lbl).clicked() {
                                     actions.push(BackstageAction::ExportCleanCopy);
                                     close = true;
                                 }
@@ -1802,6 +1813,7 @@ mod tests {
             page: 0,
             wb_path: None,
             wb_title: None,
+            has_vba: false,
             sheet_count: 1,
             cell_count: 0,
             link_count: 0,
@@ -1976,6 +1988,7 @@ mod tests {
             page: 0,
             wb_path: None,
             wb_title: None,
+            has_vba: false,
             sheet_count: 1,
             cell_count: 0,
             link_count: 0,

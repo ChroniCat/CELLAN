@@ -348,6 +348,8 @@ pub(crate) struct TextFonts<'a> {
     // Physical FONT position paired with its position among decodable styles.
     bodies: Vec<(&'a [u8], usize)>,
     decodable: usize,
+    decodable_meta: Vec<(u16, bool, bool)>,
+    xf_fonts: Vec<u16>,
     palette: Option<&'a [u8]>,
     resolved: HashMap<u16, Option<Arc<BiffFont>>>,
 }
@@ -357,7 +359,19 @@ impl<'a> TextFonts<'a> {
         match tag {
             0x0031 if self.bodies.len() < 1022 => {
                 self.bodies.push((body, self.decodable));
-                self.decodable += usize::from(body.len() >= 16);
+                if body.len() >= 16 {
+                    self.decodable += 1;
+                    let height = word(body, 0).unwrap_or(0);
+                    let grbit = word(body, 2).unwrap_or(0);
+                    let weight = word(body, 6).unwrap_or(400);
+                    self.decodable_meta
+                        .push((height, weight >= 700, grbit & 2 != 0));
+                }
+            }
+            0x00E0 if body.len() >= 16 => {
+                if let Some(ifnt) = word(body, 0) {
+                    self.xf_fonts.push(ifnt);
+                }
             }
             0x0092 => self.palette = Some(body),
             _ => {}
@@ -371,11 +385,15 @@ impl<'a> TextFonts<'a> {
         Some(usize::from(index) - usize::from(index > 4))
     }
 
-    /// BiffStyleBuilder adds its compatibility slot at zero for short tables
+    /// BiffStyleBuilder adds its compatibility slot at zero only for 1-based short tables
     /// and at four for regular tables. FormatRun always uses physical BIFF indices.
     pub(crate) fn projection_index(&self, index: u16) -> Option<usize> {
         let &(body, position) = self.bodies.get(Self::physical(index)?)?;
-        (body.len() >= 16).then_some(position + usize::from(self.decodable < 4 || position >= 4))
+        let slot_zero = crate::xls_style::short_font_table_uses_one_based_slot_zero(
+            &self.decodable_meta,
+            &self.xf_fonts,
+        );
+        (body.len() >= 16).then_some(position + usize::from(slot_zero || position >= 4))
     }
 
     pub(crate) fn get(&mut self, index: u16) -> Option<Arc<BiffFont>> {

@@ -681,7 +681,10 @@ pub(crate) fn parse_layout_with_palettes(
                             }
                         }
                         if let Some(key) = range.1.checked_add(col).filter(|&k| k < 16_384) {
-                            af_top_filters.insert(key, crate::sort_filter::TopFilter { top, count, percent });
+                            af_top_filters.insert(
+                                key,
+                                crate::sort_filter::TopFilter { top, count, percent }.normalized(),
+                            );
                         }
                     }
                 } else if in_filter && tag == "dynamicFilter" {

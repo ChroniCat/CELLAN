@@ -23,6 +23,8 @@ struct Frame {
     original_formula: String,
     node: Node,
     done: bool,
+    /// Path in the parent frame's AST for the reference node that spawned this child frame.
+    parent_path: Option<Vec<usize>>,
 }
 
 /// 交互式“公式求值”状态机（支持嵌套步入/步出引用公式）。
@@ -56,6 +58,7 @@ impl FormulaEvaluator {
                 },
                 node,
                 done,
+                parent_path: None,
             }],
         }
     }
@@ -161,23 +164,86 @@ impl FormulaEvaluator {
         else {
             return false;
         };
+        let parent_path = {
+            let parent = self.frames.last().expect("frame");
+            find_next_redex(&parent.node, wb, parent.sheet, parent.row, parent.col)
+        };
         let f_cow = f.as_cow();
         let sub = Self::new(wb, si, r, c, f_cow.as_ref());
-        if let Some(frame) = sub.frames.into_iter().next() {
+        if let Some(mut frame) = sub.frames.into_iter().next() {
+            frame.parent_path = parent_path;
             self.frames.push(frame);
             return true;
         }
         false
     }
 
-    /// 步出当前子帧，将结果写回父帧的当前高亮引用。
+    /// 步出当前子帧；若子帧已求值完成，直接将其结果写回父帧对应的引用节点而不重复求值；
+    /// 若子帧尚未求值完成，则仅退回父帧并保留原引用节点。
     pub fn step_out(&mut self, wb: &Workbook) -> bool {
         if self.frames.len() <= 1 {
             return false;
         }
-        self.frames.pop();
-        self.step(wb);
+        let child = self.frames.pop().expect("child frame");
+        if !(child.done || is_terminal(&child.node)) {
+            return true;
+        }
+        let parent = self.frames.last_mut().expect("parent frame");
+        let path = child
+            .parent_path
+            .or_else(|| find_next_redex(&parent.node, wb, parent.sheet, parent.row, parent.col));
+        let Some(path) = path else {
+            return true;
+        };
+        let replacement = match child.node {
+            Node::Empty => Node::Number(0.0),
+            other => other,
+        };
+        if write_node_at_path(&mut parent.node, &path, replacement) && is_terminal(&parent.node) {
+            parent.done = true;
+        }
         true
+    }
+}
+
+fn write_node_at_path(node: &mut Node, path: &[usize], replacement: Node) -> bool {
+    if path.is_empty() {
+        *node = replacement;
+        return true;
+    }
+    let idx = path[0];
+    let rest = &path[1..];
+    match node {
+        Node::Implicit(x) | Node::Unary(_, x) | Node::Percent(x) => {
+            write_node_at_path(x, rest, replacement)
+        }
+        Node::Binary(_, l, r) => {
+            if idx == 0 {
+                write_node_at_path(l, rest, replacement)
+            } else {
+                write_node_at_path(r, rest, replacement)
+            }
+        }
+        Node::Func(_, args) => args
+            .get_mut(idx)
+            .is_some_and(|a| write_node_at_path(a, rest, replacement)),
+        _ => false,
+    }
+}
+
+fn terminal_scalar_fvalue(node: &Node) -> Option<FValue> {
+    match node {
+        Node::Empty => Some(FValue::Empty),
+        Node::Number(n) => Some(FValue::Number(*n)),
+        Node::Text(s) => Some(FValue::Text(crate::model::CellText::from(
+            std::sync::Arc::clone(s),
+        ))),
+        Node::Bool(b) => Some(FValue::Bool(*b)),
+        Node::Err(e) => Some(FValue::Error(*e)),
+        Node::Array(rows, cols, vals) if *rows == 1 && *cols == 1 => {
+            vals.first().map(super::to_fvalue)
+        }
+        _ => None,
     }
 }
 
@@ -736,22 +802,78 @@ fn find_redex_inner(
                     return true;
                 }
                 path.pop();
-                // Condition is now literal: only descend into the taken branch!
-                let cond_true = match &args[0] {
-                    Node::Bool(b) => *b,
-                    Node::Number(n) => *n != 0.0,
-                    _ => matches!(
-                        from_fvalue(&eval_ast_at(wb, sheet, row, col, &args[0], env)),
-                        Value::Bool(true)
-                    ),
-                };
-                let branch_idx = if cond_true { 1 } else { 2 };
-                if let Some(branch) = args.get(branch_idx) {
-                    path.push(branch_idx);
-                    if find_redex_inner(branch, wb, sheet, row, col, env, path) {
-                        return true;
+                // Reuse main engine logical coercion; on error/non-bool/array, evaluate whole IF.
+                if let Some(cond_val) = terminal_scalar_fvalue(&args[0])
+                    && let Ok(cond_true) = cond_val.to_bool()
+                {
+                    let branch_idx = if cond_true { 1 } else { 2 };
+                    if let Some(branch) = args.get(branch_idx)
+                        && !matches!(
+                            branch,
+                            Node::Range(r1, r2) if range_cell_count(r1, r2) > MAX_EVAL_INLINE_RANGE_CELLS
+                        )
+                    {
+                        path.push(branch_idx);
+                        if find_redex_inner(branch, wb, sheet, row, col, env, path) {
+                            return true;
+                        }
+                        path.pop();
                     }
-                    path.pop();
+                }
+                return true;
+            }
+            if matches!(upper.as_str(), "IFERROR" | "IFNA") && args.len() >= 2 {
+                path.push(0);
+                if find_redex_inner(&args[0], wb, sheet, row, col, env, path) {
+                    return true;
+                }
+                path.pop();
+                if let Some(first_val) = terminal_scalar_fvalue(&args[0]) {
+                    let take_fallback = if upper == "IFNA" {
+                        matches!(first_val, FValue::Error(super::ErrKind::Na))
+                    } else {
+                        first_val.is_error()
+                    };
+                    if take_fallback
+                        && !matches!(
+                            &args[1],
+                            Node::Range(r1, r2) if range_cell_count(r1, r2) > MAX_EVAL_INLINE_RANGE_CELLS
+                        )
+                    {
+                        path.push(1);
+                        if find_redex_inner(&args[1], wb, sheet, row, col, env, path) {
+                            return true;
+                        }
+                        path.pop();
+                    }
+                }
+                return true;
+            }
+            if upper == "CHOOSE" && args.len() >= 2 {
+                path.push(0);
+                if find_redex_inner(&args[0], wb, sheet, row, col, env, path) {
+                    return true;
+                }
+                path.pop();
+                if let Some(idx_val) = terminal_scalar_fvalue(&args[0])
+                    && let Ok(n) = idx_val.to_number()
+                    && n.is_finite()
+                {
+                    let k = n.trunc();
+                    if k >= 1.0 && k < args.len() as f64 {
+                        let choice_idx = k as usize;
+                        let choice = &args[choice_idx];
+                        if !matches!(
+                            choice,
+                            Node::Range(r1, r2) if range_cell_count(r1, r2) > MAX_EVAL_INLINE_RANGE_CELLS
+                        ) {
+                            path.push(choice_idx);
+                            if find_redex_inner(choice, wb, sheet, row, col, env, path) {
+                                return true;
+                            }
+                            path.pop();
+                        }
+                    }
                 }
                 return true;
             }

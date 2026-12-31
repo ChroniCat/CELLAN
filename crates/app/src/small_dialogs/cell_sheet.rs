@@ -1640,7 +1640,7 @@ pub(crate) fn rich_dialog<H: CellSheetHost>(host: &mut H, egui_ctx: &egui::Conte
         let si = *ctx.sheet_idx;
         ctx.wb
             .styles
-            .get(ctx.wb.sheet(si).style_of(d.r, d.c))
+            .for_display(ctx.wb.sheet(si).style_of(d.r, d.c))
             .clone()
     };
     let mut open = true;

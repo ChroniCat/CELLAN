@@ -340,13 +340,60 @@ pub(crate) fn parse_cf_sqref_input(s: &str) -> Vec<(u32, u32, u32, u32)> {
     out
 }
 
-/// 统计并集矩形集合的总单元格数（不重复计入非重叠片段）。
+/// 统计并集矩形集合的去重总单元格数（扫描线区间并集，不逐格展开）。
 fn cf_range_cell_count(ranges: &[(u32, u32, u32, u32)]) -> u64 {
-    ranges.iter().fold(0u64, |acc, &(r1, c1, r2, c2)| {
-        let rows = u64::from(r2.max(r1) - r1.min(r2) + 1);
-        let cols = u64::from(c2.max(c1) - c1.min(c2) + 1);
-        acc.saturating_add(rows.saturating_mul(cols))
-    })
+    if ranges.is_empty() {
+        return 0;
+    }
+    if ranges.len() == 1 {
+        let (r1, c1, r2, c2) = ranges[0];
+        let rows = u64::from(r1.max(r2) - r1.min(r2)) + 1;
+        let cols = u64::from(c1.max(c2) - c1.min(c2)) + 1;
+        return rows.saturating_mul(cols);
+    }
+    let mut rects: Vec<(u64, u64, u64, u64)> = Vec::with_capacity(ranges.len());
+    let mut ys: Vec<u64> = Vec::with_capacity(ranges.len() * 2);
+    for &(r1, c1, r2, c2) in ranges {
+        let (y0, y1) = (u64::from(r1.min(r2)), u64::from(r1.max(r2)) + 1);
+        let (x0, x1) = (u64::from(c1.min(c2)), u64::from(c1.max(c2)) + 1);
+        rects.push((y0, x0, y1, x1));
+        ys.push(y0);
+        ys.push(y1);
+    }
+    ys.sort_unstable();
+    ys.dedup();
+    let mut xs: Vec<(u64, u64)> = Vec::with_capacity(rects.len());
+    let mut total = 0u64;
+    for band in ys.windows(2) {
+        let (by0, by1) = (band[0], band[1]);
+        if by1 <= by0 {
+            continue;
+        }
+        xs.clear();
+        for &(y0, x0, y1, x1) in &rects {
+            if y0 <= by0 && y1 >= by1 {
+                xs.push((x0, x1));
+            }
+        }
+        if xs.is_empty() {
+            continue;
+        }
+        xs.sort_unstable();
+        let mut covered_x = 0u64;
+        let (mut cur_s, mut cur_e) = xs[0];
+        for &(s, e) in &xs[1..] {
+            if s <= cur_e {
+                cur_e = cur_e.max(e);
+            } else {
+                covered_x = covered_x.saturating_add(cur_e - cur_s);
+                cur_s = s;
+                cur_e = e;
+            }
+        }
+        covered_x = covered_x.saturating_add(cur_e - cur_s);
+        total = total.saturating_add((by1 - by0).saturating_mul(covered_x));
+    }
+    total
 }
 
 /// 两个闭区间矩形是否相交。
@@ -5910,3 +5957,157 @@ mod m5p2c_n1166;
 
 #[cfg(test)]
 mod m5p2c_n1166_move;
+
+#[cfg(test)]
+mod m5p3a_tests {
+    use super::*;
+    use sheetcore::cf::{CfBlock, CfKind, CfOp, CfRule, Dxf};
+
+    fn collect_shape_texts(shapes: &[egui::epaint::ClippedShape]) -> Vec<String> {
+        fn walk(shape: &egui::Shape, out: &mut Vec<String>) {
+            match shape {
+                egui::Shape::Text(t) => out.push(t.galley.text().to_owned()),
+                egui::Shape::Vec(v) => {
+                    for s in v {
+                        walk(s, out);
+                    }
+                }
+                _ => {}
+            }
+        }
+        let mut out = Vec::new();
+        for cs in shapes {
+            walk(&cs.shape, &mut out);
+        }
+        out
+    }
+
+    #[test]
+    fn m5p3a_1162_cf_range_union_cell_count_deduplicates_overlaps() {
+        let _env = crate::test_env::TestEnv::new("m5p3a-1162-cf-union-count");
+        crate::i18n::sync_current_lang(crate::i18n::AppLang::ZhCn);
+
+        // Partial overlap A1:B2 ∪ B2:C3 shares B2: 4 + 4 - 1 = 7 cells (not 8).
+        assert_eq!(cf_range_cell_count(&[(0, 0, 1, 1), (1, 1, 2, 2)]), 7);
+        // Reversed corner coordinates still deduplicate overlap.
+        assert_eq!(cf_range_cell_count(&[(1, 1, 0, 0), (2, 2, 1, 1)]), 7);
+        // Same-column-span overlap A1:B2 ∪ A2:B3 = A1:B3 -> 6 cells.
+        assert_eq!(cf_range_cell_count(&[(0, 0, 1, 1), (1, 0, 2, 1)]), 6);
+        // Contained A1:B2 ∪ B2:B2 -> 4 cells.
+        assert_eq!(cf_range_cell_count(&[(0, 0, 1, 1), (1, 1, 1, 1)]), 4);
+        // Disjoint A1:B2 ∪ C3:D4 -> 8 cells.
+        assert_eq!(cf_range_cell_count(&[(0, 0, 1, 1), (2, 2, 3, 3)]), 8);
+        // Three-way overlap A1:C3 ∪ B2:D4 ∪ A2:D3 covers 16 - 2 = 14 cells.
+        assert_eq!(
+            cf_range_cell_count(&[(0, 0, 2, 2), (1, 1, 3, 3), (1, 0, 2, 3)]),
+            14
+        );
+        // Whole column A ∪ whole row 1 shares A1 without per-cell expansion.
+        assert_eq!(
+            cf_range_cell_count(&[(0, 0, 1_048_575, 0), (0, 0, 0, 16_383)]),
+            1_048_576 + 16_384 - 1
+        );
+
+        let dxfs = vec![Dxf {
+            fill: Some([255, 199, 206]),
+            ..Default::default()
+        }];
+        let make_block = |ranges: Vec<(u32, u32, u32, u32)>| {
+            vec![CfBlock {
+                ranges,
+                rules: vec![CfRule {
+                    kind: CfKind::CellIs {
+                        op: CfOp::Greater,
+                        a: "0".into(),
+                        b: String::new(),
+                        dxf: 0,
+                    },
+                    stop: false,
+                    priority: 1,
+                }],
+                pivot: false,
+            }]
+        };
+
+        for (ranges, expected_sqref, expected_cells) in [
+            (vec![(0, 0, 1, 1), (1, 1, 2, 2)], "A1:B2 ∪ B2:C3", 7u64),
+            (vec![(0, 0, 1, 1), (1, 0, 2, 1)], "A1:B3", 6u64),
+            (vec![(0, 0, 1, 1), (1, 1, 1, 1)], "A1:B2", 4u64),
+            (vec![(0, 0, 1, 1), (2, 2, 3, 3)], "A1:B2 ∪ C3:D4", 8u64),
+        ] {
+            let blocks = make_block(ranges);
+            let prep = build_cf_mgr_prepared_sheet(
+                (1, 1, 1, 1, false, blocks.len(), dxfs.len()),
+                &blocks,
+                &dxfs,
+                "Sheet1",
+            );
+            assert_eq!(prep.rows.len(), 1);
+            assert_eq!(prep.rows[0].base_sqref, expected_sqref);
+            assert_eq!(
+                prep.rows[0].range_cells, expected_cells,
+                "prepared row cell count mismatch for {expected_sqref}"
+            );
+        }
+
+        // Verify the rendered hover tooltip for A1:B2 ∪ B2:C3 reports 7 cells, not 8.
+        let blocks = make_block(vec![(0, 0, 1, 1), (1, 1, 2, 2)]);
+        let prep = build_cf_mgr_prepared_sheet((1, 1, 1, 1, false, 1, 1), &blocks, &dxfs, "Sheet1");
+        let row = &prep.rows[0];
+        let grp = &prep.groups[0];
+
+        let ctx = egui::Context::default();
+        crate::install_fonts(&ctx);
+        let screen = Rect::from_min_size(egui::Pos2::ZERO, Vec2::new(800.0, 400.0));
+        let pal = theme::palette();
+        let mut t = 0.0_f64;
+        let mut draw_strip = |events: Vec<egui::Event>, dt: f64| {
+            t += dt;
+            let mut rect = Rect::NOTHING;
+            let out = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    time: Some(t),
+                    events,
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        let resp = draw_cf_union_ranges_strip(
+                            ui,
+                            220.0,
+                            &row.range_labels,
+                            &row.base_sqref,
+                            grp.ranges.len(),
+                            row.range_cells,
+                            false,
+                            grp.merged_blocks,
+                            grp.members.len(),
+                            pal,
+                        );
+                        rect = resp.rect;
+                    });
+                },
+            );
+            (out, rect)
+        };
+        let (_, strip_rect) = draw_strip(vec![], 0.0);
+        let c = strip_rect.center();
+        for dx in [6.0_f32, 3.0, 0.0] {
+            let _ = draw_strip(vec![egui::Event::PointerMoved(egui::pos2(c.x - dx, c.y))], 0.02);
+        }
+        let _ = draw_strip(vec![], 0.25);
+        let _ = draw_strip(vec![], 0.25);
+        let (out, _) = draw_strip(vec![], 0.25);
+        let tip_texts = collect_shape_texts(&out.shapes);
+        let joined = tip_texts.join("\n");
+        assert!(
+            joined.contains("2 段，共 7 格"),
+            "CF range tooltip must report deduplicated 7 cells, got:\n{joined}"
+        );
+        assert!(
+            !joined.contains("共 8 格"),
+            "CF range tooltip must not double-count B2 as 8 cells, got:\n{joined}"
+        );
+    }
+}

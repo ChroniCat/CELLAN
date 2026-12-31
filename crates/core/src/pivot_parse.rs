@@ -1409,6 +1409,7 @@ fn parse_pivot_table_xml(
         preserve_formatting,
         show_drill,
         show_headers,
+        show_drop_downs,
         compact_indent,
         page_over_then_down,
         page_wrap,

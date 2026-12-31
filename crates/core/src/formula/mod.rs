@@ -23132,14 +23132,16 @@ impl<'a> Calc<'a> {
 
 fn parse_col_only(s: &str) -> Option<i64> {
     let t = s.trim().trim_start_matches('$');
-    if t.is_empty() || !t.bytes().all(|b| b.is_ascii_alphabetic()) {
+    if t.is_empty() || t.len() > 3 || !t.bytes().all(|b| b.is_ascii_alphabetic()) {
         return None;
     }
     let mut col = 0i64;
     for b in t.bytes() {
-        col = col * 26 + (b.to_ascii_uppercase() - b'A' + 1) as i64;
+        col = col
+            .checked_mul(26)?
+            .checked_add((b.to_ascii_uppercase() - b'A' + 1) as i64)?;
     }
-    let c = col - 1;
+    let c = col.checked_sub(1)?;
     (0..16_384).contains(&c).then_some(c)
 }
 
@@ -23148,7 +23150,7 @@ fn parse_row_only(s: &str) -> Option<i64> {
     if t.is_empty() || !t.bytes().all(|b| b.is_ascii_digit()) {
         return None;
     }
-    let r = t.parse::<i64>().ok()? - 1;
+    let r = t.parse::<i64>().ok()?.checked_sub(1)?;
     (0..1_048_576).contains(&r).then_some(r)
 }
 

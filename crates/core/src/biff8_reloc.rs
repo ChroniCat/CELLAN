@@ -2754,7 +2754,6 @@ fn safe_builtin_format_id(code: &str) -> Option<u16> {
         "d-mmm-yy" => 15,
         "h:mm" => 20,
         "h:mm:ss" => 21,
-        "yyyy-mm-dd h:mm" => 22,
         "@" => 49,
         _ => return None,
     })
@@ -2832,7 +2831,12 @@ fn canon_f32_bits(v: f32) -> u32 {
 }
 
 /// Hash every field of `CellStyle` consistently with `PartialEq` so `a == b => hash(a) == hash(b)`.
+#[cfg(test)]
 fn hash_cell_style(st: &crate::style::CellStyle) -> u64 {
+    hash_cell_style_with_quote(st, false)
+}
+
+fn hash_cell_style_with_quote(st: &crate::style::CellStyle, quote_prefix: bool) -> u64 {
     let mut h = FxHasher::default();
     let flags: u32 = u32::from(st.bold)
         | (u32::from(st.italic) << 1)
@@ -2848,7 +2852,8 @@ fn hash_cell_style(st: &crate::style::CellStyle) -> u64 {
         | (u32::from(st.vert_align) << 11)
         | (u32::from(st.halign) << 14)
         | (u32::from(st.valign) << 18)
-        | (u32::from(st.indent) << 22);
+        | (u32::from(st.indent) << 22)
+        | (u32::from(quote_prefix) << 26);
     h.write_u32(flags);
     h.write_i16(st.rotation);
     h.write_u32(canon_f32_bits(st.size));
@@ -2917,16 +2922,20 @@ pub(crate) struct StyleAppender {
     next_custom_format_id: u16,
     /// Per-XF decoded `Option<CellStyle>` matching `BiffStyleBuilder::finish()`.
     decoded_xfs: Vec<Option<crate::style::CellStyle>>,
+    /// Per-XF `f123Prefix` (`body[4] & 0x08 != 0` / `quotePrefix`).
+    xf_quote: Vec<bool>,
     /// Per-XF `fStyle == 0` flag (only cell XFs may be assigned to cells).
     xf_is_cell: Vec<bool>,
     /// Per-XF `fLocked` bit (`body[4] & 1 != 0`).
     xf_locked: Vec<bool>,
     /// Default cell XF index (typically 15).
     default_cell_xf: u16,
-    /// O(1) hash index: `hash_cell_style(&st) -> ascending cell XF indices`.
+    /// O(1) hash index: `hash_cell_style_with_quote(&st, quote) -> ascending cell XF indices`.
     xf_hash_index: FxHashMap<u64, Vec<u16>>,
-    /// Smallest cell XF index whose decoded style is `None` (implicit default).
+    /// Smallest cell XF index whose decoded style is `(None, false)` (implicit default).
     first_none_cell_xf: Option<u16>,
+    /// Smallest cell XF index whose decoded style is `(None, true)` (implicit default + quotePrefix).
+    first_none_quoted_cell_xf: Option<u16>,
     /// O(1) cache from `Workbook::styles` `style_id` to resolved BIFF8 `ixfe`.
     style_id_cache: FxHashMap<u16, u16>,
     /// Newly appended Globals record bodies.
@@ -3022,7 +3031,7 @@ impl StyleAppender {
             }
         }
 
-        let (decoded_xfs, resolved_fonts) = builder.finish();
+        let (decoded_xfs, xf_quote, resolved_fonts) = builder.finish();
         let orig_xf_count = decoded_xfs.len();
 
         let (default_font_name, default_font_twips, implicit_default) =
@@ -3056,13 +3065,15 @@ impl StyleAppender {
                 ("宋体".to_string(), 220, None)
             };
 
+        let inserted_slot_zero =
+            orig_phys_font_count < 4 && resolved_fonts.len() > orig_phys_font_count;
         let mut font_map: HashMap<StyleFontKey, u16> = HashMap::new();
         for (logical_idx, f) in resolved_fonts.iter().enumerate() {
-            // Skip the synthetic duplicate slot inserted at index 4 (when >=4 fonts) or 0 (when <4).
+            // Skip the synthetic duplicate slot inserted at index 4 (when >=4 fonts) or 0 (when 1-based <4).
             if orig_phys_font_count >= 4 && logical_idx == 4 {
                 continue;
             }
-            if orig_phys_font_count < 4 && logical_idx == 0 {
+            if inserted_slot_zero && logical_idx == 0 {
                 continue;
             }
             let uls = if !f.underline {
@@ -3085,8 +3096,9 @@ impl StyleAppender {
         }
 
         // Build format_map: first non-overridden built-ins, then explicit FORMAT records.
+        // Built-in 22 is intentionally excluded so explicit "yyyy-mm-dd h:mm" emits a custom FORMAT (>= 164).
         let mut format_map: HashMap<String, u16> = HashMap::new();
-        for id in [0u16, 1, 2, 3, 4, 9, 10, 11, 14, 15, 20, 21, 22, 49] {
+        for id in [0u16, 1, 2, 3, 4, 9, 10, 11, 14, 15, 20, 21, 49] {
             if !explicit_formats.contains_key(&id)
                 && let Some(code) = crate::xls_style::biff8_builtin_format(id)
             {
@@ -3110,17 +3122,24 @@ impl StyleAppender {
         let mut xf_hash_index: FxHashMap<u64, Vec<u16>> =
             FxHashMap::with_capacity_and_hasher(orig_xf_count, Default::default());
         let mut first_none_cell_xf: Option<u16> = None;
+        let mut first_none_quoted_cell_xf: Option<u16> = None;
         for (i, decoded) in decoded_xfs.iter().enumerate() {
             if !xf_is_cell[i] {
                 continue;
             }
             if let Ok(ixfe) = u16::try_from(i) {
+                let q = xf_quote.get(i).copied().unwrap_or(false);
                 match decoded {
                     Some(st) => {
                         xf_hash_index
-                            .entry(hash_cell_style(st))
+                            .entry(hash_cell_style_with_quote(st, q))
                             .or_default()
                             .push(ixfe);
+                    }
+                    None if q => {
+                        if first_none_quoted_cell_xf.is_none() {
+                            first_none_quoted_cell_xf = Some(ixfe);
+                        }
                     }
                     None => {
                         if first_none_cell_xf.is_none() {
@@ -3131,11 +3150,15 @@ impl StyleAppender {
             }
         }
 
-        let default_cell_xf = if 15 < orig_xf_count && xf_is_cell[15] && decoded_xfs[15].is_none() {
+        let default_cell_xf = if 15 < orig_xf_count
+            && xf_is_cell[15]
+            && decoded_xfs[15].is_none()
+            && !xf_quote.get(15).copied().unwrap_or(false)
+        {
             15
         } else if let Some(idx) = first_none_cell_xf {
             idx
-        } else if 15 < orig_xf_count && xf_is_cell[15] {
+        } else if 15 < orig_xf_count && xf_is_cell[15] && !xf_quote.get(15).copied().unwrap_or(false) {
             15
         } else {
             (0..orig_xf_count)
@@ -3155,11 +3178,13 @@ impl StyleAppender {
             format_map,
             next_custom_format_id,
             decoded_xfs,
+            xf_quote,
             xf_is_cell,
             xf_locked,
             default_cell_xf,
             xf_hash_index,
             first_none_cell_xf,
+            first_none_quoted_cell_xf,
             style_id_cache: FxHashMap::default(),
             new_fonts: Vec::new(),
             new_formats: Vec::new(),
@@ -3321,11 +3346,14 @@ impl StyleAppender {
         out
     }
 
-    fn find_matching_cell_xf(&self, target: &crate::style::CellStyle) -> Option<u16> {
-        let h = hash_cell_style(target);
+    fn find_matching_cell_xf(&self, target: &crate::style::CellStyle, quote_prefix: bool) -> Option<u16> {
+        let h = hash_cell_style_with_quote(target, quote_prefix);
         let bucket = self.xf_hash_index.get(&h)?;
         for &ixfe in bucket {
-            if self.decoded_xfs[usize::from(ixfe)].as_ref() == Some(target) {
+            let idx = usize::from(ixfe);
+            if self.xf_quote.get(idx).copied().unwrap_or(false) == quote_prefix
+                && self.decoded_xfs[idx].as_ref() == Some(target)
+            {
                 return Some(ixfe);
             }
         }
@@ -3425,7 +3453,8 @@ impl StyleAppender {
         if let Some(&ixfe) = self.style_id_cache.get(&style_id) {
             return Ok(ixfe);
         }
-        let ixfe = self.resolve_or_append(styles.get(style_id))?;
+        let ixfe =
+            self.resolve_or_append_with_quote(styles.get(style_id), styles.quote_of(style_id))?;
         self.style_id_cache.insert(style_id, ixfe);
         Ok(ixfe)
     }
@@ -3433,18 +3462,36 @@ impl StyleAppender {
     /// Resolve `style` to an existing matching cell `ixfe`, or append minimal new
     /// `FORMAT` / `FONT` / `XF` records and return the new `ixfe`.
     pub(crate) fn resolve_or_append(&mut self, style: &crate::style::CellStyle) -> Result<u16> {
+        self.resolve_or_append_with_quote(style, false)
+    }
+
+    pub(crate) fn resolve_or_append_with_quote(
+        &mut self,
+        style: &crate::style::CellStyle,
+        quote_prefix: bool,
+    ) -> Result<u16> {
         if self.matches_implicit_default(style) {
-            if self.decoded_xfs.get(usize::from(self.default_cell_xf)) == Some(&None) {
-                return Ok(self.default_cell_xf);
-            }
-            if let Some(idx) = self.first_none_cell_xf {
+            if !quote_prefix {
+                if self.decoded_xfs.get(usize::from(self.default_cell_xf)) == Some(&None)
+                    && !self
+                        .xf_quote
+                        .get(usize::from(self.default_cell_xf))
+                        .copied()
+                        .unwrap_or(false)
+                {
+                    return Ok(self.default_cell_xf);
+                }
+                if let Some(idx) = self.first_none_cell_xf {
+                    return Ok(idx);
+                }
+            } else if let Some(idx) = self.first_none_quoted_cell_xf {
                 return Ok(idx);
             }
         }
 
         // First try exact match (including existing XFExt true-color XFs).
         let norm = self.normalize_for_match(style);
-        if let Some(ixfe) = self.find_matching_cell_xf(&norm) {
+        if let Some(ixfe) = self.find_matching_cell_xf(&norm, quote_prefix) {
             return Ok(ixfe);
         }
 
@@ -3522,12 +3569,19 @@ impl StyleAppender {
 
         let emit_xfext = self.can_emit_xfext && !ext_props.is_empty();
         if !emit_xfext {
-            if self.matches_implicit_default(&quant)
-                && let Some(idx) = self.first_none_cell_xf
-            {
-                return Ok(idx);
+            if self.matches_implicit_default(&quant) {
+                if !quote_prefix
+                    && let Some(idx) = self.first_none_cell_xf
+                {
+                    return Ok(idx);
+                }
+                if quote_prefix
+                    && let Some(idx) = self.first_none_quoted_cell_xf
+                {
+                    return Ok(idx);
+                }
             }
-            if let Some(ixfe) = self.find_matching_cell_xf(&quant) {
+            if let Some(ixfe) = self.find_matching_cell_xf(&quant, quote_prefix) {
                 return Ok(ixfe);
             }
         }
@@ -3543,7 +3597,9 @@ impl StyleAppender {
         let mut b = [0u8; 20];
         b[0..2].copy_from_slice(&ifnt.to_le_bytes());
         b[2..4].copy_from_slice(&ifmt.to_le_bytes());
-        let prot = u16::from(quant.locked) | (u16::from(quant.hidden) << 1);
+        let prot = u16::from(quant.locked)
+            | (u16::from(quant.hidden) << 1)
+            | (u16::from(quote_prefix) << 3);
         b[4..6].copy_from_slice(&prot.to_le_bytes());
         let biff_halign = match quant.halign {
             4 => 6,
@@ -3579,7 +3635,7 @@ impl StyleAppender {
             | (if quant.valign != 0 { 0x10 } else { 0 })
             | 0x20
             | (if has_biff_fill { 0x40 } else { 0 })
-            | (if !quant.locked || quant.hidden { 0x80 } else { 0 });
+            | (if !quant.locked || quant.hidden || quote_prefix { 0x80 } else { 0 });
 
         let [left, right, top, bottom] = border_codes.map(u32::from);
         let [lc, rc, tc, bc] = border_icvs.map(u32::from);
@@ -3611,14 +3667,19 @@ impl StyleAppender {
         let effective = if emit_xfext { norm } else { quant };
         self.xf_is_cell.push(true);
         self.xf_locked.push(effective.locked);
+        self.xf_quote.push(quote_prefix);
         let decoded = if self.matches_implicit_default(&effective) {
-            if self.first_none_cell_xf.is_none() {
+            if quote_prefix {
+                if self.first_none_quoted_cell_xf.is_none() {
+                    self.first_none_quoted_cell_xf = Some(new_ixfe);
+                }
+            } else if self.first_none_cell_xf.is_none() {
                 self.first_none_cell_xf = Some(new_ixfe);
             }
             None
         } else {
             self.xf_hash_index
-                .entry(hash_cell_style(&effective))
+                .entry(hash_cell_style_with_quote(&effective, quote_prefix))
                 .or_default()
                 .push(new_ixfe);
             Some(effective)
@@ -5026,14 +5087,19 @@ mod tests {
                     continue;
                 }
                 if let Some(st) = sa.decoded_xfs[idx].clone() {
+                    let quote = sa.xf_quote.get(idx).copied().unwrap_or(false);
                     let linear_first = sa
                         .decoded_xfs
                         .iter()
                         .enumerate()
-                        .find(|&(i, x)| sa.xf_is_cell[i] && x.as_ref() == Some(&st))
+                        .find(|&(i, x)| {
+                            sa.xf_is_cell[i]
+                                && sa.xf_quote.get(i).copied().unwrap_or(false) == quote
+                                && x.as_ref() == Some(&st)
+                        })
                         .map(|(i, _)| i as u16);
                     assert_eq!(
-                        sa.find_matching_cell_xf(&st),
+                        sa.find_matching_cell_xf(&st, quote),
                         linear_first,
                         "{rel}: hash index mismatch at XF {idx}"
                     );

@@ -4626,20 +4626,36 @@ fn transform_target_non_cell_items(
                     out.push(TopItem::Record { id, body });
                 }
                 CONDFMT => {
-                    ensure!(body.len() >= 14, "CONDFMT 截断");
-                    let ccf = usize::from(u16le(&body, 0)?);
-                    let flags = u16le(&body, 2)?;
+                    let mut full_body = body;
+                    while let Some(TopItem::Record { id: next_id, .. }) = iter.peek() {
+                        if *next_id != CONTINUE {
+                            break;
+                        }
+                        if let Some(TopItem::Record { body: cb, .. }) = iter.next() {
+                            full_body.extend_from_slice(&cb);
+                        }
+                    }
+                    ensure!(full_body.len() >= 14, "CONDFMT 截断");
+                    let ccf = usize::from(u16le(&full_body, 0)?);
+                    let flags = u16le(&full_body, 2)?;
                     let nid = flags >> 1;
-                    let cref = usize::from(u16le(&body, 12)?);
-                    ensure!(cref >= 1 && body.len() == 14 + cref * 8, "CONDFMT sqref 长度无效");
+                    let cref = usize::from(u16le(&full_body, 12)?);
+                    ensure!(
+                        cref >= 1
+                            && cref
+                                .checked_mul(8)
+                                .and_then(|n| n.checked_add(14))
+                                == Some(full_body.len()),
+                        "CONDFMT sqref 长度无效"
+                    );
                     let mut kept: Vec<(u16, u16, u16, u16)> = Vec::with_capacity(cref);
                     let mut first_kept_old_r: Option<u16> = None;
                     for k in 0..cref {
                         let at = 14 + k * 8;
-                        let r1 = u16le(&body, at)?;
-                        let r2 = u16le(&body, at + 2)?;
-                        let c1 = u16le(&body, at + 4)?;
-                        let c2 = u16le(&body, at + 6)?;
+                        let r1 = u16le(&full_body, at)?;
+                        let r2 = u16le(&full_body, at + 2)?;
+                        let c1 = u16le(&full_body, at + 4)?;
+                        let c2 = u16le(&full_body, at + 6)?;
                         if let Some((nr1, nr2)) = shift.map_row_range_pin_bottom(r1, r2)? {
                             if first_kept_old_r.is_none() {
                                 first_kept_old_r = Some(first_surviving_old_row(r1.min(r2), shift));
@@ -4664,7 +4680,7 @@ fn transform_target_non_cell_items(
                             bc2 = bc2.max(c2);
                         }
                         let mut nb = Vec::with_capacity(14 + kept.len() * 8);
-                        nb.extend_from_slice(&body[0..4]);
+                        nb.extend_from_slice(&full_body[0..4]);
                         nb.extend_from_slice(&br1.to_le_bytes());
                         nb.extend_from_slice(&br2.to_le_bytes());
                         nb.extend_from_slice(&bc1.to_le_bytes());
@@ -4692,7 +4708,27 @@ fn transform_target_non_cell_items(
                             old_anchor_r,
                             new_anchor_r,
                         });
-                        out.push(TopItem::Record { id, body: nb });
+                        if nb.len() <= MAX_BIFF_BODY {
+                            out.push(TopItem::Record { id, body: nb });
+                        } else {
+                            // Keep every 8-byte Ref8U intact across CONTINUE chunks:
+                            // first chunk holds header(14) + 1026 * 8 = 8222 <= 8224,
+                            // each CONTINUE chunk holds up to 1028 * 8 = 8224.
+                            let first_end = 14 + 1026 * 8;
+                            out.push(TopItem::Record {
+                                id,
+                                body: nb[..first_end].to_vec(),
+                            });
+                            let mut off = first_end;
+                            while off < nb.len() {
+                                let end = (off + MAX_BIFF_BODY).min(nb.len());
+                                out.push(TopItem::Record {
+                                    id: CONTINUE,
+                                    body: nb[off..end].to_vec(),
+                                });
+                                off = end;
+                            }
+                        }
                     }
                 }
                 CF => match active_cf.as_mut() {

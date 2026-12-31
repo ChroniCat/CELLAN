@@ -156,6 +156,7 @@ impl SheetApp {
                         });
                 });
                 let mut do_restart_left = false;
+                let mut do_step_out_right = false;
                 ui_kit::footer_split(
                     ui,
                     |ui| {
@@ -180,9 +181,13 @@ impl SheetApp {
                         if ui_kit::secondary_button(ui, tr("关闭", "Close")).clicked() {
                             open = false;
                         }
-                        if step.done {
+                        if step.done && depth == 1 {
                             if ui_kit::primary_button(ui, tr("重新开始", "Restart")).clicked() {
                                 do_restart = true;
+                            }
+                        } else if step.done && depth > 1 {
+                            if ui_kit::primary_button(ui, tr("步出", "Step Out")).clicked() {
+                                do_step_out_right = true;
                             }
                         } else if ui_kit::primary_button(ui, tr("求值", "Evaluate")).clicked() {
                             do_step = true;
@@ -190,17 +195,24 @@ impl SheetApp {
                     },
                 );
                 do_restart |= do_restart_left;
+                do_step_out |= do_step_out_right;
             });
         if do_step {
             dlg.evaluator.step(&self.wb);
             let next = dlg.evaluator.current(&self.wb);
-            if next.done {
+            if dlg.evaluator.depth() == 1 && next.done {
                 dlg.finished_value = Some(next.expr);
             }
         } else if do_step_in {
             dlg.evaluator.step_in(&self.wb);
         } else if do_step_out {
             dlg.evaluator.step_out(&self.wb);
+            let next = dlg.evaluator.current(&self.wb);
+            if dlg.evaluator.depth() == 1 && next.done {
+                dlg.finished_value = Some(next.expr);
+            } else {
+                dlg.finished_value = None;
+            }
         } else if do_restart {
             dlg.evaluator.restart(&self.wb);
             dlg.finished_value = None;

@@ -4405,7 +4405,14 @@ impl Sheet {
             for pr in &mut self.protected_ranges {
                 let mut next_sq = Vec::with_capacity(pr.sqref.len());
                 for &(r1, c1, r2, c2) in &pr.sqref {
-                    if let Some((nr1, nr2)) = del_map.map_range(r1, r2) {
+                    let (lo, hi) = (r1.min(r2), r1.max(r2));
+                    if lo == 0 && hi == max_row {
+                        let m = (0, c1, max_row, c2);
+                        if m != (r1, c1, r2, c2) {
+                            changed = true;
+                        }
+                        next_sq.push(m);
+                    } else if let Some((nr1, nr2)) = del_map.map_range(lo, hi) {
                         let m = (nr1, c1, nr2, c2);
                         if m != (r1, c1, r2, c2) {
                             changed = true;

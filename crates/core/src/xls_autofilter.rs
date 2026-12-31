@@ -854,7 +854,7 @@ pub(crate) fn can_write_sheet(sheet: &Sheet) -> bool {
         if col < c1 || col > c2 || !seen_cols.insert(col) {
             return false;
         }
-        if tf.count == 0 || tf.count > 500 || (tf.percent && tf.count > 100) {
+        if tf.count == 0 || tf.count > TopFilter::max_count(tf.percent) {
             return false;
         }
     }
@@ -962,12 +962,13 @@ fn compute_top_threshold(sheet: &Sheet, r1: u32, r2: u32, col: u32, tf: TopFilte
     if vals.is_empty() {
         return None;
     }
+    let count = TopFilter::clamped_count(tf.percent, tf.count);
     let k = if tf.percent {
-        ((vals.len() as f64) * (tf.count.max(1) as f64) / 100.0)
+        ((vals.len() as f64) * (count as f64) / 100.0)
             .ceil()
             .max(1.0) as usize
     } else {
-        (tf.count as usize).max(1)
+        count as usize
     }
     .min(vals.len());
     let idx = if tf.top { vals.len() - k } else { k - 1 };
@@ -1149,7 +1150,7 @@ pub(crate) fn encode_sheet_autofilter(
         body.extend_from_slice(&i_entry.to_le_bytes());
 
         if let Some(&tf) = f.top_filters.get(&col) {
-            let count = tf.count.clamp(1, if tf.percent { 100 } else { 500 }) as u16;
+            let count = TopFilter::clamped_count(tf.percent, tf.count) as u16;
             let mut grbit = 0x0010u16 | (count << 7);
             if tf.top {
                 grbit |= 0x0020;

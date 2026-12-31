@@ -29,6 +29,42 @@ fn html_escape_into(out: &mut String, s: &str) {
     }
 }
 
+/// Escape text inside a CSS single-quoted string literal (`'...'`).
+fn push_css_single_quoted(out: &mut String, s: &str) {
+    for ch in s.chars() {
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            '\'' => out.push_str("\\'"),
+            '\n' => out.push_str("\\a "),
+            '\r' => out.push_str("\\d "),
+            _ => out.push(ch),
+        }
+    }
+}
+
+/// Escape an HTML double-quoted attribute value (`style="..."`), keeping CSS single quotes intact.
+fn html_attr_escape_into(out: &mut String, s: &str) {
+    let bytes = s.as_bytes();
+    let mut start = 0usize;
+    for (i, &b) in bytes.iter().enumerate() {
+        let esc = match b {
+            b'&' => "&amp;",
+            b'<' => "&lt;",
+            b'>' => "&gt;",
+            b'"' => "&quot;",
+            _ => continue,
+        };
+        if start < i {
+            out.push_str(&s[start..i]);
+        }
+        out.push_str(esc);
+        start = i + 1;
+    }
+    if start < s.len() {
+        out.push_str(&s[start..]);
+    }
+}
+
 /// Compute sorted disjoint visible row intervals within `r1..=r2` in `O(intervals)` using
 /// `HiddenIndices::complement_in` (avoiding per-row scans across 1M rows).
 fn visible_row_intervals(sh: &sheetcore::Sheet, r1: u32, r2: u32) -> Vec<(u32, u32)> {
@@ -316,11 +352,7 @@ impl SheetApp {
             }
             if !st.format.is_empty() {
                 css.push_str("mso-number-format:'");
-                for ch in st.format.chars() {
-                    if ch != '\\' && ch != '\'' {
-                        css.push(ch);
-                    }
-                }
+                push_css_single_quoted(&mut css, &st.format);
                 css.push_str("';");
             }
             match st.halign {
@@ -400,7 +432,7 @@ impl SheetApp {
                 }
                 if !css.is_empty() {
                     out.push_str(" style=\"");
-                    out.push_str(css);
+                    html_attr_escape_into(&mut out, css);
                     out.push('"');
                 }
                 if !wb.is_formula_hidden(si, r, c)

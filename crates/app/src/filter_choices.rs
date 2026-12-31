@@ -62,6 +62,20 @@ fn choice_display_label<'a>(raw: &'a str, formatted: Option<&'a str>) -> Cow<'a,
 }
 
 #[inline]
+fn fold_search_into(text: &str, out: &mut String) {
+    for ch in text.chars().flat_map(char::to_lowercase) {
+        out.push(if ch == '\u{03C2}' { '\u{03C3}' } else { ch });
+    }
+}
+
+#[inline]
+fn fold_search_string(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    fold_search_into(text, &mut out);
+    out
+}
+
+#[inline]
 fn ascii_contains_ci(haystack: &[u8], needle_lower: &[u8]) -> bool {
     let n = needle_lower.len();
     if n == 0 {
@@ -319,7 +333,7 @@ impl Choices {
                     if ascii_contains_ci(lbl.as_bytes(), q_lower.as_bytes()) {
                         return true;
                     }
-                } else if lbl.to_lowercase().contains(q_lower) {
+                } else if fold_search_string(lbl).contains(q_lower) {
                     return true;
                 }
             }
@@ -463,9 +477,7 @@ impl Choices {
                 list.folded_spans.push((u32::MAX, 0));
             } else {
                 let start = list.folded_arena.len() as u32;
-                for ch in value.chars().flat_map(|c| c.to_lowercase()) {
-                    list.folded_arena.push(ch);
-                }
+                fold_search_into(&value, &mut list.folded_arena);
                 let len = list.folded_arena.len() as u32 - start;
                 list.folded_spans.push((start, len));
             }
@@ -521,9 +533,7 @@ impl Choices {
                 list.folded_spans.push((u32::MAX, 0));
             } else {
                 let start = list.folded_arena.len() as u32;
-                for ch in raw.chars().flat_map(|c| c.to_lowercase()) {
-                    list.folded_arena.push(ch);
-                }
+                fold_search_into(&raw, &mut list.folded_arena);
                 let len = list.folded_arena.len() as u32 - start;
                 list.folded_spans.push((start, len));
             }
@@ -533,9 +543,7 @@ impl Choices {
                 list.label_folded_spans.push((u32::MAX - 1, 0));
             } else {
                 let start = list.folded_arena.len() as u32;
-                for ch in lbl.chars().flat_map(|c| c.to_lowercase()) {
-                    list.folded_arena.push(ch);
-                }
+                fold_search_into(&lbl, &mut list.folded_arena);
                 let len = list.folded_arena.len() as u32 - start;
                 list.label_folded_spans.push((start, len));
             }
@@ -562,9 +570,9 @@ impl Choices {
             self.checked_rows_in_shown = self.checked_rows_total;
             return;
         }
-        let q = text.to_lowercase();
+        let q = fold_search_string(text);
         let q_ascii = q.is_ascii();
-        let prev_lower = self.query.to_lowercase();
+        let prev_lower = fold_search_string(&self.query);
         let narrow = !self.all_shown && !prev_lower.is_empty() && q.starts_with(&prev_lower);
         self.query.clear();
         self.query.push_str(text);
@@ -2034,9 +2042,7 @@ impl FilterPopup {
                         list.folded_spans.push((u32::MAX, 0));
                     } else {
                         let start = list.folded_arena.len() as u32;
-                        for ch in raw.chars().flat_map(|c| c.to_lowercase()) {
-                            list.folded_arena.push(ch);
-                        }
+                        fold_search_into(&raw, &mut list.folded_arena);
                         let len = list.folded_arena.len() as u32 - start;
                         list.folded_spans.push((start, len));
                     }
@@ -2046,9 +2052,7 @@ impl FilterPopup {
                         list.label_folded_spans.push((u32::MAX - 1, 0));
                     } else {
                         let start = list.folded_arena.len() as u32;
-                        for ch in lbl.chars().flat_map(|c| c.to_lowercase()) {
-                            list.folded_arena.push(ch);
-                        }
+                        fold_search_into(&lbl, &mut list.folded_arena);
                         let len = list.folded_arena.len() as u32 - start;
                         list.label_folded_spans.push((start, len));
                     }
@@ -5652,3 +5656,148 @@ mod tests {
 
 #[cfg(test)]
 mod m5p2a_l;
+
+#[cfg(test)]
+mod m5p3a_tests {
+    use super::*;
+
+    fn shown_raw_items(list: &Choices) -> Vec<&str> {
+        (0..list.shown_len())
+            .map(|pos| list.items[list.shown_index(pos)].0.as_str())
+            .collect()
+    }
+
+    #[test]
+    fn m5p3a_510_greek_final_sigma_search_and_narrowing_across_list_sizes() {
+        // Test small (3) and large (100_000 / 100_001) styled choice lists.
+        // Place "ABC" at row `n` so `effective_filter_last_row` actually spans all `n` data rows.
+        for n in [3u32, 100_000, 100_001] {
+            let mut wb = Workbook::new_blank();
+            let sh = wb.sheet_mut(0);
+            sh.set(0, 0, Cell { value: Value::Text("Col".into()), formula: None });
+            sh.set(1, 0, Cell { value: Value::Text("ΟΣ".into()), formula: None });
+            sh.set(2, 0, Cell { value: Value::Text("ΟΣΟ".into()), formula: None });
+            sh.set(n, 0, Cell { value: Value::Text("ABC".into()), formula: None });
+            sh.filter = Some(Filter::new(0, 0, n, 0));
+
+            let mut popup = FilterPopup::open_for_range(
+                wb.sheet(0),
+                &wb.styles,
+                wb.date_system,
+                1,
+                (0, 0, n, 0),
+                0,
+                egui::pos2(24.0, 24.0),
+                None,
+            )
+            .expect("filter popup opens");
+
+            // Direct queries with uppercase final sigma ("ΟΣ"), medial sigma ("ΟΣΟ"),
+            // lowercase medial ("οσ"), and lowercase final ("ος").
+            popup.list.sync_search("ΟΣ");
+            assert_eq!(
+                shown_raw_items(&popup.list),
+                vec!["ΟΣ", "ΟΣΟ"],
+                "n={n}: query \"ΟΣ\" must match both ΟΣ and ΟΣΟ"
+            );
+
+            popup.list.sync_search("ΟΣΟ");
+            assert_eq!(
+                shown_raw_items(&popup.list),
+                vec!["ΟΣΟ"],
+                "n={n}: query \"ΟΣΟ\" must match ΟΣΟ"
+            );
+
+            popup.list.sync_search("οσ");
+            assert_eq!(
+                shown_raw_items(&popup.list),
+                vec!["ΟΣ", "ΟΣΟ"],
+                "n={n}: query \"οσ\" must match both ΟΣ and ΟΣΟ"
+            );
+
+            popup.list.sync_search("ος");
+            assert_eq!(
+                shown_raw_items(&popup.list),
+                vec!["ΟΣ", "ΟΣΟ"],
+                "n={n}: query \"ος\" (final sigma) must match both ΟΣ and ΟΣΟ"
+            );
+
+            // Reset, then test incremental narrowing "Ο" -> "ΟΣ" -> "ΟΣΟ".
+            popup.list.sync_search("");
+            assert!(popup.list.all_shown);
+
+            popup.list.sync_search("Ο");
+            assert_eq!(
+                shown_raw_items(&popup.list),
+                vec!["ΟΣ", "ΟΣΟ"],
+                "n={n}: incremental step \"Ο\""
+            );
+
+            popup.list.sync_search("ΟΣ");
+            assert_eq!(
+                shown_raw_items(&popup.list),
+                vec!["ΟΣ", "ΟΣΟ"],
+                "n={n}: incremental step \"Ο\" -> \"ΟΣ\" must preserve both hits"
+            );
+
+            popup.list.sync_search("ΟΣΟ");
+            assert_eq!(
+                shown_raw_items(&popup.list),
+                vec!["ΟΣΟ"],
+                "n={n}: incremental step \"ΟΣ\" -> \"ΟΣΟ\""
+            );
+        }
+
+        // Also verify unstyled Choices::prepare path and styled formatted display labels.
+        let mut wb = Workbook::new_blank();
+        let greek_fmt_sid = wb.styles.intern(sheetcore::style::CellStyle {
+            format: r#"0"ΟΣ""#.into(),
+            ..Default::default()
+        });
+        {
+            let sh = wb.sheet_mut(0);
+            sh.set(0, 0, Cell { value: Value::Text("Col".into()), formula: None });
+            sh.set(1, 0, Cell { value: Value::Text("ΟΣ".into()), formula: None });
+            sh.set(2, 0, Cell { value: Value::Text("ΟΣΟ".into()), formula: None });
+            sh.set(3, 0, Cell { value: Value::Text("ABC".into()), formula: None });
+            sh.set(4, 0, Cell { value: Value::Number(7.0), formula: None });
+            sh.set_style(4, 0, greek_fmt_sid);
+            sh.filter = Some(Filter::new(0, 0, 4, 0));
+        }
+
+        let cancel = AtomicBool::new(false);
+        let empty_changes = HashMap::new();
+        let col_snap = FilterColumn::new(wb.sheet(0), (0, 0, 3, 0), 0);
+        let mut unstyled =
+            Choices::prepare(col_snap, None, &empty_changes, None, &cancel).expect("prepare");
+        unstyled.sync_search("ΟΣ");
+        assert_eq!(shown_raw_items(&unstyled), vec!["ΟΣ", "ΟΣΟ"]);
+        unstyled.sync_search("ος");
+        assert_eq!(shown_raw_items(&unstyled), vec!["ΟΣ", "ΟΣΟ"]);
+
+        // Styled display label "7ΟΣ" (raw value "7") must also match "ΟΣ" and "ος".
+        let mut popup = FilterPopup::open_for_range(
+            wb.sheet(0),
+            &wb.styles,
+            wb.date_system,
+            1,
+            (0, 0, 4, 0),
+            0,
+            egui::pos2(24.0, 24.0),
+            None,
+        )
+        .expect("styled popup opens");
+        popup.list.sync_search("ΟΣ");
+        let hits = shown_raw_items(&popup.list);
+        assert!(
+            hits.contains(&"7ΟΣ") && hits.contains(&"ΟΣ") && hits.contains(&"ΟΣΟ"),
+            "styled display label \"7ΟΣ\" must match \"ΟΣ\", got {hits:?}"
+        );
+        popup.list.sync_search("ος");
+        let hits_final = shown_raw_items(&popup.list);
+        assert!(
+            hits_final.contains(&"7ΟΣ") && hits_final.contains(&"ΟΣ") && hits_final.contains(&"ΟΣΟ"),
+            "styled display label \"7ΟΣ\" must match \"ος\", got {hits_final:?}"
+        );
+    }
+}

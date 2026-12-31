@@ -1,7 +1,7 @@
 use crate::model::CellText;
 
 #[cfg(windows)]
-fn map(units: &[u16], upper: bool, linguistic: bool) -> Vec<u16> {
+fn map_raw(units: &[u16], upper: bool, linguistic: bool) -> Vec<u16> {
     use windows_sys::Win32::Globalization::{
         LCMAP_LINGUISTIC_CASING, LCMAP_LOWERCASE, LCMAP_UPPERCASE, LCMapStringEx,
     };
@@ -47,7 +47,7 @@ fn map(units: &[u16], upper: bool, linguistic: bool) -> Vec<u16> {
 }
 
 #[cfg(not(windows))]
-fn map(units: &[u16], upper: bool, _linguistic: bool) -> Vec<u16> {
+fn map_raw(units: &[u16], upper: bool, _linguistic: bool) -> Vec<u16> {
     let mut out = Vec::new();
     for item in char::decode_utf16(units.iter().copied()) {
         match item {
@@ -67,22 +67,52 @@ fn map(units: &[u16], upper: bool, _linguistic: bool) -> Vec<u16> {
     out
 }
 
+/// Excel's UTF-16 casing leaves surrogates (supplementary plane & lone surrogates),
+/// Roman numerals (U+2160..=U+217F), and combining Greek iota subscript (U+0345) unchanged.
+#[inline]
+fn preserve_unit_in_case_map(unit: u16) -> bool {
+    (0xD800..=0xDFFF).contains(&unit)
+        || (0x2160..=0x217F).contains(&unit)
+        || unit == 0x0345
+}
+
+fn map(units: &[u16], upper: bool, linguistic: bool) -> Vec<u16> {
+    if units.is_empty() {
+        return Vec::new();
+    }
+    if !units.iter().any(|&u| preserve_unit_in_case_map(u)) {
+        return map_raw(units, upper, linguistic);
+    }
+    let mut out = Vec::with_capacity(units.len());
+    let mut i = 0usize;
+    while i < units.len() {
+        let run_start = i;
+        while i < units.len() && !preserve_unit_in_case_map(units[i]) {
+            i += 1;
+        }
+        if i > run_start {
+            out.extend(map_raw(&units[run_start..i], upper, linguistic));
+        }
+        while i < units.len() && preserve_unit_in_case_map(units[i]) {
+            out.push(units[i]);
+            i += 1;
+        }
+    }
+    out
+}
+
 fn word_ends(next: Option<&u16>) -> bool {
     let Some(&unit) = next else { return true };
-    #[cfg(windows)]
-    {
-        use windows_sys::Win32::Globalization::{
-            C1_CNTRL, C1_PUNCT, C1_SPACE, CT_CTYPE1, GetStringTypeW,
-        };
-        let mut kind = 0u16;
-        unsafe {
-            GetStringTypeW(CT_CTYPE1, &unit, 1, &mut kind);
-        }
-        u32::from(kind) & (C1_SPACE | C1_PUNCT | C1_CNTRL) != 0
-    }
-    #[cfg(not(windows))]
-    char::from_u32(unit.into())
-        .is_some_and(|c| c.is_whitespace() || c.is_ascii_punctuation() || c.is_control())
+    // Excel triggers Greek final sigma only at end-of-string or before ASCII
+    // whitespace/punctuation/control; non-ASCII punctuation and NBSP keep medial sigma.
+    u8::try_from(unit).is_ok_and(|b| {
+        b.is_ascii_whitespace() || b.is_ascii_punctuation() || b.is_ascii_control()
+    })
+}
+
+#[inline]
+fn is_proper_letter(c: char) -> bool {
+    c <= '\u{FFFF}' && c != '\u{0345}' && c.is_alphabetic()
 }
 
 pub(super) fn upper(text: &CellText) -> CellText {
@@ -118,7 +148,7 @@ pub(super) fn proper(text: &CellText) -> CellText {
             Ok(c) => {
                 let mut buf = [0; 2];
                 let encoded = c.encode_utf16(&mut buf);
-                let letter = c.is_alphabetic();
+                let letter = is_proper_letter(c);
                 if start_word && letter {
                     out.extend(map(encoded, true, true));
                 } else {

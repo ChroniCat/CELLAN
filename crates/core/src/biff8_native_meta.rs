@@ -226,6 +226,7 @@ pub(super) fn collect_fixed_view_visibility_edits(
 
     let mut edits: Vec<(Range<usize>, Vec<u8>)> = Vec::new();
     let mut bof_to_ws: Vec<Option<usize>> = Vec::new();
+    let mut ws_to_bof: HashMap<usize, u16> = HashMap::new();
     let mut fallback_bof_idx: Option<u16> = None;
     let mut window1_body_range: Option<Range<usize>> = None;
 
@@ -246,8 +247,11 @@ pub(super) fn collect_fixed_view_visibility_edits(
                     let name = decode(raw, wide)?;
                     if let Some(&ws_idx) = ws_by_name.get(name.as_str()) {
                         let sh = &wb.sheets[ws_idx];
-                        if !sh.is_hidden() && fallback_bof_idx.is_none() {
-                            fallback_bof_idx = u16::try_from(bof_idx).ok();
+                        if let Ok(bof_u16) = u16::try_from(bof_idx) {
+                            ws_to_bof.insert(ws_idx, bof_u16);
+                            if !sh.is_hidden() && fallback_bof_idx.is_none() {
+                                fallback_bof_idx = Some(bof_u16);
+                            }
                         }
                         let want_vis = visibility_to_biff8_bits(sh.visibility());
                         let new_byte = (b[4] & !0x03) | want_vis;
@@ -276,19 +280,36 @@ pub(super) fn collect_fixed_view_visibility_edits(
     {
         let b = &data[w1_r.clone()];
         let cur_bof = usize::from(word(b, 10)?);
-        if let Some(Some(cur_ws)) = bof_to_ws.get(cur_bof).copied()
-            && wb.sheets[cur_ws].is_hidden()
-        {
+        let cur_ws = bof_to_ws.get(cur_bof).copied().flatten();
+        let cur_hidden = cur_ws.is_some_and(|ws| wb.sheets[ws].is_hidden());
+        let grouped = word(b, 14)? > 1;
+        if cur_hidden {
             ensure!(
-                word(b, 14)? <= 1,
+                !grouped,
                 "组合选择的工作表不能安全隐藏当前活动表，请先取消工作表组合"
             );
+            let target_bof = wb
+                .visible_active_sheet()
+                .and_then(|ws| ws_to_bof.get(&ws).copied())
+                .unwrap_or(fb_bof);
             edits.push((
                 w1_r.start + 10..w1_r.start + 12,
-                fb_bof.to_le_bytes().to_vec(),
+                target_bof.to_le_bytes().to_vec(),
             ));
-            deactivate_ws = Some(cur_ws);
-            activate_ws = bof_to_ws.get(usize::from(fb_bof)).copied().flatten();
+            deactivate_ws = cur_ws;
+            activate_ws = bof_to_ws.get(usize::from(target_bof)).copied().flatten();
+        } else if wb.active_sheet_dirty
+            && !grouped
+            && let Some(target_ws) = wb.visible_active_sheet()
+            && let Some(&target_bof) = ws_to_bof.get(&target_ws)
+            && usize::from(target_bof) != cur_bof
+        {
+            edits.push((
+                w1_r.start + 10..w1_r.start + 12,
+                target_bof.to_le_bytes().to_vec(),
+            ));
+            deactivate_ws = cur_ws;
+            activate_ws = Some(target_ws);
         }
         let first_bof = usize::from(word(b, 12)?);
         if let Some(Some(first_ws)) = bof_to_ws.get(first_bof).copied()

@@ -6103,12 +6103,15 @@ impl SheetApp {
                                 // 4b. 卡片式对话消息流
                                 let last_can_retry = self.can_retry_ai_round_ui();
                                 let can_restore = self.ai_session_matches_active_doc();
-                                let last_edited_idx = self
-                                    .ai
-                                    .messages
-                                    .iter()
-                                    .rposition(|m| !m.undo_ids.is_empty());
-                                let undo_stack_empty = self.undo.next_undo_id().is_none();
+                                let demo_undo_idx = (ai_demo_enabled()
+                                    && self.undo.depth() == (0, 0))
+                                .then(|| {
+                                    self.ai
+                                        .messages
+                                        .iter()
+                                        .rposition(|m| !m.undo_ids.is_empty())
+                                })
+                                .flatten();
                                 let undo_rev = (self.doc_uid, self.undo.done_revision());
                                 if self.ai.undo_check_rev != Some(undo_rev) {
                                     self.ai.undo_check_rev = Some(undo_rev);
@@ -6338,8 +6341,7 @@ impl SheetApp {
                                             let can_undo = usteps > 0
                                                 && !self.ai.busy
                                                 && (group_undoable
-                                                    || (last_edited_idx == Some(idx)
-                                                        && undo_stack_empty));
+                                                    || demo_undo_idx == Some(idx));
                                             let has_prior_edits = usteps > 0 && !can_undo;
                                             let sig = {
                                                 use std::hash::{Hash, Hasher};
@@ -11598,52 +11600,67 @@ mod grouped_undo_tests {
         let ctx = egui::Context::default();
         let mut app = SheetApp::new_with_context(&ctx, None);
         app.ai.open = true;
-        app.ai.messages = vec![
-            AiMessage {
-                role: AiRole::User,
-                content: "第一轮修改".into(),
-                reasoning: String::new(),
-                reasoning_open: false,
-                tool_logs: Vec::new(),
-                timeline: Vec::new(),
-                error: None,
-                undo_ids: Vec::new(),
-                exported_files: Vec::new(),
-            },
-            AiMessage {
-                role: AiRole::Assistant,
-                content: "已完成第一轮修改。".into(),
-                reasoning: String::new(),
-                reasoning_open: false,
-                tool_logs: Vec::new(),
-                timeline: Vec::new(),
-                error: None,
-                undo_ids: vec![1],
-                exported_files: Vec::new(),
-            },
-            AiMessage {
-                role: AiRole::User,
-                content: "第二轮修改".into(),
-                reasoning: String::new(),
-                reasoning_open: false,
-                tool_logs: Vec::new(),
-                timeline: Vec::new(),
-                error: None,
-                undo_ids: Vec::new(),
-                exported_files: Vec::new(),
-            },
-            AiMessage {
-                role: AiRole::Assistant,
-                content: "已完成第二轮修改。".into(),
-                reasoning: String::new(),
-                reasoning_open: false,
-                tool_logs: Vec::new(),
-                timeline: Vec::new(),
-                error: None,
-                undo_ids: vec![2],
-                exported_files: Vec::new(),
-            },
-        ];
+        app.ai.bound_doc_uid = Some(app.doc_uid);
+        app.ai.messages.push(AiMessage {
+            role: AiRole::User,
+            content: "第一轮修改".into(),
+            reasoning: String::new(),
+            reasoning_open: false,
+            tool_logs: Vec::new(),
+            timeline: Vec::new(),
+            error: None,
+            undo_ids: Vec::new(),
+            exported_files: Vec::new(),
+        });
+        app.ai.messages.push(AiMessage {
+            role: AiRole::Assistant,
+            content: "已完成第一轮修改。".into(),
+            reasoning: String::new(),
+            reasoning_open: false,
+            tool_logs: Vec::new(),
+            timeline: Vec::new(),
+            error: None,
+            undo_ids: Vec::new(),
+            exported_files: Vec::new(),
+        });
+        let tool1 = ToolCallSpec {
+            name: "set_cells".into(),
+            arguments: json!({"edits": [{"cell": "A1", "value": 1}]}),
+        };
+        let AiToolOutput::Ready(_, res1) = app.execute_ai_tool(&tool1, &ctx) else {
+            panic!("expected immediate tool1 result");
+        };
+        assert_eq!(res1["ok"], true);
+        app.ai.messages.push(AiMessage {
+            role: AiRole::User,
+            content: "第二轮修改".into(),
+            reasoning: String::new(),
+            reasoning_open: false,
+            tool_logs: Vec::new(),
+            timeline: Vec::new(),
+            error: None,
+            undo_ids: Vec::new(),
+            exported_files: Vec::new(),
+        });
+        app.ai.messages.push(AiMessage {
+            role: AiRole::Assistant,
+            content: "已完成第二轮修改。".into(),
+            reasoning: String::new(),
+            reasoning_open: false,
+            tool_logs: Vec::new(),
+            timeline: Vec::new(),
+            error: None,
+            undo_ids: Vec::new(),
+            exported_files: Vec::new(),
+        });
+        let tool2 = ToolCallSpec {
+            name: "set_cells".into(),
+            arguments: json!({"edits": [{"cell": "A1", "value": 2}]}),
+        };
+        let AiToolOutput::Ready(_, res2) = app.execute_ai_tool(&tool2, &ctx) else {
+            panic!("expected immediate tool2 result");
+        };
+        assert_eq!(res2["ok"], true);
 
         let raw = egui::RawInput {
             screen_rect: Some(egui::Rect::from_min_size(
@@ -13343,3 +13360,144 @@ mod m5p2c_n957_frame;
 
 #[cfg(test)]
 mod m5p2d_style_limit;
+
+#[cfg(test)]
+mod m5p3a_tests {
+    use super::*;
+
+    fn visible_ai_texts(app: &mut SheetApp, ctx: &egui::Context) -> Vec<String> {
+        fn scan(shape: &egui::epaint::Shape, clip: Rect, out: &mut Vec<String>) {
+            match shape {
+                egui::epaint::Shape::Text(t) => {
+                    if t.visual_bounding_rect().intersects(clip) {
+                        out.push(t.galley.text().to_owned());
+                    }
+                }
+                egui::epaint::Shape::Vec(v) => {
+                    for s in v {
+                        scan(s, clip, out);
+                    }
+                }
+                _ => {}
+            }
+        }
+        let screen = Rect::from_min_size(egui::Pos2::ZERO, Vec2::new(1640.0, 1050.0));
+        app.ai.scroll_bottom = true;
+        let mut last = Vec::new();
+        for _ in 0..4 {
+            let out = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    ..Default::default()
+                },
+                |ctx| app.draw_ai_panel(ctx),
+            );
+            last.clear();
+            for cs in &out.shapes {
+                scan(&cs.shape, screen.intersect(cs.clip_rect), &mut last);
+            }
+        }
+        last
+    }
+
+    #[test]
+    fn m5p3a_965_ai_undo_button_hidden_after_ctrl_z_empties_stack() {
+        let _env = crate::test_env::TestEnv::new("m5p3a-965-ai-undo-empty");
+        crate::i18n::sync_current_lang(crate::i18n::AppLang::ZhCn);
+        let ctx = egui::Context::default();
+        crate::install_fonts(&ctx);
+        let mut app = SheetApp::new_with_context(&ctx, None);
+        app.workspace.has_open_workbook = true;
+        app.workspace.show_start = false;
+        app.app.autosave = false;
+        app.doc.collab.auto_share = false;
+        app.ai.open = true;
+        app.ai.bound_doc_uid = Some(app.doc_uid);
+
+        app.ai.messages.push(AiMessage {
+            role: AiRole::User,
+            content: "在 A1 填入 5".into(),
+            reasoning: String::new(),
+            reasoning_open: false,
+            tool_logs: Vec::new(),
+            timeline: Vec::new(),
+            error: None,
+            undo_ids: Vec::new(),
+            exported_files: Vec::new(),
+        });
+        app.ai.messages.push(AiMessage {
+            role: AiRole::Assistant,
+            content: "已在 A1 填入 5。".into(),
+            reasoning: String::new(),
+            reasoning_open: false,
+            tool_logs: Vec::new(),
+            timeline: Vec::new(),
+            error: None,
+            undo_ids: Vec::new(),
+            exported_files: Vec::new(),
+        });
+
+        let tool = ToolCallSpec {
+            name: "set_cells".into(),
+            arguments: json!({"edits": [{"cell": "A1", "value": 5}]}),
+        };
+        let AiToolOutput::Ready(_, res) = app.execute_ai_tool(&tool, &ctx) else {
+            panic!("expected immediate tool execution");
+        };
+        assert_eq!(res["ok"], true);
+        assert_eq!(app.wb.sheet(0).value(0, 0), Value::Number(5.0));
+        assert_eq!(app.ai.messages[1].undo_ids, vec![1]);
+        assert!(app.undo.can_undo());
+
+        // 1. Immediately after AI edit, the turn-undo button is shown.
+        let texts_after_ai = visible_ai_texts(&mut app, &ctx);
+        assert!(
+            texts_after_ai.iter().any(|t| t == "撤销本轮表格编辑"),
+            "AI undo button should be visible immediately after AI edit: {texts_after_ai:?}"
+        );
+
+        // 2. Normal Ctrl+Z empties the undo stack: the AI turn-undo button must NOT stay rendered.
+        app.do_undo(false);
+        assert_eq!(app.wb.sheet(0).value(0, 0), Value::Empty);
+        assert!(!app.undo.can_undo());
+        let texts_after_undo = visible_ai_texts(&mut app, &ctx);
+        assert!(
+            !texts_after_undo.iter().any(|t| t == "撤销本轮表格编辑"),
+            "AI undo button must be hidden after Ctrl+Z empties the undo stack: {texts_after_undo:?}"
+        );
+
+        // 3. Normal Ctrl+Y redo restores the AI edit on the undo stack: button becomes available again.
+        app.do_undo(true);
+        assert_eq!(app.wb.sheet(0).value(0, 0), Value::Number(5.0));
+        assert!(app.undo.can_group_undo(&app.ai.messages[1].undo_ids));
+        let texts_after_redo = visible_ai_texts(&mut app, &ctx);
+        assert!(
+            texts_after_redo.iter().any(|t| t == "撤销本轮表格编辑"),
+            "AI undo button should return after Ctrl+Y redo: {texts_after_redo:?}"
+        );
+
+        // 4. Independent non-overlapping manual edit on B1 keeps grouped undo available.
+        app.sel = (0, 1);
+        app.sel_end = (0, 1);
+        app.begin_edit(Some("200".into()));
+        assert!(app.commit_edit(None));
+        assert!(app.undo.can_group_undo(&app.ai.messages[1].undo_ids));
+        let texts_after_disjoint = visible_ai_texts(&mut app, &ctx);
+        assert!(
+            texts_after_disjoint.iter().any(|t| t == "撤销本轮表格编辑"),
+            "AI undo button should stay available after non-overlapping B1 edit: {texts_after_disjoint:?}"
+        );
+
+        // 5. Overlapping manual edit on A1 blocks grouped undo: button must hide.
+        app.sel = (0, 0);
+        app.sel_end = (0, 0);
+        app.begin_edit(Some("999".into()));
+        assert!(app.commit_edit(None));
+        assert!(!app.undo.can_group_undo(&app.ai.messages[1].undo_ids));
+        let texts_after_overlap = visible_ai_texts(&mut app, &ctx);
+        assert!(
+            !texts_after_overlap.iter().any(|t| t == "撤销本轮表格编辑"),
+            "AI undo button must hide after overlapping edit on A1: {texts_after_overlap:?}"
+        );
+    }
+}

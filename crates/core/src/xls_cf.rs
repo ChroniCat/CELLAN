@@ -188,7 +188,7 @@ fn parse_condfmt(body: &[u8]) -> Option<ParsedCondFmt> {
         return None;
     }
     let ccf = usize::from(u16le(body, 0)?);
-    if ccf == 0 {
+    if !(1..=MAX_CF_RULES_PER_CONDFMT).contains(&ccf) {
         return None;
     }
     let flags = u16le(body, 2)?;

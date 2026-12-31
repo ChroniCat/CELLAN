@@ -14,6 +14,7 @@ fn m5p2d_1157_copy_invite_dispatches_once_in_both_languages() {
             page: 5,
             wb_path: None,
             wb_title: None,
+            has_vba: false,
             sheet_count: 2,
             cell_count: 0,
             link_count: 0,

@@ -1302,6 +1302,7 @@ pub(crate) fn preflight_biff(path: &Path) -> Result<Option<BiffPreflight>> {
                                 None => formula_scan_incomplete = true,
                             }
                         } else {
+                            formula_scan_incomplete = true;
                             reference_records_complete = false;
                         }
                     }
@@ -1315,6 +1316,7 @@ pub(crate) fn preflight_biff(path: &Path) -> Result<Option<BiffPreflight>> {
                                 None => formula_scan_incomplete = true,
                             }
                         } else {
+                            formula_scan_incomplete = true;
                             reference_records_complete = false;
                         }
                     }
@@ -1326,9 +1328,15 @@ pub(crate) fn preflight_biff(path: &Path) -> Result<Option<BiffPreflight>> {
                                 Some(false) => has_unsafe_formula = true,
                                 None => formula_scan_incomplete = true,
                             }
+                        } else {
+                            formula_scan_incomplete = true;
+                            reference_records_complete = false;
                         }
                     }
-                    0x0006 | 0x04BC | 0x0221 => reference_records_complete = false,
+                    0x0006 | 0x04BC | 0x0221 => {
+                        formula_scan_incomplete = true;
+                        reference_records_complete = false;
+                    }
                     0x005D if preserved_drawing_object(body) => has_names_or_drawings = true,
                     0x00EC => has_names_or_drawings = true, // MSODRAWING
                     0x01B2 | 0x01BE => {

@@ -2564,6 +2564,34 @@ pub struct TopFilter {
     pub percent: bool,
 }
 
+impl TopFilter {
+    pub const MAX_ITEMS: u32 = 500;
+    pub const MAX_PERCENT: u32 = 100;
+
+    #[inline]
+    pub fn max_count(percent: bool) -> u32 {
+        if percent {
+            Self::MAX_PERCENT
+        } else {
+            Self::MAX_ITEMS
+        }
+    }
+
+    #[inline]
+    pub fn clamped_count(percent: bool, count: u32) -> u32 {
+        count.clamp(1, Self::max_count(percent))
+    }
+
+    #[inline]
+    pub fn normalized(self) -> Self {
+        Self {
+            top: self.top,
+            count: Self::clamped_count(self.percent, self.count),
+            percent: self.percent,
+        }
+    }
+}
+
 /// 动态筛选：高于/低于平均值与动态日期（OOXML `<dynamicFilter>`）
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum DynamicFilter {
@@ -4772,10 +4800,11 @@ impl Filter {
                 }
             }
             let thresh = if !vals.is_empty() {
+                let count = TopFilter::clamped_count(tf.percent, tf.count);
                 let k = if tf.percent {
-                    ((vals.len() as f64) * (tf.count.max(1) as f64) / 100.0).ceil().max(1.0) as usize
+                    ((vals.len() as f64) * (count as f64) / 100.0).ceil().max(1.0) as usize
                 } else {
-                    (tf.count as usize).max(1)
+                    count as usize
                 }
                 .min(vals.len());
                 let idx = if tf.top { vals.len() - k } else { k - 1 };

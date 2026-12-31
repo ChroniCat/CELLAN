@@ -1969,7 +1969,7 @@ impl SheetApp {
                 let cell_st = self
                     .wb
                     .styles
-                    .get(self.wb.sheet(self.sheet_idx).style_of(r, c))
+                    .for_display(self.wb.sheet(self.sheet_idx).style_of(r, c))
                     .clone();
                 let sh = self.wb.sheet(self.sheet_idx);
                 let input = sh.input_state(r, c);

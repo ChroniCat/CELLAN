@@ -1158,14 +1158,9 @@ pub struct HeaderContext {
     pub time_str: String,
 }
 
-fn current_date_time_strings() -> (String, String) {
-    // 无外部 chrono 依赖：按系统时间转 UTC+8/本地日期（或直接用系统 epoch 计算公历年月日时分）
-    let secs = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_secs() as i64)
-        .unwrap_or(0);
-    // 默认东八区（与中文桌面环境一致）
-    let local = secs + 8 * 3600;
+/// 按给定的 Unix 秒数与相对 UTC 偏移秒数格式化打印页眉日期 (`YYYY-MM-DD`) 与时间 (`HH:MM`)。
+pub(crate) fn format_date_time_with_offset(unix_secs: i64, offset_secs: i64) -> (String, String) {
+    let local = unix_secs.saturating_add(offset_secs);
     let days = local.div_euclid(86_400);
     let rem = local.rem_euclid(86_400);
     let hh = rem / 3600;
@@ -1182,6 +1177,55 @@ fn current_date_time_strings() -> (String, String) {
     let m = if mp < 10 { mp + 3 } else { mp - 9 };
     let y = if m <= 2 { y + 1 } else { y };
     (format!("{y:04}-{m:02}-{d:02}"), format!("{hh:02}:{mm:02}"))
+}
+
+#[cfg(windows)]
+fn current_date_time_strings() -> (String, String) {
+    #[repr(C)]
+    struct SystemTime {
+        year: u16,
+        month: u16,
+        dow: u16,
+        day: u16,
+        hour: u16,
+        minute: u16,
+        second: u16,
+        ms: u16,
+    }
+    unsafe extern "system" {
+        fn GetLocalTime(st: *mut SystemTime);
+    }
+    let mut st = SystemTime {
+        year: 0,
+        month: 0,
+        dow: 0,
+        day: 0,
+        hour: 0,
+        minute: 0,
+        second: 0,
+        ms: 0,
+    };
+    unsafe { GetLocalTime(&mut st) };
+    if st.year >= 1970 && (1..=12).contains(&st.month) && (1..=31).contains(&st.day) {
+        return (
+            format!("{:04}-{:02}-{:02}", st.year, st.month, st.day),
+            format!("{:02}:{:02}", st.hour, st.minute),
+        );
+    }
+    let secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0);
+    format_date_time_with_offset(secs, 0)
+}
+
+#[cfg(not(windows))]
+fn current_date_time_strings() -> (String, String) {
+    let secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0);
+    format_date_time_with_offset(secs, 0)
 }
 
 impl HeaderContext {

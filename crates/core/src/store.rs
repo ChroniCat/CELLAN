@@ -13706,14 +13706,16 @@ impl Store {
         }
     }
 
-    /// 单列范围内的连续访问：跨页拼接（零 dense_cache 物化）
+    /// 单列范围内的连续访问：跨页拼接（零 dense_cache 物化），按 `r - r1` 严格对齐，空页与空行补默认空单元格
     pub fn column_span(&self, r1: u32, r2: u32, c: u32) -> Vec<Cow<'_, Cell>> {
-        let mut out = Vec::new();
         if r1 > r2 {
-            return out;
+            return Vec::new();
         }
+        let total = (r2 - r1) as usize + 1;
+        let mut out = Vec::with_capacity(total);
         let p1 = r1 / PAGE_ROWS;
         let p2 = r2 / PAGE_ROWS;
+        let mut next_row = r1;
         for (pi, page) in self.iter_pages_in(p1, p2) {
             if !page.has_col(c) {
                 continue;
@@ -13724,6 +13726,12 @@ impl Store {
             let end = ((r2 - base) as usize + 1).min(slab.len());
             if start >= end {
                 continue;
+            }
+            let seg_start = base + start as u32;
+            if seg_start > next_row {
+                out.resize_with(out.len() + (seg_start - next_row) as usize, || {
+                    Cow::Owned(Cell::default())
+                });
             }
             match slab.as_ref() {
                 ColSlab::Numbers(ns) => {
@@ -13758,6 +13766,10 @@ impl Store {
                     }
                 }
             }
+            next_row = base + end as u32;
+        }
+        if out.len() < total {
+            out.resize_with(total, || Cow::Owned(Cell::default()));
         }
         out
     }

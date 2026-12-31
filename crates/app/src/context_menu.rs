@@ -84,23 +84,20 @@ impl InsertCountBuf {
         }
     }
 
-    fn parsed(&self, kind: CtxInlineCount) -> u32 {
+    fn max_for(kind: CtxInlineCount) -> u32 {
         match kind {
-            CtxInlineCount::Rows | CtxInlineCount::RowsBelow => {
-                parse_insert_count(self.text(kind), MAX_INSERT_ROWS)
-            }
-            CtxInlineCount::Cols | CtxInlineCount::ColsRight => {
-                parse_insert_count(self.text(kind), MAX_INSERT_COLS)
-            }
+            CtxInlineCount::Rows | CtxInlineCount::RowsBelow => MAX_INSERT_ROWS,
+            CtxInlineCount::Cols | CtxInlineCount::ColsRight => MAX_INSERT_COLS,
         }
     }
 
+    fn parsed(&self, kind: CtxInlineCount) -> Option<u32> {
+        parse_insert_count(self.text(kind), Self::max_for(kind))
+    }
+
     fn step(&mut self, kind: CtxInlineCount, delta: i32) {
-        let max_val = match kind {
-            CtxInlineCount::Rows | CtxInlineCount::RowsBelow => MAX_INSERT_ROWS,
-            CtxInlineCount::Cols | CtxInlineCount::ColsRight => MAX_INSERT_COLS,
-        };
-        let cur = self.parsed(kind) as i64;
+        let max_val = Self::max_for(kind);
+        let cur = self.parsed(kind).unwrap_or(1) as i64;
         let next = (cur + delta as i64).clamp(1, max_val as i64) as u32;
         *self.text_mut(kind) = next.to_string();
         self.mark_edited(kind);
@@ -117,23 +114,35 @@ fn count_input_id(menu_id: egui::Id, kind: CtxInlineCount) -> egui::Id {
 }
 
 fn sanitize_count_input(text: &mut String, kind: CtxInlineCount) {
-    text.retain(|ch| ch.is_ascii_digit());
-    let max_digits = match kind {
-        CtxInlineCount::Rows | CtxInlineCount::RowsBelow => 7,
-        CtxInlineCount::Cols | CtxInlineCount::ColsRight => 5,
+    text.retain(|ch| !ch.is_control());
+    let max_chars = match kind {
+        CtxInlineCount::Rows | CtxInlineCount::RowsBelow => 12,
+        CtxInlineCount::Cols | CtxInlineCount::ColsRight => 10,
     };
-    if text.len() > max_digits {
-        text.truncate(max_digits);
+    if text.chars().count() > max_chars {
+        let cut = text
+            .char_indices()
+            .nth(max_chars)
+            .map_or(text.len(), |(i, _)| i);
+        text.truncate(cut);
     }
 }
 
-fn parse_insert_count(text: &str, max_val: u32) -> u32 {
-    text.trim()
-        .parse::<u32>()
-        .ok()
-        .filter(|&v| v >= 1)
-        .map(|v| v.min(max_val))
-        .unwrap_or(1)
+fn parse_insert_count(text: &str, max_val: u32) -> Option<u32> {
+    let trimmed = text.trim();
+    if trimmed.is_empty() || !trimmed.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    trimmed.parse::<u32>().ok().filter(|&v| v >= 1 && v <= max_val)
+}
+
+fn invalid_count_hint(kind: CtxInlineCount) -> String {
+    let max_val = InsertCountBuf::max_for(kind);
+    if crate::i18n::is_en() {
+        format!("Enter an integer between 1 and {max_val}")
+    } else {
+        format!("请输入 1–{max_val} 之间的整数")
+    }
 }
 
 fn select_all_text_edit(ctx: &egui::Context, input_id: egui::Id, char_len: usize) {
@@ -145,21 +154,25 @@ fn select_all_text_edit(ctx: &egui::Context, input_id: egui::Id, char_len: usize
     st.store(ctx, input_id);
 }
 
-fn resolve_insert_action(act: CtxAct, buf: &InsertCountBuf) -> CtxAct {
+fn resolve_insert_action(act: CtxAct, buf: &InsertCountBuf) -> Result<CtxAct, CtxInlineCount> {
     match act {
-        CtxAct::InsertRows if buf.is_edited(CtxInlineCount::Rows) => {
-            CtxAct::InsertRowsCount(buf.parsed(CtxInlineCount::Rows))
-        }
-        CtxAct::InsertRowsBelow if buf.is_edited(CtxInlineCount::RowsBelow) => {
-            CtxAct::InsertRowsBelowCount(buf.parsed(CtxInlineCount::RowsBelow))
-        }
-        CtxAct::InsertCols if buf.is_edited(CtxInlineCount::Cols) => {
-            CtxAct::InsertColsCount(buf.parsed(CtxInlineCount::Cols))
-        }
-        CtxAct::InsertColsRight if buf.is_edited(CtxInlineCount::ColsRight) => {
-            CtxAct::InsertColsRightCount(buf.parsed(CtxInlineCount::ColsRight))
-        }
-        other => other,
+        CtxAct::InsertRows if buf.is_edited(CtxInlineCount::Rows) => buf
+            .parsed(CtxInlineCount::Rows)
+            .map(CtxAct::InsertRowsCount)
+            .ok_or(CtxInlineCount::Rows),
+        CtxAct::InsertRowsBelow if buf.is_edited(CtxInlineCount::RowsBelow) => buf
+            .parsed(CtxInlineCount::RowsBelow)
+            .map(CtxAct::InsertRowsBelowCount)
+            .ok_or(CtxInlineCount::RowsBelow),
+        CtxAct::InsertCols if buf.is_edited(CtxInlineCount::Cols) => buf
+            .parsed(CtxInlineCount::Cols)
+            .map(CtxAct::InsertColsCount)
+            .ok_or(CtxInlineCount::Cols),
+        CtxAct::InsertColsRight if buf.is_edited(CtxInlineCount::ColsRight) => buf
+            .parsed(CtxInlineCount::ColsRight)
+            .map(CtxAct::InsertColsRightCount)
+            .ok_or(CtxInlineCount::ColsRight),
+        other => Ok(other),
     }
 }
 
@@ -786,12 +799,15 @@ impl MenuPanel<'_> {
                     .min;
                 ui.painter().galley(unit_pos, unit_galley, secondary);
 
+                let count_valid = self.count_buf.parsed(count_kind).is_some();
                 let box_fill = if row.enabled {
                     pal.dialog_bg
                 } else {
                     pal.surface_subtle()
                 };
-                let box_stroke = if input_focused {
+                let box_stroke = if row.enabled && !count_valid {
+                    Stroke::new(1.5_f32, pal.err_fg)
+                } else if input_focused {
                     Stroke::new(1.5_f32, pal.accent)
                 } else if row.enabled && box_hovered {
                     Stroke::new(1.0_f32, pal.text_weak)
@@ -843,6 +859,11 @@ impl MenuPanel<'_> {
                     if ui_kit::text_edit_enter_submitted(ui, &te) {
                         result.submitted_count = Some(count_kind);
                     }
+                    let te = if !count_valid {
+                        te.on_hover_text(invalid_count_hint(count_kind))
+                    } else {
+                        te
+                    };
                     let count_a11y = match count_kind {
                         CtxInlineCount::Rows => crate::i18n::pick("在上方插入行数", "Rows to insert above"),
                         CtxInlineCount::RowsBelow => crate::i18n::pick("在下方插入行数", "Rows to insert below"),
@@ -1468,15 +1489,26 @@ impl SheetApp {
         }
         if let Some(ckind) = submitted_count {
             ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, Key::Enter));
-            action = Some(match ckind {
-                CtxInlineCount::Rows => CtxAct::InsertRows,
-                CtxInlineCount::RowsBelow => CtxAct::InsertRowsBelow,
-                CtxInlineCount::Cols => CtxAct::InsertCols,
-                CtxInlineCount::ColsRight => CtxAct::InsertColsRight,
-            });
+            if count_buf.parsed(ckind).is_some() {
+                action = Some(match ckind {
+                    CtxInlineCount::Rows => CtxAct::InsertRows,
+                    CtxInlineCount::RowsBelow => CtxAct::InsertRowsBelow,
+                    CtxInlineCount::Cols => CtxAct::InsertCols,
+                    CtxInlineCount::ColsRight => CtxAct::InsertColsRight,
+                });
+            } else {
+                self.status = invalid_count_hint(ckind);
+                action = None;
+            }
         }
         if let Some(a) = action {
-            action = Some(resolve_insert_action(a, &count_buf));
+            match resolve_insert_action(a, &count_buf) {
+                Ok(resolved) => action = Some(resolved),
+                Err(ckind) => {
+                    self.status = invalid_count_hint(ckind);
+                    action = None;
+                }
+            }
         }
         if kind == CtxKind::Cell {
             self.draw_mini_toolbar(ctx, parent);
@@ -1620,5 +1652,236 @@ mod ctx_menu_cache_tests {
         app.sel = (5, 5);
         app.sel_end = (5, 5);
         assert!(!app.selection_has_dv(), "moving selection out of DV must invalidate");
+    }
+}
+
+#[cfg(test)]
+mod m5p3a_tests {
+    use super::*;
+    use crate::ctx_menu_ops::{CtxMenuState, ctx_row_top};
+    use sheetcore::{Cell, Value};
+
+    fn run_menu(app: &mut SheetApp, ctx: &egui::Context, events: Vec<egui::Event>) {
+        let modifiers = events
+            .iter()
+            .find_map(|e| match e {
+                egui::Event::Key { modifiers, .. } => Some(*modifiers),
+                _ => None,
+            })
+            .unwrap_or_default();
+        let raw = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1280.0, 880.0))),
+            events,
+            modifiers,
+            ..Default::default()
+        };
+        let _ = ctx.run(raw, |ctx| app.ctx_menu_window(ctx));
+    }
+
+    fn click_menu(app: &mut SheetApp, ctx: &egui::Context, pos: Pos2) {
+        for pressed in [true, false] {
+            run_menu(
+                app,
+                ctx,
+                vec![
+                    egui::Event::PointerMoved(pos),
+                    egui::Event::PointerButton {
+                        pos,
+                        button: egui::PointerButton::Primary,
+                        pressed,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ],
+            );
+        }
+    }
+
+    fn key_press(key: Key) -> egui::Event {
+        egui::Event::Key {
+            key,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        }
+    }
+
+    #[test]
+    fn m5p3a_1195_inline_insert_count_rejects_decimal_zero_alpha_and_empty() {
+        let _env = crate::test_env::TestEnv::new("m5p3a-1195-inline-insert-count");
+        crate::i18n::sync_current_lang(crate::i18n::AppLang::ZhCn);
+
+        enum InputCase {
+            Text(&'static str),
+            ClearEmpty,
+        }
+
+        // Row header context menu: valid int ("3") inserts 3 rows; "0", "1.5", "abc", and empty
+        // must be rejected without silently inserting 15 rows or defaulting to 1 row.
+        let row_cases = [
+            ("valid_3", InputCase::Text("3"), Some(15u32)),
+            ("zero", InputCase::Text("0"), None),
+            ("decimal_1_5", InputCase::Text("1.5"), None),
+            ("alpha_abc", InputCase::Text("abc"), None),
+            ("empty", InputCase::ClearEmpty, None),
+        ];
+        for (name, input, expected_footer_row) in row_cases {
+            let ctx = egui::Context::default();
+            crate::install_fonts(&ctx);
+            let mut app = SheetApp::new_with_context(&ctx, None);
+            app.workspace.show_start = false;
+            app.workspace.has_open_workbook = true;
+            app.doc.collab.auto_share = false;
+            app.app.autosave = false;
+            app.app.prefs.backup_enabled = false;
+            app.wb.sheet_mut(0).set(
+                12,
+                0,
+                Cell {
+                    value: Value::Text("footer".into()),
+                    formula: None,
+                },
+            );
+            app.sel = (1, 0);
+            app.sel_end = (2, 16_383);
+            app.interaction.ctx_menu = Some(CtxMenuState {
+                pos: egui::pos2(80.0, 115.0),
+                frame: ctx.cumulative_pass_nr(),
+                sub: None,
+                kind: CtxKind::Rows,
+                idx: 1,
+                key: 0,
+                sub_key: 0,
+            });
+            for _ in 0..4 {
+                run_menu(&mut app, &ctx, vec![]);
+            }
+            let m = app.interaction.ctx_rects[0];
+            let rows = app.head_ctx_menu_rows(false);
+            let row_idx = rows
+                .iter()
+                .position(|r| r.act == Some(CtxAct::InsertRows))
+                .expect("InsertRows row in row header context menu");
+            let y = ctx_row_top(&rows, row_idx, m.top() + 4.0) + CTX_ROW_H * 0.5;
+            click_menu(&mut app, &ctx, egui::pos2(m.right() - 50.0, y));
+
+            let input_id = count_input_id(
+                egui::Id::new("worksheet_context_menu"),
+                CtxInlineCount::Rows,
+            );
+            assert!(
+                ctx.memory(|mem| mem.has_focus(input_id)),
+                "case {name}: inline row-count box must gain focus on click"
+            );
+
+            match input {
+                InputCase::Text(s) => {
+                    run_menu(&mut app, &ctx, vec![egui::Event::Text(s.into())]);
+                }
+                InputCase::ClearEmpty => {
+                    run_menu(&mut app, &ctx, vec![key_press(Key::Backspace)]);
+                }
+            }
+            run_menu(&mut app, &ctx, vec![key_press(Key::Enter)]);
+            run_menu(&mut app, &ctx, vec![]);
+
+            let footer_row = (0..50u32).find(|&r| app.wb.display_cell(0, r, 0) == "footer");
+            if let Some(target_row) = expected_footer_row {
+                assert_eq!(
+                    footer_row,
+                    Some(target_row),
+                    "case {name}: expected footer shifted to row {target_row}"
+                );
+                assert_eq!(app.undo.depth(), (1, 0), "case {name}: valid insert records 1 undo");
+                assert!(
+                    app.interaction.ctx_menu.is_none(),
+                    "case {name}: valid commit must close context menu"
+                );
+            } else {
+                assert_eq!(
+                    footer_row,
+                    Some(12),
+                    "case {name}: invalid input must NOT insert rows (footer moved to {footer_row:?})"
+                );
+                assert_eq!(
+                    app.undo.depth(),
+                    (0, 0),
+                    "case {name}: invalid input must NOT push undo history"
+                );
+                assert!(
+                    app.interaction.ctx_menu.is_some(),
+                    "case {name}: invalid input must keep menu open for correction"
+                );
+            }
+        }
+
+        // Column header context menu: verify valid "3" inserts 3 columns and "1.5" is rejected.
+        for (name, text, expected_col) in [("col_valid_3", "3", Some(15u32)), ("col_decimal_1_5", "1.5", None)] {
+            let ctx = egui::Context::default();
+            crate::install_fonts(&ctx);
+            let mut app = SheetApp::new_with_context(&ctx, None);
+            app.workspace.show_start = false;
+            app.workspace.has_open_workbook = true;
+            app.doc.collab.auto_share = false;
+            app.app.autosave = false;
+            app.app.prefs.backup_enabled = false;
+            app.wb.sheet_mut(0).set(
+                0,
+                12,
+                Cell {
+                    value: Value::Text("sentinel".into()),
+                    formula: None,
+                },
+            );
+            app.sel = (0, 1);
+            app.sel_end = (1_048_575, 2);
+            app.interaction.ctx_menu = Some(CtxMenuState {
+                pos: egui::pos2(80.0, 115.0),
+                frame: ctx.cumulative_pass_nr(),
+                sub: None,
+                kind: CtxKind::Cols,
+                idx: 1,
+                key: 0,
+                sub_key: 0,
+            });
+            for _ in 0..4 {
+                run_menu(&mut app, &ctx, vec![]);
+            }
+            let m = app.interaction.ctx_rects[0];
+            let rows = app.head_ctx_menu_rows(true);
+            let row_idx = rows
+                .iter()
+                .position(|r| r.act == Some(CtxAct::InsertCols))
+                .expect("InsertCols row in column header context menu");
+            let y = ctx_row_top(&rows, row_idx, m.top() + 4.0) + CTX_ROW_H * 0.5;
+            click_menu(&mut app, &ctx, egui::pos2(m.right() - 50.0, y));
+
+            let input_id = count_input_id(
+                egui::Id::new("worksheet_context_menu"),
+                CtxInlineCount::Cols,
+            );
+            assert!(
+                ctx.memory(|mem| mem.has_focus(input_id)),
+                "case {name}: inline col-count box must gain focus on click"
+            );
+            run_menu(&mut app, &ctx, vec![egui::Event::Text(text.into())]);
+            run_menu(&mut app, &ctx, vec![key_press(Key::Enter)]);
+            run_menu(&mut app, &ctx, vec![]);
+
+            let sentinel_col = (0..50u32).find(|&c| app.wb.display_cell(0, 0, c) == "sentinel");
+            if let Some(target_col) = expected_col {
+                assert_eq!(sentinel_col, Some(target_col), "case {name}");
+                assert_eq!(app.undo.depth(), (1, 0), "case {name}");
+                assert!(app.interaction.ctx_menu.is_none(), "case {name}");
+            } else {
+                assert_eq!(
+                    sentinel_col,
+                    Some(12),
+                    "case {name}: invalid decimal must NOT insert columns (sentinel moved to {sentinel_col:?})"
+                );
+                assert_eq!(app.undo.depth(), (0, 0), "case {name}");
+                assert!(app.interaction.ctx_menu.is_some(), "case {name}");
+            }
+        }
     }
 }

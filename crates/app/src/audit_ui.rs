@@ -4861,7 +4861,7 @@ impl SheetApp {
             .and_then(|p| p.file_stem())
             .and_then(|s| s.to_str())
             .unwrap_or("未命名");
-        let ext = if self.wb.has_vba { "xlsm" } else { "xlsx" };
+        let ext = crate::backstage_ui::clean_copy_ext(self.wb.has_vba);
         let dest = match std::env::var("SC_CLEAN_EXPORT") {
             Ok(p) if !p.trim().is_empty() => Some(PathBuf::from(p)),
             _ => crate::native_dialog::FileDialog::new()
@@ -6056,8 +6056,19 @@ impl SheetApp {
                         self.opt_in_audit_for_current_workbook(false);
                     }
                 }
+                let clean_lbl = if self.wb.has_vba {
+                    crate::i18n::pick(
+                        "导出对外副本（无审计记录）(.xlsm)…",
+                        "Export copy without audit history (.xlsm)…",
+                    )
+                } else {
+                    crate::i18n::pick(
+                        "导出对外副本（无审计记录）(.xlsx)…",
+                        "Export copy without audit history (.xlsx)…",
+                    )
+                };
                 if self.wb.audit.log.is_some()
-                    && ui_kit::secondary_button(ui, crate::i18n::pick("导出对外副本（无审计记录）(.xlsx)…", "Export copy without audit history (.xlsx)…")).clicked()
+                    && ui_kit::secondary_button(ui, clean_lbl).clicked()
                 {
                     *close = true;
                     self.export_clean_copy_dialog();
@@ -6552,8 +6563,19 @@ impl SheetApp {
                         do_export_csv = true;
                     }
                     if log_opt.is_some() {
+                        let clean_tip = if self.wb.has_vba {
+                            crate::i18n::pick(
+                                "生成不含审计记录的脱敏 .xlsm，用于发给外部客户/供应商",
+                                "Create a shareable .xlsm copy without audit records",
+                            )
+                        } else {
+                            crate::i18n::pick(
+                                "生成不含审计记录的脱敏 .xlsx，用于发给外部客户/供应商",
+                                "Create a shareable .xlsx copy without audit records",
+                            )
+                        };
                         if ui_kit::compact_button(ui, crate::i18n::pick("导出干净副本…", "Export clean copy…"))
-                            .on_hover_text(crate::i18n::pick("生成不含审计记录的脱敏 .xlsx，用于发给外部客户/供应商", "Create a shareable .xlsx copy without audit records"))
+                            .on_hover_text(clean_tip)
                             .clicked()
                         {
                             do_export_clean = true;

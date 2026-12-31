@@ -782,7 +782,10 @@ fn same_axis_styles(
     let mut ca = a.first().copied();
     let mut cb = b.first().copied();
     while let (Some(sa), Some(sb)) = (ca, cb) {
-        if sa.start != sb.start || base_wb.styles.get(sa.style_id) != wb.styles.get(sb.style_id) {
+        if sa.start != sb.start
+            || base_wb.styles.get(sa.style_id) != wb.styles.get(sb.style_id)
+            || base_wb.styles.quote_of(sa.style_id) != wb.styles.quote_of(sb.style_id)
+        {
             return false;
         }
         let ov_end = sa.end.min(sb.end);
@@ -1133,7 +1136,7 @@ struct StyleEquiv {
 impl StyleEquiv {
     fn new(base: &crate::style::StyleTable, wb: &crate::style::StyleTable) -> Self {
         use std::hash::{Hash, Hasher};
-        let quick_hash = |st: &CellStyle| -> u64 {
+        let quick_hash = |st: &CellStyle, quote: bool| -> u64 {
             let mut h = std::collections::hash_map::DefaultHasher::new();
             st.bold.hash(&mut h);
             st.italic.hash(&mut h);
@@ -1146,35 +1149,51 @@ impl StyleEquiv {
             st.halign.hash(&mut h);
             st.valign.hash(&mut h);
             st.wrap.hash(&mut h);
+            quote.hash(&mut h);
             h.finish()
         };
         let mut buckets: HashMap<u64, Vec<u32>> = HashMap::with_capacity(base.len().max(wb.len()));
-        let mut unique: Vec<&CellStyle> = Vec::with_capacity(base.len().max(wb.len()));
+        let mut unique: Vec<(&CellStyle, bool)> = Vec::with_capacity(base.len().max(wb.len()));
         fn intern_ref<'a>(
             buckets: &mut HashMap<u64, Vec<u32>>,
-            unique: &mut Vec<&'a CellStyle>,
-            quick_hash: &impl Fn(&CellStyle) -> u64,
+            unique: &mut Vec<(&'a CellStyle, bool)>,
+            quick_hash: &impl Fn(&CellStyle, bool) -> u64,
             st: &'a CellStyle,
+            quote: bool,
         ) -> u32 {
-            let h = quick_hash(st);
+            let h = quick_hash(st, quote);
             let list = buckets.entry(h).or_default();
             for &id in list.iter() {
-                if unique[id as usize] == st {
+                if unique[id as usize] == (st, quote) {
                     return id;
                 }
             }
             let id = unique.len() as u32;
-            unique.push(st);
+            unique.push((st, quote));
             list.push(id);
             id
         }
         let mut base_canon = Vec::with_capacity(base.len());
         for i in 0..base.len() {
-            base_canon.push(intern_ref(&mut buckets, &mut unique, &quick_hash, base.get(i as u16)));
+            let sid = i as u16;
+            base_canon.push(intern_ref(
+                &mut buckets,
+                &mut unique,
+                &quick_hash,
+                base.get(sid),
+                base.quote_of(sid),
+            ));
         }
         let mut wb_canon = Vec::with_capacity(wb.len());
         for i in 0..wb.len() {
-            wb_canon.push(intern_ref(&mut buckets, &mut unique, &quick_hash, wb.get(i as u16)));
+            let sid = i as u16;
+            wb_canon.push(intern_ref(
+                &mut buckets,
+                &mut unique,
+                &quick_hash,
+                wb.get(sid),
+                wb.quote_of(sid),
+            ));
         }
         let shared = base_canon.len().min(wb_canon.len());
         let identity_same = (0..shared).all(|i| base_canon[i] == wb_canon[i]);
@@ -2104,7 +2123,11 @@ fn same_effective_cell_styles(
     }
     let shared_len = before_wb.styles.len().min(after_wb.styles.len());
     let same_slot: Vec<bool> = (0..shared_len)
-        .map(|i| before_wb.styles.get(i as u16) == after_wb.styles.get(i as u16))
+        .map(|i| {
+            let sid = i as u16;
+            before_wb.styles.get(sid) == after_wb.styles.get(sid)
+                && before_wb.styles.quote_of(sid) == after_wb.styles.quote_of(sid)
+        })
         .collect();
     if before.styles == after.styles
         && before_wb.styles.len() == after_wb.styles.len()
@@ -2117,6 +2140,7 @@ fn same_effective_cell_styles(
             same_slot[sid_b as usize]
         } else {
             before_wb.styles.get(sid_b) == after_wb.styles.get(sid_a)
+                && before_wb.styles.quote_of(sid_b) == after_wb.styles.quote_of(sid_a)
         }
     };
     before
@@ -3165,9 +3189,11 @@ fn verify_one_sheet_roundtrip(
 
     // 2. Effective cell styles (exact match against projected BIFF8 styles for edited cells).
     for (&(r, c), expected_st) in proj_map {
-        let actual_st = roundtrip.styles.get(s_rt.style_of(r, c));
+        let rt_sid = s_rt.style_of(r, c);
+        let actual_st = roundtrip.styles.get(rt_sid);
         ensure!(
-            actual_st == expected_st,
+            actual_st == expected_st
+                && roundtrip.styles.quote_of(rt_sid) == wb.styles.quote_of(s_wb.style_of(r, c)),
             "复开后工作表「{}」单元格 ({}, {}) 样式不一致",
             s_wb.name,
             r + 1,
@@ -3208,9 +3234,14 @@ fn verify_one_sheet_roundtrip(
     for (spans, stored, axis) in axes {
         for &(first, _, style) in spans {
             // The palette may change a colour. A default style is read back as no style.
-            let styled = style.is_some_and(|id| wb.styles.get(id) != wb.styles.get(0));
+            let styled = style.is_some_and(|id| {
+                wb.styles.get(id) != wb.styles.get(0) || wb.styles.quote_of(id) != wb.styles.quote_of(0)
+            });
             ensure!(
-                stored.get(&first).is_some_and(|&id| roundtrip.styles.get(id) != roundtrip.styles.get(0)) == styled,
+                stored.get(&first).is_some_and(|&id| {
+                    roundtrip.styles.get(id) != roundtrip.styles.get(0)
+                        || roundtrip.styles.quote_of(id) != roundtrip.styles.quote_of(0)
+                }) == styled,
                 "复开后工作表「{}」第 {} {axis}的整{axis}格式不一致",
                 s_wb.name,
                 first + 1
@@ -4202,6 +4233,7 @@ pub(crate) fn cache_baseline(digest: [u8; 32], wb: &Workbook, diag: &LoadDiag, c
     snap.file_sharing_dirty = false;
     snap.links_removed = false;
     snap.names_dirty = false;
+    snap.active_sheet_dirty = false;
     snap.dirty = false;
     let entry = Biff8BaselineEntry {
         digest,

@@ -3952,6 +3952,34 @@ pub(super) fn call_by_id_in(
         FuncId::Upper => r(|| lift_unary(args, |v| Ok(FValue::Text(super::casing::upper(&v.cell_text()?))))),
         FuncId::Proper => r(|| lift_unary(args, |v| Ok(FValue::Text(super::casing::proper(&v.cell_text()?))))),
         FuncId::Trim => r(|| lift_unary(args, |v| {
+            if let FValue::Text(ct) = v
+                && let Some(units) = ct.unpaired_units()
+            {
+                let is_trim_u16 = |u: u16| u == 0x0020 || u == 0x3000;
+                let start = units
+                    .iter()
+                    .position(|&u| !is_trim_u16(u))
+                    .unwrap_or(units.len());
+                let end = units[start..]
+                    .iter()
+                    .rposition(|&u| !is_trim_u16(u))
+                    .map_or(start, |p| start + p + 1);
+                let trimmed = &units[start..end];
+                let mut out = Vec::with_capacity(trimmed.len());
+                let mut prev_space = false;
+                for &u in trimmed {
+                    if is_trim_u16(u) {
+                        if !prev_space {
+                            out.push(u);
+                            prev_space = true;
+                        }
+                    } else {
+                        out.push(u);
+                        prev_space = false;
+                    }
+                }
+                return Ok(FValue::Text(crate::model::CellText::from_utf16(out)));
+            }
             let owned;
             let s: &str = match v {
                 FValue::Text(ct) => ct.as_ref(),
@@ -4043,13 +4071,13 @@ pub(super) fn call_by_id_in(
             Ok(FValue::Text(out.finish()))
         }),
         FuncId::Rept => r(|| {
-            let s = text(args, 0)?;
+            let ct = arg(args, 0).cell_text()?;
             let n_f = num(args, 1)?;
             if !n_f.is_finite() || n_f < 0.0 {
                 return Err(ErrKind::Value);
             }
             let n_trunc = n_f.trunc();
-            if s.is_empty() || n_trunc == 0.0 {
+            if ct.is_empty() || n_trunc == 0.0 {
                 return Ok(FValue::Text(crate::model::CellText::default()));
             }
             if n_trunc > 32_767.0 {
@@ -4057,28 +4085,44 @@ pub(super) fn call_by_id_in(
             }
             let n = n_trunc as usize;
             // The cell limit counts UTF-16 units, so an emoji counts twice.
-            let unit_len = s.encode_utf16().count();
+            let unit_len = ct.utf16_len();
             if unit_len
                 .checked_mul(n)
                 .is_none_or(|t| t > crate::cell_text::CELL_TEXT_MAX_UTF16)
             {
                 return Err(ErrKind::Value);
             }
-            Ok(FValue::Text(crate::model::CellText::from_interned_owned(s.repeat(n))))
+            if let Some(units) = ct.unpaired_units() {
+                return Ok(FValue::Text(crate::model::CellText::from_utf16(
+                    units.repeat(n),
+                )));
+            }
+            Ok(FValue::Text(crate::model::CellText::from_interned_owned(
+                ct.as_ref().repeat(n),
+            )))
         }),
         FuncId::Substitute => r(|| lift_args(args, 4, |v| {
-            let s = v.first().copied().unwrap_or(&FValue::Empty).to_text()?;
-            let old = v.get(1).copied().unwrap_or(&FValue::Empty).to_text()?;
-            let new = v.get(2).copied().unwrap_or(&FValue::Empty).to_text()?;
+            let s_ct = v.first().copied().unwrap_or(&FValue::Empty).cell_text()?;
+            let old_ct = v.get(1).copied().unwrap_or(&FValue::Empty).cell_text()?;
+            let new_ct = v.get(2).copied().unwrap_or(&FValue::Empty).cell_text()?;
+            if s_ct.unpaired_units().is_some()
+                || old_ct.unpaired_units().is_some()
+                || new_ct.unpaired_units().is_some()
+            {
+                return substitute_utf16(&s_ct, &old_ct, &new_ct, v.get(3).copied());
+            }
+            let s: &str = s_ct.as_ref();
+            let old: &str = old_ct.as_ref();
+            let new: &str = new_ct.as_ref();
             match v.get(3) {
                 None => {
                     if old.is_empty() {
-                        return Ok(FValue::Text(crate::model::CellText::from_interned_owned(s)));
+                        return Ok(FValue::Text(s_ct.into_interned()));
                     }
-                    if !substitute_all_fits(&s, &old, &new) {
+                    if !substitute_all_fits(s, old, new) {
                         return Err(ErrKind::Value);
                     }
-                    Ok(FValue::Text(crate::model::CellText::from_interned_owned(s.replace(&old, &new))))
+                    Ok(FValue::Text(crate::model::CellText::from_interned_owned(s.replace(old, new))))
                 }
                 Some(nth_v) => {
                     let nth_f = nth_v.to_number()?;
@@ -4086,17 +4130,17 @@ pub(super) fn call_by_id_in(
                         return Err(ErrKind::Value);
                     }
                     if old.is_empty() {
-                        return Ok(FValue::Text(crate::model::CellText::from_interned_owned(s)));
+                        return Ok(FValue::Text(s_ct.into_interned()));
                     }
                     let nth = nth_f.trunc();
                     if nth > s.len() as f64 + 1.0 {
-                        return Ok(FValue::Text(crate::model::CellText::from_interned_owned(s)));
+                        return Ok(FValue::Text(s_ct.into_interned()));
                     }
                     // With instance_num Excel counts overlapping matches.
                     let step = old.chars().next().unwrap().len_utf8();
                     let mut start = 0;
                     for occurrence in 1..=nth as usize {
-                        let Some(pos) = s[start..].find(&old) else { break };
+                        let Some(pos) = s[start..].find(old) else { break };
                         let pos = start + pos;
                         if occurrence == nth as usize {
                             let bytes = (s.len() - old.len())
@@ -4108,13 +4152,13 @@ pub(super) fn call_by_id_in(
                             }) {
                                 return Err(ErrKind::Value);
                             }
-                            let mut out = s;
-                            out.replace_range(pos..pos + old.len(), &new);
+                            let mut out = s.to_owned();
+                            out.replace_range(pos..pos + old.len(), new);
                             return Ok(FValue::Text(crate::model::CellText::from_interned_owned(out)));
                         }
                         start = pos + step;
                     }
-                    Ok(FValue::Text(crate::model::CellText::from_interned_owned(s)))
+                    Ok(FValue::Text(s_ct.into_interned()))
                 }
             }
         })),
@@ -5770,6 +5814,96 @@ fn ipmt_calc(rate: f64, per: f64, p: f64, pv_: f64, t: f64) -> f64 {
 /// Microsoft documents `#VALUE!` past that, the same error as `&`, REPT and SUBSTITUTE.
 fn append_join_text(out: &mut crate::cell_text::CellTextBuffer, text: &crate::model::CellText) -> Result<(), ErrKind> {
     if out.try_push(text) { Ok(()) } else { Err(ErrKind::Value) }
+}
+
+/// UTF-16 code-unit `SUBSTITUTE` preserving unpaired surrogates.
+fn substitute_utf16(
+    s_ct: &crate::model::CellText,
+    old_ct: &crate::model::CellText,
+    new_ct: &crate::model::CellText,
+    nth_opt: Option<&FValue>,
+) -> Result<FValue, ErrKind> {
+    let su = s_ct.utf16();
+    let ou = old_ct.utf16();
+    let nu = new_ct.utf16();
+    match nth_opt {
+        None => {
+            if ou.is_empty() {
+                return Ok(FValue::Text(s_ct.clone()));
+            }
+            let mut hits = 0usize;
+            let mut pos = 0usize;
+            while pos + ou.len() <= su.len() {
+                if let Some(rel) = su[pos..].windows(ou.len()).position(|w| w == ou.as_ref()) {
+                    hits += 1;
+                    pos += rel + ou.len();
+                } else {
+                    break;
+                }
+            }
+            if hits == 0 {
+                return Ok(FValue::Text(s_ct.clone()));
+            }
+            let final_len = hits
+                .checked_mul(nu.len())
+                .and_then(|added| (su.len() - hits * ou.len()).checked_add(added))
+                .ok_or(ErrKind::Value)?;
+            if final_len > crate::cell_text::CELL_TEXT_MAX_UTF16 {
+                return Err(ErrKind::Value);
+            }
+            let mut out = Vec::with_capacity(final_len);
+            let mut cur = 0usize;
+            while cur + ou.len() <= su.len() {
+                if let Some(rel) = su[cur..].windows(ou.len()).position(|w| w == ou.as_ref()) {
+                    out.extend_from_slice(&su[cur..cur + rel]);
+                    out.extend_from_slice(nu.as_ref());
+                    cur += rel + ou.len();
+                } else {
+                    break;
+                }
+            }
+            out.extend_from_slice(&su[cur..]);
+            Ok(FValue::Text(crate::model::CellText::from_utf16(out)))
+        }
+        Some(nth_v) => {
+            let nth_f = nth_v.to_number()?;
+            if !nth_f.is_finite() || nth_f < 1.0 {
+                return Err(ErrKind::Value);
+            }
+            if ou.is_empty() {
+                return Ok(FValue::Text(s_ct.clone()));
+            }
+            let nth = nth_f.trunc();
+            if nth > su.len() as f64 + 1.0 {
+                return Ok(FValue::Text(s_ct.clone()));
+            }
+            let mut start = 0usize;
+            for occurrence in 1..=nth as usize {
+                if start + ou.len() > su.len() {
+                    break;
+                }
+                let Some(rel) = su[start..].windows(ou.len()).position(|w| w == ou.as_ref()) else {
+                    break;
+                };
+                let pos = start + rel;
+                if occurrence == nth as usize {
+                    let final_len = (su.len() - ou.len())
+                        .checked_add(nu.len())
+                        .ok_or(ErrKind::Value)?;
+                    if final_len > crate::cell_text::CELL_TEXT_MAX_UTF16 {
+                        return Err(ErrKind::Value);
+                    }
+                    let mut out = Vec::with_capacity(final_len);
+                    out.extend_from_slice(&su[..pos]);
+                    out.extend_from_slice(nu.as_ref());
+                    out.extend_from_slice(&su[pos + ou.len()..]);
+                    return Ok(FValue::Text(crate::model::CellText::from_utf16(out)));
+                }
+                start = pos + 1;
+            }
+            Ok(FValue::Text(s_ct.clone()))
+        }
+    }
 }
 
 /// Whether `SUBSTITUTE(s, old, new)` (every non-overlapping match, like `str::replace`)

@@ -667,8 +667,35 @@ pub(crate) fn cf_blocks_xml_with_tables(blocks: &[crate::cf::CfBlock], formula_n
                 CfKind::TimePeriod { period, dxf } => {
                     let tp = period.as_ooxml();
                     let anchor = b.ranges.first().map(|r| format!("{}{}", crate::model::col_label(r.1), r.0 + 1)).unwrap_or_else(|| "A1".into());
+                    let fml = match period {
+                        crate::cf::TimePeriod::Today => format!("FLOOR({anchor},1)=TODAY()"),
+                        crate::cf::TimePeriod::Yesterday => format!("FLOOR({anchor},1)=TODAY()-1"),
+                        crate::cf::TimePeriod::Tomorrow => format!("FLOOR({anchor},1)=TODAY()+1"),
+                        crate::cf::TimePeriod::Last7Days => {
+                            format!("AND(TODAY()-FLOOR({anchor},1)<=6,FLOOR({anchor},1)<=TODAY())")
+                        }
+                        crate::cf::TimePeriod::ThisWeek => format!(
+                            "AND(TODAY()-ROUNDDOWN({anchor},0)<=WEEKDAY(TODAY())-1,ROUNDDOWN({anchor},0)-TODAY()<=7-WEEKDAY(TODAY()))"
+                        ),
+                        crate::cf::TimePeriod::LastWeek => format!(
+                            "AND(TODAY()-ROUNDDOWN({anchor},0)<=WEEKDAY(TODAY())+6,TODAY()-ROUNDDOWN({anchor},0)>=WEEKDAY(TODAY()))"
+                        ),
+                        crate::cf::TimePeriod::NextWeek => format!(
+                            "AND(ROUNDDOWN({anchor},0)-TODAY()>(7-WEEKDAY(TODAY())),ROUNDDOWN({anchor},0)-TODAY()<(15-WEEKDAY(TODAY())))"
+                        ),
+                        crate::cf::TimePeriod::ThisMonth => {
+                            format!("AND(MONTH({anchor})=MONTH(TODAY()),YEAR({anchor})=YEAR(TODAY()))")
+                        }
+                        crate::cf::TimePeriod::LastMonth => format!(
+                            "AND(MONTH({anchor})=MONTH(DATE(YEAR(TODAY()),MONTH(TODAY())-1,1)),YEAR({anchor})=YEAR(DATE(YEAR(TODAY()),MONTH(TODAY())-1,1)))"
+                        ),
+                        crate::cf::TimePeriod::NextMonth => format!(
+                            "AND(MONTH({anchor})=MONTH(DATE(YEAR(TODAY()),MONTH(TODAY())+1,1)),YEAR({anchor})=YEAR(DATE(YEAR(TODAY()),MONTH(TODAY())+1,1)))"
+                        ),
+                    };
                     out.push_str(&format!(
-                        "<cfRule type=\"timePeriod\" timePeriod=\"{tp}\" dxfId=\"{dxf}\" priority=\"{prio}\"{stop}><formula>FLOOR({anchor},1)=TODAY()</formula></cfRule>"
+                        "<cfRule type=\"timePeriod\" timePeriod=\"{tp}\" dxfId=\"{dxf}\" priority=\"{prio}\"{stop}><formula>{}</formula></cfRule>",
+                        crate::xml_text::text(&fml)
                     ));
                 }
                 CfKind::Blanks { blank, dxf } => {
@@ -2452,7 +2479,7 @@ pub fn auto_filter_xml_with_dxfs(
                 "<filterColumn colId=\"{col_id}\"><top10 top=\"{}\" percent=\"{}\" val=\"{}\"/></filterColumn>",
                 if tf.top { 1 } else { 0 },
                 if tf.percent { 1 } else { 0 },
-                tf.count.max(1)
+                crate::sort_filter::TopFilter::clamped_count(tf.percent, tf.count)
             ));
             continue;
         }

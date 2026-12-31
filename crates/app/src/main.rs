@@ -14327,6 +14327,7 @@ impl SheetApp {
             page,
             wb_path,
             wb_title,
+            has_vba: self.wb.has_vba,
             sheet_count: self.wb.sheets.len(),
             cell_count: self.wb.sheet(self.sheet_idx).len(),
             link_count: self.wb.links.len(),
@@ -23990,3 +23991,12 @@ mod m5p2d_input;
 
 #[cfg(test)]
 mod m5p2d_trace;
+
+#[cfg(test)]
+mod m5p3a_io_tests;
+
+#[cfg(test)]
+mod m5p3a_pivot_ui_tests;
+
+#[cfg(test)]
+mod m5p3a_ui_tests;

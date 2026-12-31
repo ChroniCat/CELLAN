@@ -2552,8 +2552,16 @@ impl SheetApp {
                                                     );
                                                     let p_txt = sheetcore::style::format_value(&pos_v, &c);
                                                     let n_txt = sheetcore::style::format_value(&neg_v, &c);
-                                                    let p_col = resolve_preview_color(sheetcore::style::format_color(&pos_v, &c), pal);
-                                                    let pair = format!("{p_txt} / {n_txt}");
+                                                    let p_col = if st_id >= 2 {
+                                                        resolve_preview_color(sheetcore::style::format_color(&pos_v, &c), pal)
+                                                    } else {
+                                                        pal.text_weak
+                                                    };
+                                                    let n_col = if st_id >= 2 {
+                                                        resolve_preview_color(sheetcore::style::format_color(&neg_v, &c), pal)
+                                                    } else {
+                                                        pal.text_weak
+                                                    };
                                                     let selected = self.dialogs.format.fmt_num_pct_style == st_id;
                                                     let pfont = if selected {
                                                         ui_kit::medium_in(ui.ctx(), ui_kit::T_BODY)
@@ -2561,15 +2569,20 @@ impl SheetApp {
                                                         FontId::proportional(ui_kit::T_BODY)
                                                     };
                                                     let pcol_ink = if selected && !pal.theme.is_dark() { pal.accent_hover } else { pal.text };
-                                                    let sec_col = if st_id >= 2 { p_col } else { pal.text_weak };
-                                                    if fmt_option_row(
+                                                    let preview_segs = [
+                                                        (p_txt.as_str(), p_col),
+                                                        (" / ", pal.text_weak),
+                                                        (n_txt.as_str(), n_col),
+                                                    ];
+                                                    if ui_kit::dialog_option_row_segments(
                                                         ui,
                                                         24.0,
                                                         selected,
                                                         tr(zh, en_l),
                                                         pcol_ink,
                                                         pfont,
-                                                        Some((&pair, sec_col, false)),
+                                                        &preview_segs,
+                                                        false,
                                                     )
                                                     .clicked()
                                                     {
@@ -4155,5 +4168,131 @@ impl SheetApp {
     /// 一体化打印与出版工作室 (`Ctrl+P`)：委托至 `print_studio::draw_print_studio`
     pub(crate) fn draw_print_preview_wps(&mut self, ctx: &egui::Context) {
         self.draw_print_studio(ctx);
+    }
+}
+
+#[cfg(test)]
+mod m5p3a_tests {
+    use super::*;
+
+    fn find_row_y(out: &egui::FullOutput, label: &str) -> Option<f32> {
+        out.shapes.iter().find_map(|s| match &s.shape {
+            egui::Shape::Text(t) if t.galley.text() == label => {
+                let rect = Rect::from_min_size(t.pos, t.galley.size());
+                s.clip_rect.contains(rect.center()).then_some(rect.center().y)
+            }
+            _ => None,
+        })
+    }
+
+    /// Resolve the actual painted color of a substring on a specific option row,
+    /// supporting both multi-section `LayoutJob` and separate `Shape::Text` pieces.
+    fn painted_color_on_row(out: &egui::FullOutput, row_y: f32, needle: &str) -> Option<Color32> {
+        fn scan(shape: &egui::Shape, clip: Rect, row_y: f32, needle: &str) -> Option<Color32> {
+            match shape {
+                egui::Shape::Text(t) => {
+                    let rect = Rect::from_min_size(t.pos, t.galley.size());
+                    if !clip.contains(rect.center()) || (rect.center().y - row_y).abs() > 4.0 {
+                        return None;
+                    }
+                    for sec in &t.galley.job.sections {
+                        let seg = &t.galley.job.text[sec.byte_range.clone()];
+                        if seg.contains(needle) {
+                            let col = if let Some(ov) = t.override_text_color {
+                                ov
+                            } else if sec.format.color != Color32::PLACEHOLDER {
+                                sec.format.color
+                            } else {
+                                t.fallback_color
+                            };
+                            return Some(col);
+                        }
+                    }
+                    None
+                }
+                egui::Shape::Vec(v) => v.iter().find_map(|s| scan(s, clip, row_y, needle)),
+                _ => None,
+            }
+        }
+        out.shapes
+            .iter()
+            .find_map(|cs| scan(&cs.shape, cs.clip_rect, row_y, needle))
+    }
+
+    #[test]
+    fn m5p3a_990_percent_presets_render_independent_positive_and_negative_colors() {
+        let _env = crate::test_env::TestEnv::new("m5p3a-990-percent-preview");
+        let ctx = egui::Context::default();
+        crate::install_fonts(&ctx);
+        crate::i18n::sync_current_lang(crate::i18n::AppLang::ZhCn);
+
+        let mut app = SheetApp::new_with_context(&ctx, None);
+        app.open_format_dialog();
+        app.dialogs.format.fmt_num_cat = 6; // Percentage
+        app.dialogs.format.fmt_num_dec = 2;
+        app.dialogs.format.fmt_num_sep = false;
+
+        let screen = Rect::from_min_size(egui::Pos2::ZERO, Vec2::new(1280.0, 800.0));
+        for _ in 0..3 {
+            let _ = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    ..Default::default()
+                },
+                |ctx| app.draw_format_dialog_wps(ctx),
+            );
+        }
+        let out = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                ..Default::default()
+            },
+            |ctx| app.draw_format_dialog_wps(ctx),
+        );
+
+        let pal = crate::theme::palette();
+        let pos_v = sheetcore::model::Value::Number(0.1234);
+        let neg_v = sheetcore::model::Value::Number(-0.1234);
+
+        // Preset 2: Red+ / Green-
+        let code2 = sheetcore::number_format_catalog::build_percent_format(2, false, 2);
+        let exp_pos2 = resolve_preview_color(sheetcore::style::format_color(&pos_v, &code2), pal);
+        let exp_neg2 = resolve_preview_color(sheetcore::style::format_color(&neg_v, &code2), pal);
+        assert_ne!(exp_pos2, exp_neg2, "Red+/Green- must have distinct positive and negative colors");
+
+        let y2 = find_row_y(&out, "红涨绿跌（A 股习惯）").expect("preset 2 row visible");
+        let got_pos2 = painted_color_on_row(&out, y2, "+12.34%");
+        let got_neg2 = painted_color_on_row(&out, y2, "-12.34%");
+        assert_eq!(got_pos2, Some(exp_pos2), "preset 2 positive preview color");
+        assert_eq!(
+            got_neg2,
+            Some(exp_neg2),
+            "preset 2 negative preview (-12.34%) must use green, not positive red"
+        );
+
+        // Preset 3: Green+ / Red-
+        let code3 = sheetcore::number_format_catalog::build_percent_format(2, false, 3);
+        let exp_pos3 = resolve_preview_color(sheetcore::style::format_color(&pos_v, &code3), pal);
+        let exp_neg3 = resolve_preview_color(sheetcore::style::format_color(&neg_v, &code3), pal);
+        assert_ne!(exp_pos3, exp_neg3, "Green+/Red- must have distinct positive and negative colors");
+
+        let y3 = find_row_y(&out, "绿涨红跌（国际习惯）").expect("preset 3 row visible");
+        let got_pos3 = painted_color_on_row(&out, y3, "+12.34%");
+        let got_neg3 = painted_color_on_row(&out, y3, "-12.34%");
+        assert_eq!(got_pos3, Some(exp_pos3), "preset 3 positive preview color");
+        assert_eq!(
+            got_neg3,
+            Some(exp_neg3),
+            "preset 3 negative preview (-12.34%) must use red, not positive green"
+        );
+
+        // Controls: presets 0 and 1 remain neutral text_weak.
+        let y0 = find_row_y(&out, "常规百分比").expect("preset 0 row visible");
+        assert_eq!(painted_color_on_row(&out, y0, "12.34%"), Some(pal.text_weak));
+        assert_eq!(painted_color_on_row(&out, y0, "-12.34%"), Some(pal.text_weak));
+
+        let y1 = find_row_y(&out, "显式正负号 (+ / -)").expect("preset 1 row visible");
+        assert_eq!(painted_color_on_row(&out, y1, "+12.34%"), Some(pal.text_weak));
+        assert_eq!(painted_color_on_row(&out, y1, "-12.34%"), Some(pal.text_weak));
     }
 }

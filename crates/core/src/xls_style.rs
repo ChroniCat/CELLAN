@@ -192,6 +192,8 @@ struct RawXfRec {
     /// XF 保护位 bit0（true=锁定）
     locked: bool,
     hidden: bool,
+    /// XF 强制文本前缀位 bit3 (`0x0008`, `f123Prefix` / `quotePrefix`)
+    quote_prefix: bool,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -340,8 +342,9 @@ impl BiffStyleBuilder {
         }
     }
 
-    pub(crate) fn finish(self) -> (Vec<Option<CellStyle>>, Vec<ResolvedFont>) {
+    pub(crate) fn finish(self) -> (Vec<Option<CellStyle>>, Vec<bool>, Vec<ResolvedFont>) {
         let palette = self.palette;
+        let xf_quotes: Vec<bool> = self.xfs.iter().map(|xf| xf.quote_prefix).collect();
         let mut fonts: Vec<ResolvedFont> = self
             .fonts
             .into_iter()
@@ -365,26 +368,36 @@ impl BiffStyleBuilder {
             .collect();
 
         // BIFF8 规范（MS-XLS 2.4.122）：工作簿流中前 4 条 FONT 对应索引 0..=3，
-        // 索引 4 被保留跳过，第 5 条起对应索引 5..N。若合成流少于 4 条 FONT 且存在 1-based 引用，兼容插在槽 0。
+        // 索引 4 被保留跳过，第 5 条起对应索引 5..N。仅在少于 4 条 FONT 且存在明确 1-based 依据时插在槽 0。
         let mut implicit = None;
         if fonts.len() >= 4 {
             let base = fonts[0].clone();
             implicit = Some((base.norm_name.clone(), base.height_twips));
             fonts.insert(4, base);
         } else if !fonts.is_empty() {
-            let mut def = fonts[0].clone();
-            def.bold = false;
-            def.italic = false;
-            let mid = fonts
+            let font_meta: Vec<(u16, bool, bool)> = fonts
                 .iter()
-                .position(|f| (f.height_twips as f32 - 220.0).abs() < 1.0 && !f.bold && !f.italic)
-                .unwrap_or(0);
-            let base = &fonts[mid];
-            def.height_twips = base.height_twips;
-            def.name = base.name.clone();
-            def.norm_name = base.norm_name.clone();
-            implicit = Some((def.norm_name.clone(), def.height_twips));
-            fonts.insert(0, def);
+                .map(|f| (f.height_twips, f.bold, f.italic))
+                .collect();
+            let xf_fonts: Vec<u16> = self.xfs.iter().map(|xf| xf.font).collect();
+            if short_font_table_uses_one_based_slot_zero(&font_meta, &xf_fonts) {
+                let mut def = fonts[0].clone();
+                def.bold = false;
+                def.italic = false;
+                let mid = fonts
+                    .iter()
+                    .position(|f| (f.height_twips as f32 - 220.0).abs() < 1.0 && !f.bold && !f.italic)
+                    .unwrap_or(0);
+                let base = &fonts[mid];
+                def.height_twips = base.height_twips;
+                def.name = base.name.clone();
+                def.norm_name = base.norm_name.clone();
+                implicit = Some((def.norm_name.clone(), def.height_twips));
+                fonts.insert(0, def);
+            } else {
+                let base = &fonts[0];
+                implicit = Some((base.norm_name.clone(), base.height_twips));
+            }
         }
 
         let default_font = ResolvedFont {
@@ -546,20 +559,48 @@ impl BiffStyleBuilder {
                 Some(st)
             })
             .collect();
-        (xf_styles, fonts)
+        (xf_styles, xf_quotes, fonts)
     }
 
     pub(crate) fn finish_interned(
         self,
         styles: &mut crate::style::StyleTable,
     ) -> (Vec<u16>, Vec<ResolvedFont>) {
-        let (xf_styles, fonts) = self.finish();
+        let (xf_styles, xf_quotes, fonts) = self.finish();
         let xf_ids = xf_styles
             .into_iter()
-            .map(|opt| opt.map_or(0, |st| styles.intern(st)))
+            .zip(xf_quotes)
+            .map(|(opt, quote)| match (opt, quote) {
+                (None, false) => 0,
+                (None, true) => styles.intern_with_quote(CellStyle::default_dark(), true),
+                (Some(st), quote) => styles.intern_with_quote(st, quote),
+            })
             .collect();
         (xf_ids, fonts)
     }
+}
+
+/// Determine whether a short BIFF8 font table (`1..=3` decodable FONT records)
+/// uses legacy 1-based XF font indexing and therefore needs a synthetic slot 0.
+///
+/// Standard BIFF8 streams (including 2- and 3-font tables) are 0-based; only insert
+/// slot 0 when explicit 1-based evidence is present (an XF references `ifnt == font_count`,
+/// or `FONT[0]` is bold/italic while a later font is a normal 11pt default).
+pub(crate) fn short_font_table_uses_one_based_slot_zero(
+    fonts: &[(u16, bool, bool)],
+    xf_fonts: &[u16],
+) -> bool {
+    if fonts.is_empty() || fonts.len() >= 4 {
+        return false;
+    }
+    if xf_fonts.iter().any(|&ifnt| usize::from(ifnt) == fonts.len()) {
+        return true;
+    }
+    let (_, f0_bold, f0_italic) = fonts[0];
+    let has_later_default = fonts[1..]
+        .iter()
+        .any(|&(h, bold, italic)| (h as f32 - 220.0).abs() < 1.0 && !bold && !italic);
+    (f0_bold || f0_italic) && has_later_default
 }
 
 /// BIFF 线型 → 我们的 0 无 / 1 细 / 2 中 / 3 粗 / 4 双线 / 5 虚线 / 6 点线
@@ -600,7 +641,14 @@ pub struct XlsStyles {
 /// Each bound holds the substream offset, the worksheet index (`None` for charts and macros)
 /// and the tab index over all sheet kinds.
 #[allow(clippy::type_complexity)]
-fn parse_global_xf_styles(stream: &[u8]) -> (Vec<(u32, Option<usize>, usize)>, usize, Vec<Option<CellStyle>>) {
+fn parse_global_xf_styles(
+    stream: &[u8],
+) -> (
+    Vec<(u32, Option<usize>, usize)>,
+    usize,
+    Vec<Option<CellStyle>>,
+    Vec<bool>,
+) {
     let mut bounds: Vec<(u32, Option<usize>, usize)> = Vec::new();
     let mut ws_count = 0usize;
     let mut builder = BiffStyleBuilder::new();
@@ -659,13 +707,13 @@ fn parse_global_xf_styles(stream: &[u8]) -> (Vec<(u32, Option<usize>, usize)>, u
         i = next;
     }
     bounds.sort_unstable_by_key(|&(off, ..)| off);
-    let (xf_styles, _) = builder.finish();
-    (bounds, ws_count, xf_styles)
+    let (xf_styles, xf_quotes, _) = builder.finish();
+    (bounds, ws_count, xf_styles, xf_quotes)
 }
 
 /// 解析 `Workbook` 流（公开出来便于用内存字节做测试）
 pub fn parse(stream: &[u8]) -> XlsStyles {
-    let (bounds, ws_count, xf_styles) = parse_global_xf_styles(stream);
+    let (bounds, ws_count, xf_styles, _xf_quotes) = parse_global_xf_styles(stream);
     let build_cell_style = |ixfe: u16| -> Option<CellStyle> {
         xf_styles.get(ixfe as usize).and_then(Option::clone)
     };
@@ -865,7 +913,10 @@ fn parse_raw_xf(b: &[u8]) -> Option<RawXfRec> {
     } else {
         (0, 0, 0)
     };
-    let locked = u16le(b, 4).unwrap_or(1) & 0x0001 != 0;
+    let prot_flags = u16le(b, 4).unwrap_or(1);
+    let locked = prot_flags & 0x0001 != 0;
+    let hidden = prot_flags & 0x0002 != 0;
+    let quote_prefix = prot_flags & 0x0008 != 0;
     Some(RawXfRec {
         font: ifnt,
         format: ifmt,
@@ -885,7 +936,8 @@ fn parse_raw_xf(b: &[u8]) -> Option<RawXfRec> {
         fill_icv_back,
         has_fill_bytes,
         locked,
-        hidden: b[4] & 2 != 0,
+        hidden,
+        quote_prefix,
     })
 }
 
@@ -933,13 +985,18 @@ pub fn debug_tables(stream: &[u8]) {
 /// 直接按预去重的 XF -> u16 映射表单遍写入 Workbook 样式，
 /// 消除 50 万单元格逐格克隆 `CellStyle` 与重复 `StyleTable::intern` 的开销。
 pub fn apply_stream_to_workbook(stream: &[u8], wb: &mut crate::model::Workbook) {
-    let (bounds, ws_count, xf_styles) = parse_global_xf_styles(stream);
+    let (bounds, ws_count, xf_styles, xf_quotes) = parse_global_xf_styles(stream);
     if bounds.is_empty() || ws_count == 0 {
         return;
     }
     let xf_ids: Vec<u16> = xf_styles
         .into_iter()
-        .map(|opt| opt.map_or(0, |st| wb.styles.intern(st)))
+        .zip(xf_quotes)
+        .map(|(opt, quote)| match (opt, quote) {
+            (None, false) => 0,
+            (None, true) => wb.styles.intern_with_quote(CellStyle::default_dark(), true),
+            (Some(st), quote) => wb.styles.intern_with_quote(st, quote),
+        })
         .collect();
     let style_id = |ixfe: u16| -> u16 { xf_ids.get(ixfe as usize).copied().unwrap_or(0) };
 

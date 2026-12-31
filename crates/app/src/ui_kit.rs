@@ -6490,6 +6490,32 @@ pub fn dialog_option_row(
     primary_font: FontId,
     secondary: Option<(&str, Color32, bool)>,
 ) -> Response {
+    let seg = secondary.map(|(txt, col, _)| [(txt, col)]);
+    let mono = secondary.is_some_and(|(_, _, m)| m);
+    dialog_option_row_segments(
+        ui,
+        height,
+        selected,
+        primary,
+        primary_col,
+        primary_font,
+        seg.as_ref().map_or(&[], |s| s.as_slice()),
+        mono,
+    )
+}
+
+/// 全宽双栏可选项行（支持右侧多色分段预览，如涨跌双色百分比 `+12.34% / -12.34%`）。
+#[allow(clippy::too_many_arguments)]
+pub fn dialog_option_row_segments(
+    ui: &mut egui::Ui,
+    height: f32,
+    selected: bool,
+    primary: &str,
+    primary_col: Color32,
+    primary_font: FontId,
+    secondary: &[(&str, Color32)],
+    sec_mono: bool,
+) -> Response {
     let pal = crate::theme::palette();
     let row_w = ui.available_width().max(60.0);
     let (rect, resp) = ui.allocate_exact_size(Vec2::new(row_w, height), Sense::click());
@@ -6514,15 +6540,28 @@ pub fn dialog_option_row(
         .galley_with_override_text_color(p_pos, p_galley, primary_col);
 
     let mut sec_elided = false;
-    if let Some((sec_txt, sec_col, sec_mono)) = secondary {
+    if !secondary.is_empty() {
         let sec_max_w = (rect.width() - 26.0 - p_w).max(0.0);
-        if sec_max_w >= 16.0 && !sec_txt.is_empty() {
+        if sec_max_w >= 16.0 && secondary.iter().any(|(t, _)| !t.is_empty()) {
             let sec_font = if sec_mono {
                 FontId::monospace(T_SMALL)
             } else {
                 FontId::proportional(T_SMALL)
             };
-            let mut job = egui::text::LayoutJob::simple_singleline(sec_txt.to_owned(), sec_font, sec_col);
+            let mut job = egui::text::LayoutJob::default();
+            for &(seg_txt, seg_col) in secondary {
+                if !seg_txt.is_empty() {
+                    job.append(
+                        seg_txt,
+                        0.0,
+                        egui::TextFormat {
+                            font_id: sec_font.clone(),
+                            color: seg_col,
+                            ..Default::default()
+                        },
+                    );
+                }
+            }
             job.wrap = egui::text::TextWrapping::truncate_at_width(sec_max_w);
             let s_galley = ui.painter().layout_job(job);
             sec_elided = s_galley.elided;
@@ -6533,18 +6572,18 @@ pub fn dialog_option_row(
                 egui::pos2((rect.left() + 14.0 + p_w).min(rect.right() - 8.0), rect.top()),
                 rect.max,
             );
+            let fallback = secondary.first().map_or(pal.text_weak, |&(_, c)| c);
             ui.painter()
                 .with_clip_rect(s_clip)
-                .galley(s_pos, s_galley, sec_col);
+                .galley(s_pos, s_galley, fallback);
         }
     }
 
     focus_ring(ui, &resp, rect, 5.0);
     a11y_name(&resp, primary, ui.is_enabled(), Some(selected));
-    if sec_elided {
-        if let Some((sec_txt, _, _)) = secondary {
-            return resp.on_hover_text(sec_txt);
-        }
+    if sec_elided && !secondary.is_empty() {
+        let full: String = secondary.iter().map(|(s, _)| *s).collect();
+        return resp.on_hover_text(full);
     }
     resp
 }

@@ -997,6 +997,8 @@ struct XfKey {
     /// UI-15.2：XF 的保护位 bit0=locked（受保护表里未锁定的格子要能编辑）
     locked: bool,
     hidden: bool,
+    /// MS-XLS §2.4.353 bit3 (`0x0008`, `f123Prefix` / `quotePrefix`)
+    quote_prefix: bool,
 }
 
 fn push_formula_rec(
@@ -1100,7 +1102,6 @@ fn builtin_id(code: &str) -> Option<u16> {
         "d-mmm-yy" => 15,
         "h:mm" => 20,
         "h:mm:ss" => 21,
-        "yyyy-mm-dd h:mm" => 22,
         "@" => 49,
         _ => return None,
     })
@@ -1258,26 +1259,30 @@ impl Tables {
 
     fn xf_for_id(&mut self, styles: &crate::style::StyleTable, sid: u16) -> u16 {
         let st = styles.get(sid);
+        let quote_prefix = styles.quote_of(sid);
         // Imported OOXML fills retain theme/index metadata in a parallel table.
         if styles.pattern_of(sid).is_some()
             && let Some(pattern) = styles.display_pattern_of(sid)
         {
             let kind = crate::style_ext::SimpleFillPattern::from_ooxml_name(&pattern.kind);
             if kind != 0 {
-                return self.xf(&CellStyle {
-                    fill: pattern.bg,
-                    fill_pattern: Some(crate::style_ext::SimpleFillPattern {
-                        kind,
-                        fg: pattern.fg.unwrap_or([0, 0, 0]),
-                    }),
-                    ..st.clone()
-                });
+                return self.xf(
+                    &CellStyle {
+                        fill: pattern.bg,
+                        fill_pattern: Some(crate::style_ext::SimpleFillPattern {
+                            kind,
+                            fg: pattern.fg.unwrap_or([0, 0, 0]),
+                        }),
+                        ..st.clone()
+                    },
+                    quote_prefix,
+                );
             }
         }
-        self.xf(st)
+        self.xf(st, quote_prefix)
     }
 
-    fn xf(&mut self, st: &CellStyle) -> u16 {
+    fn xf(&mut self, st: &CellStyle, quote_prefix: bool) -> u16 {
         let font = self.font(st, false);
         let format = self.format(&st.format);
         let key = XfKey {
@@ -1324,6 +1329,7 @@ impl Tables {
             },
             locked: st.locked,
             hidden: st.hidden,
+            quote_prefix,
         };
         if let Some(id) = self.xf_ids.get(&key) {
             return *id;
@@ -1376,7 +1382,10 @@ fn xf_record(x: &XfKey) -> Vec<u8> {
     let mut b = vec![0u8; 20];
     b[0..2].copy_from_slice(&x.font.to_le_bytes());
     b[2..4].copy_from_slice(&x.format.to_le_bytes());
-    b[4..6].copy_from_slice(&w16(u16::from(x.locked) | (u16::from(x.hidden) << 1)));
+    let prot = u16::from(x.locked)
+        | (u16::from(x.hidden) << 1)
+        | (u16::from(x.quote_prefix) << 3);
+    b[4..6].copy_from_slice(&w16(prot));
     let vertical = match x.valign { 1 => 0, 2 => 1, _ => 2 };
     b[6] = (x.halign & 7) | (u8::from(x.wrap) << 3) | (vertical << 4);
     b[7] = x.rotation;
@@ -1394,7 +1403,7 @@ fn xf_record(x: &XfKey) -> Vec<u8> {
         | (u8::from(has_align) << 4)
         | (u8::from(has_border) << 5)
         | (u8::from(fls != 0) << 6)
-        | (u8::from(!x.locked || x.hidden) << 7);
+        | (u8::from(!x.locked || x.hidden || x.quote_prefix) << 7);
     let [left, right, top, bottom] = x.borders.map(u32::from);
     let [lc, rc, tc, bc] = x.border_colors.map(u32::from);
     let (flags, diag, dc) = x.diagonal;
@@ -2899,7 +2908,7 @@ fn compatibility_issues(wb: &Workbook, include_reports: bool) -> Vec<String> {
         warns.push("旧版 .xls 写入器只保留首段打印区域。请另存为 .xlsx 以保留多段区域。".into());
     }
     if !crate::xls_print_names::can_write(wb) {
-        warns.push("超出 .xls 行列范围（65536 行 / 256 列）的打印区域或重复标题行/列在原生 .xls 写入器中不会被保留".into());
+        warns.push("超出 .xls 行列范围（65536 行 / 256 列）的打印区域或覆盖整轴的重复标题行/列在原生 .xls 写入器中无法无损保存，请缩小范围或另存为 .xlsx".into());
     }
     let bad_names = degraded_defined_names(wb);
     if !bad_names.is_empty() {
@@ -3195,7 +3204,7 @@ fn workbook_stream_in(wb:&Workbook,folder:Option<&Path>)->Result<Vec<u8>> {
 
     let mut tables = Tables::new();
     // XF 0 必须是"常规"样式
-    let _ = tables.xf(&CellStyle::default());
+    let _ = tables.xf(&CellStyle::default(), false);
 
     let mut cache: Vec<u16> = vec![u16::MAX; 64];
     let mut sheets: Vec<Vec<u8>> = Vec::new();
@@ -5123,6 +5132,7 @@ mod tests {
             fill: (0, 0x40, 0x41),
             locked: true,
             hidden: false,
+            quote_prefix: false,
         };
         // Byte 9 in XF body is offset 4 + 9 = 13 in the framed record.
         assert_eq!(xf_record(&base_key)[13], 0x04 | 0x08);

@@ -3785,7 +3785,7 @@ pub(crate) fn convert_r1c1(f: &str, row0: u32, col0: u32, bare_axes: bool) -> St
 fn rc_parameter_names(f: &str) -> [bool; 2] {
     let bytes = f.as_bytes();
     let mut found = [false; 2];
-    // One entry per open parenthesis: the call kind and the index of the current argument.
+    // One entry per open `(` or `{`: the call kind (for `LET`/`LAMBDA`) and current argument index.
     let mut calls: Vec<(Option<bool>, usize)> = Vec::new();
     let (mut i, mut arg_start) = (0usize, 0usize);
     while i < bytes.len() {
@@ -3794,12 +3794,30 @@ fn rc_parameter_names(f: &str) -> [bool; 2] {
                 i = crate::refs::quoted_end(bytes, i, q);
                 continue;
             }
+            b'[' => {
+                let mut depth = 1usize;
+                i += 1;
+                while i < bytes.len() && depth != 0 {
+                    match bytes[i] {
+                        b'\'' if i + 1 < bytes.len() => i += 1,
+                        b'[' => depth += 1,
+                        b']' => depth -= 1,
+                        _ => {}
+                    }
+                    i += 1;
+                }
+                continue;
+            }
             b'(' => {
-                let name_start = bytes[..i]
+                let name_end = bytes[..i]
+                    .iter()
+                    .rposition(|b| !b.is_ascii_whitespace())
+                    .map_or(0, |p| p + 1);
+                let name_start = bytes[..name_end]
                     .iter()
                     .rposition(|b| !(b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.')))
                     .map_or(0, |p| p + 1);
-                let name = &f[name_start..i];
+                let name = &f[name_start..name_end];
                 let name = name.rsplit('.').next().unwrap_or(name);
                 let kind = if name.eq_ignore_ascii_case("LAMBDA") {
                     Some(true)
@@ -3811,7 +3829,11 @@ fn rc_parameter_names(f: &str) -> [bool; 2] {
                 calls.push((kind, 0));
                 arg_start = i + 1;
             }
-            b')' => {
+            b'{' => {
+                calls.push((None, 0));
+                arg_start = i + 1;
+            }
+            b')' | b'}' => {
                 calls.pop();
             }
             b',' => {
