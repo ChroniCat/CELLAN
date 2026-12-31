@@ -401,10 +401,12 @@ pub(super) fn update_dimension_in_header(
     out
 }
 
-// Shapes and text boxes store their two handles as cell addresses plus
-// offsets. A different row grid on first save changes their size and position.
-pub(super) fn shape_grid(sheet: &Sheet) -> Option<(String, String)> {
-    (!sheet.textboxes.is_empty()).then(|| sheet_format_pr_and_init_cols(sheet, false))
+// New tabs have no source XML. Emit both defaults even on the fast path
+// where an empty list of custom spans says nothing about the grid size.
+pub(super) fn write_initial_grid(sheet: &Sheet, out: &mut dyn Write) -> std::io::Result<()> {
+    let (format, columns) = sheet_format_pr_and_init_cols(sheet, false);
+    out.write_all(format.as_bytes())?;
+    out.write_all(columns.as_bytes())
 }
 
 fn sheet_format_pr_and_init_cols(sheet: &Sheet, include_outline_levels: bool) -> (String, String) {
@@ -413,9 +415,8 @@ fn sheet_format_pr_and_init_cols(sheet: &Sheet, include_outline_levels: bool) ->
     let default_height = crate::patch::layout_xml::projected_rows(&sheet.rows).0;
     if default_height <= 0.0 {
         fmt_pr.push_str(" defaultRowHeight=\"15\" zeroHeight=\"1\"");
-    } else if (default_height - crate::layout::DEFAULT_ROW_H).abs() > 0.01
+    } else if (default_height - crate::layout::STANDARD_ROW_H).abs() > 0.01
         || (default_height - sheet.rows.default_size()).abs() > 0.01
-        || !sheet.textboxes.is_empty()
     {
         let _ = write!(
             fmt_pr,
@@ -795,7 +796,7 @@ pub(super) fn write_fresh_skeleton(path: &Path, wb: &Workbook) -> Result<()> {
     if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
         let _ = std::fs::create_dir_all(parent);
     }
-    let fallback_sheet = Sheet::new("Sheet1");
+    let fallback_sheet = Sheet::new_blank("Sheet1");
     let sheets: Vec<&Sheet> = if wb.sheets.is_empty() {
         vec![&fallback_sheet]
     } else {
@@ -6933,7 +6934,8 @@ pub(super) fn write_plain_new_sheet(
         b"<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?><worksheet xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\">",
     );
     let shared_plan = SharedFormulaPlan::build(sheet, &arrays);
-    if let Some((top, left, bottom, right)) = sheet.used_bounds() {
+    let bounds = sheet.used_bounds();
+    if let Some((top, left, bottom, right)) = bounds {
         let first = crate::model::cell_name(top, left);
         let end = crate::model::cell_name(bottom, right);
         buf.extend_from_slice(b"<dimension ref=\"");
@@ -6942,7 +6944,11 @@ pub(super) fn write_plain_new_sheet(
             buf.push(b':');
             buf.extend_from_slice(end.as_bytes());
         }
-        buf.extend_from_slice(b"\"/><sheetData>");
+        buf.extend_from_slice(b"\"/>");
+    }
+    write_initial_grid(sheet, &mut buf)?;
+    if let Some((top, _, bottom, _)) = bounds {
+        buf.extend_from_slice(b"<sheetData>");
         let mut open_row: Option<u32> = None;
         for (key, cell) in sheet.cells().iter_rect_views((top, 0, bottom, u32::MAX)) {
             if omitted.contains(&key) {
@@ -11785,3 +11791,7 @@ mod tests {
 #[cfg(test)]
 #[path = "xlsx_fresh/m5p2c_grid.rs"]
 mod m5p2c_grid;
+
+#[cfg(test)]
+#[path = "xlsx_fresh/m5p2e.rs"]
+mod m5p2e;

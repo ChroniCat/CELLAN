@@ -66,7 +66,7 @@ fn build_filter_page_sheets(
         .zip(sheet_names)
         .zip(computed_list)
     {
-        let mut sheet = Sheet::new(sheet_name);
+        let mut sheet = Sheet::new_blank(sheet_name);
         // Build new sheet in loading mode so cleared/style_edits delta journals stay empty,
         // making CoW Sheet::clone for Undo O(pages) instead of deep-cloning per-cell journals.
         sheet.loading = true;

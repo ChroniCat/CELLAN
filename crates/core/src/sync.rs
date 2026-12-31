@@ -6794,7 +6794,7 @@ pub fn install_guest_snapshot_into_workbook(
         };
         for (si, src) in src_sheets.into_iter().enumerate() {
             if si >= wb.sheets.len() {
-                let mut extra = Sheet::new(src.name.clone());
+                let mut extra = Sheet::new_blank(src.name.clone());
                 extra.declared_dynamic_formulas = src.declared_dynamic_formulas.clone();
                 extra.loading = false;
                 wb.sheets.push(extra);
@@ -6847,7 +6847,7 @@ pub fn install_guest_snapshot_into_workbook(
     for &(sheet, r1, c1, r2, c2, on) in merge_ops {
         while wb.sheets.len() <= sheet {
             let idx = wb.sheets.len() + 1;
-            wb.sheets.push(Sheet::new(format!("Sheet{idx}")));
+            wb.sheets.push(Sheet::new_blank(format!("Sheet{idx}")));
         }
         if on {
             wb.sheets[sheet].merge_range(r1, c1, r2, c2);
@@ -9229,7 +9229,7 @@ impl BaselineBook {
         }
         self.materialize();
         self.sheets
-            .splice(at..at, (0..count).map(|_| Sheet::new(String::new())));
+            .splice(at..at, (0..count).map(|_| Sheet::new_blank(String::new())));
         self.move_writer_sheets(|s| Some(if s >= at { s + count } else { s }));
     }
 

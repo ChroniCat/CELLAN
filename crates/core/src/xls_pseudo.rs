@@ -261,7 +261,7 @@ fn finalize_pseudo_wb(
     damaged: usize,
 ) -> (Workbook, LoadDiag) {
     if wb.sheets.is_empty() {
-        wb.sheets.push(Sheet::new("Sheet1"));
+        wb.sheets.push(Sheet::new_blank("Sheet1"));
     }
     for sh in &mut wb.sheets {
         sh.loading = false;
@@ -1382,7 +1382,7 @@ fn parse_xmlss_workbook(xml: &str, ctrl: Option<&LoadControl>) -> Result<Option<
                             .map(|c| c.into_owned())
                             .unwrap_or_default();
                         let name = sanitize_sheet_name(&raw_name, &wb.sheets, wb.sheets.len());
-                        let mut sh = Sheet::new(name);
+                        let mut sh = Sheet::new_blank(name);
                         sh.loading = true;
                         cur_sheet = Some(sh);
                         col_styles.clear();
@@ -1522,7 +1522,7 @@ fn parse_xmlss_workbook(xml: &str, ctrl: Option<&LoadControl>) -> Result<Option<
                             .map(|c| c.into_owned())
                             .unwrap_or_default();
                         let name = sanitize_sheet_name(&raw_name, &wb.sheets, wb.sheets.len());
-                        wb.sheets.push(Sheet::new(name));
+                        wb.sheets.push(Sheet::new_blank(name));
                     }
                     b"Column" if cur_sheet.is_some() => {
                         apply_xmlss_column(
@@ -3060,7 +3060,7 @@ fn parse_web_archive(
             any = true;
         } else if page.name.is_some() {
             let name = sanitize_sheet_name(&name, &wb.sheets, wb.sheets.len());
-            wb.sheets.push(Sheet::new(name));
+            wb.sheets.push(Sheet::new_blank(name));
         }
     }
     if !any {
@@ -3143,7 +3143,7 @@ fn parse_html_sheet(
     let mut gaps = gaps.into_iter().peekable();
     let html = flat.as_ref();
 
-    let mut sheet = Sheet::new(sanitize_sheet_name(sheet_name, &wb.sheets, wb.sheets.len()));
+    let mut sheet = Sheet::new_blank(sanitize_sheet_name(sheet_name, &wb.sheets, wb.sheets.len()));
     sheet.loading = true;
 
     let default_style = CellStyle::default_dark();
@@ -4252,7 +4252,7 @@ fn try_parse_delimited_workbook(
     let mut wb = Workbook::new_blank();
     wb.sheets.clear();
     let sheet_name = sanitize_sheet_name(file_stem.unwrap_or("Sheet1"), &[], 0);
-    let mut sheet = Sheet::new(sheet_name);
+    let mut sheet = Sheet::new_blank(sheet_name);
     sheet.loading = true;
 
     let default_style = CellStyle::default_dark();

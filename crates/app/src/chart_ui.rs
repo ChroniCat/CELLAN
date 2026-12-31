@@ -2728,7 +2728,7 @@ impl SheetApp {
             }
             n += 1;
         };
-        let sheet = Box::new(sheetcore::model::Sheet::new(&name));
+        let sheet = Box::new(sheetcore::model::Sheet::new_blank(&name));
         let patch = match sheetcore::canvas_sync::CanvasObjectsPatch::prepare_move_chart_to_append(
             &self.wb,
             src_sheet,

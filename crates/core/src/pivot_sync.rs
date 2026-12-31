@@ -1219,7 +1219,7 @@ impl PortableNewSheet {
     }
 
     pub fn to_sheet(&self, palette_ids: &[u16]) -> Sheet {
-        let mut sh = Sheet::new(self.name.clone());
+        let mut sh = Sheet::new_blank(self.name.clone());
         for c in &self.cells {
             if c.value.formula.is_some() || !matches!(c.value.value, ValueWire::Empty) {
                 sh.set(c.row, c.col, c.value.to_cell());

@@ -2103,6 +2103,8 @@ mod owner_receipts {
     use sheetcore::xlsx;
     use std::path::{Path, PathBuf};
 
+    mod m5p2c_heights;
+
     struct Client {
         a: Box<SheetApp>,
         ctx: egui::Context,
@@ -2647,7 +2649,9 @@ mod owner_receipts {
         let env = TestEnv::new("canvas-rotating-viewer");
         let _display_guard = env.chinese_controls();
 
-        let mut p = Pair::new(&env, "rotating", make_chart_workbook());
+        let mut book = make_chart_workbook();
+        book.sheets[0].rows.set_default(20.);
+        let mut p = Pair::new(&env, "rotating", book);
         let mut pics = vec![
             make_picture("xl/media/first.png", "First", (10, 2, 11, 4)),
             make_picture("xl/media/second.png", "Second", (499, 2, 500, 4)),

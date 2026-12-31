@@ -543,7 +543,7 @@ impl Helpers {
             );
         }
         if self.column + 3 > MAX_COLS {
-            let mut helper = Sheet::new(helper_name(&mut self.taken, &mut self.ordinal));
+            let mut helper = Sheet::new_blank(helper_name(&mut self.taken, &mut self.ordinal));
             helper.hidden = true;
             helper.very_hidden = true;
             self.sheets.push(helper);

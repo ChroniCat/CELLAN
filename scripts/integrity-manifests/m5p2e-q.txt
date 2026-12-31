@@ -1,0 +1,7 @@
+core-lib print::m5p2c_q::m5p2c_q_1476_fresh_row_height_and_page_boundary_survive_reopen
+core-lib xls_write::m5p2c_row_reset::m5p2c_1476_incremental_row_reset_restores_the_declared_default
+app-bin collaboration::canvas_object_room_tests::owner_receipts::m5p2c_heights::m5p2c_1476_rotated_gallery_matches_saved_grid_on_both_peers
+app-bin interaction_contract_tests::m5p2c_heights::m5p2c_1476_empty_autofit_respects_local_and_standard_grids
+core-lib xlsx::fresh::m5p2e::m5p2e_1476_appended_grid_survives_delta_and_structural_writes
+core-lib xlsx::fresh::m5p2e::m5p2e_1476_saved_blank_then_drawing_and_whole_axis_reset_use_the_same_grid
+core-lib cell_shift_patch::overlay::pivot_overlay_tests::m5p2e_1476_invite_and_rejoin_honor_omitted_and_explicit_grids

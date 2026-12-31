@@ -948,7 +948,7 @@ impl PortableNewSheet {
 
     /// 将便携快照还原为 `Sheet`，并将调色板与图片资产登记进目标 `Workbook`。
     pub fn to_sheet(&self, wb: &mut Workbook) -> Sheet {
-        let mut sh = Sheet::new(&self.name);
+        let mut sh = Sheet::new_blank(&self.name);
         sh.set_visibility(visibility_from_flags(self.hidden, self.very_hidden));
         let palette_ids: Vec<u16> = self
             .style_palette

@@ -5932,7 +5932,7 @@ fn build_styled_sheet(
     styles: &mut StyleTable,
     ctl: &SplitControl,
 ) -> std::result::Result<Sheet, PdfImportError> {
-    let mut sheet = Sheet::new(name);
+    let mut sheet = Sheet::new_blank(name);
     let n_cols = grid.width;
     let merges = grid.merged_ranges();
     let thin = Border {

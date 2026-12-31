@@ -150,7 +150,7 @@ impl SheetApp {
         let pivots_before = self.wb.pivots.clone();
         let removed_before = self.wb.pivots_removed_parts.clone();
         let insert_idx = self.wb.sheets.len();
-        let mut sheet = Sheet::new(&sh_name);
+        let mut sheet = Sheet::new_blank(&sh_name);
 
         let hdr_st = self.wb.styles.intern(sheetcore::style::CellStyle {
             bold: true,

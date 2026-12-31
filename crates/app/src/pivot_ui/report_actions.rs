@@ -241,7 +241,7 @@ impl SheetApp {
             })
             .collect();
         if let Some(sheet_name) = &new_sheet {
-            sheetcore::sheet_ops::insert_sheet(&mut self.wb, dst, Sheet::new(sheet_name));
+            self.stage_pivot_report_destination(dst, sheet_name)?;
         }
         let rich = movement.rich_changes(&self.wb, dst, false);
         let mut annotations = self.move_range_comments(src, from, dst, anchor);

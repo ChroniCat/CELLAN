@@ -1055,7 +1055,7 @@ pub(crate) fn run_post_load_probes(host: &mut impl HeadlessProbeHost) {
         }
         Ok("addsheet") => {
             if let Ok(name) = std::env::var("SC_ADD_SHEET") {
-                let mut sh = sheetcore::model::Sheet::new(&name);
+                let mut sh = sheetcore::model::Sheet::new_blank(&name);
                 sh.set(
                     0,
                     0,

@@ -1489,7 +1489,7 @@ pub fn build_report_sheet(result: &BatchResult) -> (Sheet, StyleTable) {
         ..Default::default()
     });
 
-    let mut sheet = Sheet::new("批量转换报告");
+    let mut sheet = Sheet::new_blank("批量转换报告");
     sheet.freeze = Some((1, 0));
     sheet.freeze_dirty = true;
 

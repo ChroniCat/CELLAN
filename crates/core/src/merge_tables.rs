@@ -1933,7 +1933,7 @@ fn execute_by_header(
         p.begin(sources.len());
     }
     let sheet_name = unique_sheet_name(opts.effective_output_sheet_name(), &mut taken_names);
-    let mut out = Sheet::new(sheet_name);
+    let mut out = Sheet::new_blank(sheet_name);
     let hdr_style = header_banner_style(dest_styles);
     let src_offset: u32 = if opts.include_source_cols {
         out.set(0, 0, text_cell("来源工作簿"));
@@ -2182,7 +2182,7 @@ fn execute_by_position(
     ensure!(total_cols <= MAX_COLS, "合并后的列数超过 {MAX_COLS} 上限");
 
     let sheet_name = unique_sheet_name(opts.effective_output_sheet_name(), &mut taken_names);
-    let mut out = Sheet::new(sheet_name);
+    let mut out = Sheet::new_blank(sheet_name);
     let has_header = opts.header_mode != HeaderMode::NoHeader;
     let hdr_style = header_banner_style(dest_styles);
     let mut out_row = 0u32;
@@ -2703,7 +2703,7 @@ fn execute_aggregate(
     ensure!(total_out_rows <= MAX_ROWS as usize, "汇总行数超过 {MAX_ROWS} 上限");
 
     let sheet_name = unique_sheet_name(opts.effective_output_sheet_name(), &mut taken_names);
-    let mut out = Sheet::new(sheet_name);
+    let mut out = Sheet::new_blank(sheet_name);
     let hdr_style = header_banner_style(dest_styles);
 
     // 写表头

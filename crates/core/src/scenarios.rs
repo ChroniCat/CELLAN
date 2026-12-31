@@ -409,7 +409,7 @@ pub fn build_summary_sheet(
     scenarios: &[Scenario],
     rows: &[Vec<Value>],
 ) -> Sheet {
-    let mut sh = Sheet::new(sheet_name);
+    let mut sh = Sheet::new_blank(sheet_name);
     let put = |sh: &mut Sheet, r: u32, c: u32, v: Value| {
         sh.set(
             r,

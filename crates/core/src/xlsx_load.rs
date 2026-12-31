@@ -2849,7 +2849,7 @@ fn expand_shared(dst: &mut Loaded, f: Formulas) -> Result<()> {
 
 impl Loaded {
     fn empty(name: &str, part: &str) -> Self {
-        let mut sheet = Sheet::new(name);
+        let mut sheet = Sheet::new_blank(name);
         sheet.source_part = Some(part.to_owned());
         sheet.loading = true;
         Self {

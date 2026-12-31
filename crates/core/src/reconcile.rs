@@ -694,7 +694,7 @@ impl<'a> ReportWriter<'a> {
 
     /// 建表头。`titles` 的第二项是列宽。
     fn sheet(&self, name: &str, titles: Vec<(String, f32)>) -> Sheet {
-        let mut out = Sheet::new(name);
+        let mut out = Sheet::new_blank(name);
         let mut widths = Vec::new();
         for (c, (title, width)) in titles.into_iter().enumerate() {
             out.set(0, c as u32, text_cell(title));

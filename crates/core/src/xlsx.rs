@@ -812,7 +812,7 @@ fn load_biff_native_stream(
         if ctrl.as_ref().is_some_and(|c| c.is_cancelled()) {
             anyhow::bail!(LOAD_CANCELLED_ERR);
         }
-        let mut sheet = Sheet::new(name.clone());
+        let mut sheet = Sheet::new_blank(name.clone());
         sheet.loading = true;
         load_legacy_sheet(&mut reader, &mut sheet, &mut wb.styles, wb.date_system, &mut diag);
         sheet.loading = false;
@@ -820,7 +820,7 @@ fn load_biff_native_stream(
         wb.sheets.push(sheet);
     }
     if wb.sheets.is_empty() {
-        wb.sheets.push(Sheet::new("Sheet1"));
+        wb.sheets.push(Sheet::new_blank("Sheet1"));
     }
     binary::diagnose_biff(stream, &mut diag);
     apply_xls_meta_stream(stream, &mut wb);
@@ -1797,7 +1797,7 @@ fn load_rust_inner_opts<'a>(
                 };
                 for name in &names {
                     let t_sheet = std::time::Instant::now();
-                    let mut sheet = Sheet::new(name.clone());
+                    let mut sheet = Sheet::new_blank(name.clone());
                     sheet.source_part = targets.get(name).cloned();
                     sheet.loading = true;
                     if let calamine::Sheets::Xlsx(book) = reader {
@@ -1892,7 +1892,7 @@ fn load_rust_inner_opts<'a>(
     };
 
     if wb.sheets.is_empty() {
-        wb.sheets.push(Sheet::new("Sheet1"));
+        wb.sheets.push(Sheet::new_blank("Sheet1"));
     }
     // 图片：drawing → pic → media
     {
@@ -8674,7 +8674,7 @@ fn try_load_ooxml_from_memory(
         wb.sheets.push(part.sheet);
     }
     if wb.sheets.is_empty() {
-        wb.sheets.push(Sheet::new("Sheet1"));
+        wb.sheets.push(Sheet::new_blank("Sheet1"));
     }
     for sheet in wb.sheets.iter_mut() {
         if let Some(list) = tables.remove(&sheet.name) {

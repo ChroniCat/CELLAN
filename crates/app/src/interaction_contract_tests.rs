@@ -23,6 +23,8 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+mod m5p2c_heights;
+
 fn cell_num(v: f64) -> Cell {
     Cell {
         value: Value::Number(v),
@@ -1758,7 +1760,7 @@ fn interaction_contract_column_divider_autofit_fits_tabular_formula_amounts() {
 fn interaction_contract_row_divider_double_click_autofits_squeezed_wrapped_and_multiselect() {
     let mut fx = DirtyFinanceSheetFixture::new("contract-row-divider-autofit", 1.0);
     let si = fx.app.wb.sheets.len();
-    fx.app.wb.sheets.push(sheetcore::Sheet::new("行高自适应验收"));
+    fx.app.wb.sheets.push(sheetcore::Sheet::new_blank("行高自适应验收"));
     fx.app.switch_sheet_view(si);
 
     let st_bottom_9 = fx.app.wb.styles.intern(CellStyle {

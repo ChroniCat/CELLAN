@@ -32,7 +32,7 @@ fn load_one_sheet<R: std::io::Read + std::io::Seek>(
     if control.is_some_and(LoadControl::is_cancelled) {
         anyhow::bail!(LOAD_CANCELLED_ERR);
     }
-    let mut sh = Sheet::new(smeta.name.clone());
+    let mut sh = Sheet::new_blank(smeta.name.clone());
     sh.loading = true;
     let (has_formulas, raw_links) = {
         let entry = zip.by_name(&smeta.part).with_context(|| {

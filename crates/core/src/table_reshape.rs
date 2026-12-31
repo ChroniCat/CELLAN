@@ -573,7 +573,7 @@ pub fn build_unpivot_sheet(
     let output_rows = (out_row - 1) as usize;
     ensure!(output_rows > 0, "按当前筛选条件转置后没有数据行");
 
-    let mut out = Sheet::new(sanitize_sheet_name(sheet_name, "逆透视结果"));
+    let mut out = Sheet::new_blank(sanitize_sheet_name(sheet_name, "逆透视结果"));
     out.cells_mut().install_loaded_pages(cells_builder.finish());
     out.styles.install_loaded_pages(styles_builder.finish());
     out.cols.set_many(
@@ -1713,7 +1713,7 @@ pub fn build_pivot_expand_sheet(
         }
     }
 
-    let mut out = Sheet::new(sanitize_sheet_name(sheet_name, "交叉表结果"));
+    let mut out = Sheet::new_blank(sanitize_sheet_name(sheet_name, "交叉表结果"));
     out.cells_mut().install_loaded_pages(cells_builder.finish());
     out.styles.install_loaded_pages(styles_builder.finish());
     out.cols.set_many(

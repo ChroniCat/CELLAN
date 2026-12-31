@@ -357,6 +357,15 @@ pub(crate) fn merge_needs_calculation(
 }
 
 impl SheetApp {
+    /// Prepare the destination within the caller's existing commit_pivot_tx edit.
+    pub(crate) fn stage_pivot_report_destination(&mut self, index: usize, name: &str) -> Result<(), String> {
+        if self.wb.append_blank_report_sheet(index, name) {
+            Ok(())
+        } else {
+            Err("工作表列表已变化，请重新选择透视表的移动位置".into())
+        }
+    }
+
     pub(crate) fn apply_selection_edit(&mut self, edit: SelectionEdit) -> bool {
         let result = edit.apply(self);
         self.report_selection_edit(edit.label(), SelectionReport::Edit, result)

@@ -88,7 +88,7 @@ impl SheetApp {
                 "IdSex" => "性别",
                 _ => "校验结果",
             };
-            let mut report = Sheet::new(&format!("身份证{label}"));
+            let mut report = Sheet::new_blank(&format!("身份证{label}"));
             report.set(0, 0, wps_data::text_cell("来源单元格"));
             report.set(0, 1, wps_data::text_cell(label));
             let rects = self.sel_rects();

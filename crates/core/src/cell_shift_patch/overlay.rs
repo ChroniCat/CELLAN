@@ -3470,7 +3470,7 @@ impl CellShiftOverlay {
     /// - When `preserve_local_extras` is `true` (disk-backed join/resync), matched
     ///   worksheets retain their unmodeled local extras (`charts`, `pictures`,
     ///   `textboxes`, `source_part`, `identity`, `saved_cells`, `source_cells`),
-    ///   host-added sheets become fresh [`Sheet::new`] instances, and host-deleted
+    ///   host-added sheets become fresh [`Sheet::new_blank`] instances, and host-deleted
     ///   sheets are dropped.
     /// - When `preserve_local_extras` is `false` (blank/single-file join), every
     ///   sheet is cleanly aligned to the overlay (preserving matched `identity`
@@ -3509,7 +3509,7 @@ impl CellShiftOverlay {
                     }
                     reconciled[dst_idx] = Some(matched);
                 } else {
-                    let mut fresh = Sheet::new(ov.name.clone());
+                    let mut fresh = Sheet::new_blank(ov.name.clone());
                     fresh.identity = matched.identity;
                     reconciled[dst_idx] = Some(fresh);
                 }
@@ -3532,7 +3532,7 @@ impl CellShiftOverlay {
                     }
                     reconciled[dst_idx] = Some(matched);
                 } else {
-                    let mut fresh = Sheet::new(ov.name.clone());
+                    let mut fresh = Sheet::new_blank(ov.name.clone());
                     fresh.identity = matched.identity;
                     reconciled[dst_idx] = Some(fresh);
                 }
@@ -3543,7 +3543,7 @@ impl CellShiftOverlay {
         wb.sheets = reconciled
             .into_iter()
             .enumerate()
-            .map(|(i, opt)| opt.unwrap_or_else(|| Sheet::new(self.sheets[i].name.clone())))
+            .map(|(i, opt)| opt.unwrap_or_else(|| Sheet::new_blank(self.sheets[i].name.clone())))
             .collect();
         wb.calc_pending_sheets.retain(|&si| si < wb.sheets.len());
         wb.bump_coord_epoch();
@@ -3590,7 +3590,7 @@ impl CellShiftOverlay {
             }
             while wb.sheets.len() < self.sheets.len() {
                 let idx = wb.sheets.len();
-                wb.sheets.push(Sheet::new(self.sheets[idx].name.clone()));
+                wb.sheets.push(Sheet::new_blank(self.sheets[idx].name.clone()));
             }
             wb.sheets.truncate(self.sheets.len());
             for (src, dst) in self.sheets.iter().zip(&mut wb.sheets) {
@@ -4750,6 +4750,45 @@ mod pivot_overlay_tests {
         assert!(legacy_decoded.apply_to(&mut legacy_guest));
         assert_eq!(legacy_guest.pivots.len(), 1);
         assert_eq!(legacy_guest.pivots[0].anchor, (0, 4));
+    }
+
+    #[test]
+    fn m5p2e_1476_invite_and_rejoin_honor_omitted_and_explicit_grids() {
+        let mut host = Workbook::new_blank();
+        host.sheets.push(Sheet::new_blank("Added"));
+        for (legacy, height) in [(true, 18.), (false, 18.), (false, 20.)] {
+            for sheet in &mut host.sheets {
+                sheet.rows.set_default(height);
+            }
+            let mut packet = CellShiftOverlay::capture(&host);
+            if legacy {
+                packet.format_version = 0;
+                for sheet in &mut packet.sheets {
+                    sheet.layout = OverlayLayout::default();
+                }
+            }
+            let bytes = serde_json::to_vec(&packet).unwrap();
+            let decoded: CellShiftOverlay = serde_json::from_slice(&bytes).unwrap();
+            assert!(decoded.wire_valid());
+            if legacy {
+                assert!(decoded.sheets.iter().all(|s| s.layout.is_default()));
+            }
+
+            for reconcile in [false, true] {
+                let mut guest = Workbook::new_blank();
+                if reconcile {
+                    assert!(decoded.reconcile_sheets(&mut guest, false));
+                }
+                decoded.apply_to_adopting_sheets(&mut guest);
+                assert_eq!(guest.sheets.len(), 2);
+                for sheet in &guest.sheets {
+                    assert_eq!(sheet.rows.default_size(), height, "{legacy} {reconcile}");
+                    if height == 18. {
+                        assert!(!sheet.layout_dirty);
+                    }
+                }
+            }
+        }
     }
 
     #[test]

@@ -319,3 +319,65 @@ fn m5p2c_q_1273_sparkline_zero_gap_connect_keep_points_inside_row() {
         }
     }
 }
+
+#[test]
+fn m5p2c_q_1476_fresh_row_height_and_page_boundary_survive_reopen() {
+    let dir = tempfile::tempdir().unwrap();
+    for (i, h) in [None, Some(20.), Some(27.), Some(18.)].into_iter().enumerate() {
+        let mut w = crate::Workbook::new_blank();
+        let s = w.sheet_mut(0);
+        if let Some(h) = h {
+            s.rows.set_default(h);
+        }
+        for r in 0..52 {
+            s.set(
+                r,
+                0,
+                crate::Cell {
+                    value: crate::Value::Number((r + 1) as f64),
+                    formula: None,
+                },
+            );
+        }
+        let expected = h.unwrap_or(18.);
+        assert_eq!(w.sheet(0).rows.default_size(), expected);
+        w.sheets.push(crate::Sheet::new("Report"));
+        assert_eq!(w.sheet(1).rows.default_size(), 20.);
+        let before = paginate(w.sheet(0), &effective_page_setup(&w, 0));
+        if i == 0 {
+            assert_eq!(before.total_pages(), 1);
+        }
+        let p = dir.path().join(format!("rows{i}.xlsx"));
+        crate::xlsx::save_atomic(&p, &w).unwrap();
+        let reopened = crate::xlsx::load(&p).unwrap();
+        let actual = paginate(reopened.sheet(0), &effective_page_setup(&reopened, 0));
+        assert_eq!(
+            w.sheet(0).rows.default_size(),
+            reopened.sheet(0).rows.default_size()
+        );
+        assert_eq!(actual.pages, before.pages);
+        assert_eq!(reopened.sheet(1).rows.default_size(), 20.);
+        assert_eq!(reopened.sheet(0).rows.pos(51), 51. * expected);
+        assert_eq!(reopened.sheet(0).rows.pos(1_048_575), 1_048_575. * expected);
+        assert_eq!(reopened.sheet(1).rows.pos(1_048_575), 1_048_575. * 20.);
+        assert!(reopened.sheet(1).rows.is_empty());
+        assert!(std::fs::metadata(&p).unwrap().len() < 65536);
+        let shell =
+            crate::xls_write::added_worksheet_shell(w.sheet(1), &crate::sync::CalcSettings::capture(&w))
+                .unwrap();
+        // BIFF DEFAULTROWHEIGHT, 4 bytes, custom flag, 15 pt = 300 twips.
+        assert!(
+            shell
+                .windows(8)
+                .any(|record| record == [0x25, 0x02, 4, 0, 1, 0, 44, 1])
+        );
+        if expected == 18. {
+            let image = crate::room_tx::PortableNewSheet::from_sheet(&w, w.sheet(0));
+            assert!(image.wire_valid());
+            assert!(image.row_heights.is_empty());
+            let restored = image.to_sheet(&mut crate::Workbook::new_blank());
+            assert_eq!(restored.rows.pos(51), 51. * expected);
+            assert_eq!(restored.rows.default_size(), expected);
+        }
+    }
+}

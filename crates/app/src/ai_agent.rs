@@ -3526,7 +3526,7 @@ impl SheetApp {
                     return ("工作簿结构受保护".into(), json!({"ok": false, "error": self.status}));
                 }
                 self.ai_submit_sheet_tab(
-                    sheetcore::tx::SheetTabIntent::Append { sheet: Box::new(sheetcore::model::Sheet::new(name)) },
+                    sheetcore::tx::SheetTabIntent::Append { sheet: Box::new(sheetcore::model::Sheet::new_blank(name)) },
                     name, format!("新建工作表「{name}」"), "名称无效或已存在",
                 )
             }

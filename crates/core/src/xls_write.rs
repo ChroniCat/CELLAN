@@ -1589,6 +1589,7 @@ fn style_column_get(sc: &crate::store::StyleColumn, ro: u32) -> Option<u16> {
 /// as a fresh workbook. The row-block writer fills INDEX and DIMENSIONS.
 pub(crate) fn added_worksheet_shell(sheet: &Sheet, calc: &CalcSettings) -> Result<Vec<u8>> {
     let mut out = sheet_header(sheet, calc.into(), 512, true)?;
+    write_default_row_height(&mut out, sheet, false);
     rec(&mut out, DIMENSIONS, &[0; 14]);
     write_window2(&mut out, false, false, sheet);
     for (&(r, c), link) in sheet.hyperlinks.iter() {
@@ -1601,6 +1602,16 @@ pub(crate) fn added_worksheet_shell(sheet: &Sheet, calc: &CalcSettings) -> Resul
     }
     rec(&mut out, EOF, &[]);
     Ok(out)
+}
+
+fn write_default_row_height(out: &mut Vec<u8>, sheet: &Sheet, default_hidden: bool) {
+    if default_hidden || (sheet.rows.default_size() - crate::layout::DEFAULT_ROW_H).abs() > 0.5 {
+        let def_twips = (sheet.rows.default_size() * 15.0).round().clamp(20.0, 8190.0) as u16;
+        let mut drh = [0u8; 4];
+        drh[0] = 1 | (u8::from(default_hidden) << 1); // fUnsynced, fDyZero
+        drh[2..4].copy_from_slice(&def_twips.to_le_bytes());
+        rec(out, crate::xls_layout::DEFAULTROWHEIGHT, &drh);
+    }
 }
 
 fn write_window2(
@@ -1856,13 +1867,7 @@ fn sheet_stream_with_xf(
         rec(&mut out, crate::xls_layout::STANDARDWIDTH, &width.to_le_bytes());
     }
     let default_hidden = sheet.hidden_rows_user.len() > 32_768;
-    if default_hidden || (sheet.rows.default_size() - crate::layout::DEFAULT_ROW_H).abs() > 0.5 {
-        let def_twips = (sheet.rows.default_size() * 15.0).round().clamp(20.0, 8190.0) as u16;
-        let mut drh = [0u8; 4];
-        drh[0] = 1 | (u8::from(default_hidden) << 1); // fUnsynced, fDyZero
-        drh[2..4].copy_from_slice(&def_twips.to_le_bytes());
-        rec(&mut out, crate::xls_layout::DEFAULTROWHEIGHT, &drh);
-    }
+    write_default_row_height(&mut out, sheet, default_hidden);
     {
         let s = begin_rec(&mut out, DIMENSIONS);
         push_u32(&mut out, 0);
@@ -5577,3 +5582,6 @@ mod tests {
         }
     }
 }
+
+#[cfg(test)]
+mod m5p2c_row_reset;

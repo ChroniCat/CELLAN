@@ -1469,7 +1469,7 @@ pub fn build_payslip_sheet(
     }
     ctl.check()?;
 
-    let mut sh = Sheet::new(sheet_name);
+    let mut sh = Sheet::new_blank(sheet_name);
     sh.cells_mut().install_loaded_pages(cells.finish());
     sh.styles.install_loaded_pages(styles_builder.finish());
     sh.edited = true;
@@ -1528,7 +1528,7 @@ fn build_single_person_sheet(
         &mut row_styles,
     );
 
-    let mut sh = Sheet::new(sheet_name);
+    let mut sh = Sheet::new_blank(sheet_name);
     sh.cells_mut().install_loaded_pages(cells.finish());
     sh.styles.install_loaded_pages(styles_builder.finish());
     sh.edited = true;

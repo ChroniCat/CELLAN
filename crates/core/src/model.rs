@@ -2131,7 +2131,17 @@ fn hidden_equal_in_range(
 }
 
 impl Sheet {
+    /// A standalone sheet uses the standard 15 pt workbook grid.
     pub fn new(name: impl Into<String>) -> Self {
+        Self::with_default_row_height(name, crate::layout::STANDARD_ROW_H)
+    }
+
+    /// Blank CELLAN tabs and legacy files without a height keep the native grid.
+    pub fn new_blank(name: impl Into<String>) -> Self {
+        Self::with_default_row_height(name, crate::layout::DEFAULT_ROW_H)
+    }
+
+    fn with_default_row_height(name: impl Into<String>, default_row_height: f32) -> Self {
         Self {
             name: name.into(),
             identity: next_sheet_identity(),
@@ -2165,7 +2175,7 @@ impl Sheet {
             styles_dirty: false,
             merges: crate::merges::Merges::default(),
             cols: crate::layout::Axis::new(crate::layout::DEFAULT_COL_W),
-            rows: crate::layout::Axis::new(crate::layout::DEFAULT_ROW_H),
+            rows: crate::layout::Axis::new(default_row_height),
             styles: crate::store::CellStyles::default(),
             col_styles: Default::default(),
             row_styles: Default::default(),
@@ -7407,7 +7417,7 @@ impl Workbook {
             pivots: Vec::new(),
             external_pivots: Vec::new(),
             pivots_removed_parts: Vec::new(),
-            sheets: vec![Sheet::new("Sheet1")],
+            sheets: vec![Sheet::new_blank("Sheet1")],
             path: None,
             draft_title: None,
             base_package: None,

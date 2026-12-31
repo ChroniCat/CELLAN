@@ -1289,7 +1289,7 @@ impl SheetApp {
                     changed = sheetcore::sheet_ops::insert_sheet(
                         &mut self.wb,
                         idx,
-                        sheetcore::model::Sheet::new(&name),
+                        sheetcore::model::Sheet::new_blank(&name),
                     );
                 }
                 SheetTabSync::Rename { index, name } => {

@@ -164,7 +164,8 @@ fn check_added_sheet(sheet: &Sheet) -> Result<()> {
             && sheet.tab_color.is_none()
             && sheet.row_styles.is_empty()
             && sheet.col_styles.is_empty()
-            && sheet.rows.default_size() == crate::layout::DEFAULT_ROW_H
+            && [crate::layout::DEFAULT_ROW_H, crate::layout::STANDARD_ROW_H]
+                .contains(&sheet.rows.default_size())
             && sheet.cols.default_size() == crate::layout::DEFAULT_COL_W,
         "新增工作表「{name}」包含暂不支持原包写回的对象或格式，请另存为 .xlsx"
     );

@@ -1129,7 +1129,7 @@ pub fn build_sheet(
         "图片识别表格"
     };
     let name = sanitize_sheet_name(raw_name, "图片识别表格");
-    let mut sheet = Sheet::new(&name);
+    let mut sheet = Sheet::new_blank(&name);
 
     let merges = table.output_merges(opts.keep_merges);
     let keep_merges = !merges.is_empty();

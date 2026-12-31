@@ -13258,7 +13258,7 @@ impl SheetApp {
             name = format!("预测{k}");
             k += 1;
         }
-        let mut sh = sheetcore::Sheet::new(name.clone());
+        let mut sh = sheetcore::Sheet::new_blank(name.clone());
         let date_sid = date_fmt.as_ref().map(|fmt| {
             let mut st = sheetcore::style::CellStyle::default();
             st.format = fmt.clone();

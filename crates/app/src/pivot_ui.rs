@@ -1795,7 +1795,7 @@ impl SheetApp {
 
         let est_rect = pivot_output_rect(&model, &computed)?;
         if wiz.dest_new_sheet {
-            let mut sheet = Sheet::new(&pivot_name);
+            let mut sheet = Sheet::new_blank(&pivot_name);
             sheet.edited = true;
             sheetcore::sheet_ops::insert_sheet(&mut self.wb, target_sheet_idx, sheet);
         } else {

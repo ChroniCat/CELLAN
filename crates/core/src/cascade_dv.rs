@@ -1214,7 +1214,7 @@ pub fn plan_cascade_validation(
             if helper_cols_needed > MAX_COLS || helper_rows_needed > MAX_ROWS {
                 return Err("生成的联动辅助数据超过工作表行列上限".into());
             }
-            let mut sh = Sheet::new(trimmed.to_string());
+            let mut sh = Sheet::new_blank(trimmed.to_string());
             if matches!(opts.helper, CascadeHelperPlacement::NewHiddenSheet { .. }) {
                 sh.set_visibility(SheetVisibility::Hidden);
             }

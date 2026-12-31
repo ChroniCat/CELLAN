@@ -585,7 +585,7 @@ impl StagedWorkbookPatch {
                         if !valid_sheet_name(&sim_wb, None, name) {
                             return Err(format!("新建工作表名称无效或已存在：{name}"));
                         }
-                        sim_wb.sheets.push(Sheet::new(name.clone()));
+                        sim_wb.sheets.push(Sheet::new_blank(name.clone()));
                     }
                     StagedSheetOp::Rename {
                         sheet_idx,
@@ -986,7 +986,7 @@ impl StagedWorkbookPatch {
                     StagedSheetOp::Create { name } => {
                         let focus = (app.sheet_idx, app.sel.0, app.sel.1);
                         let intent = TxIntent::from_sheet_tab(SheetTabIntent::Append {
-                            sheet: Box::new(Sheet::new(name.clone())),
+                            sheet: Box::new(Sheet::new_blank(name.clone())),
                         });
                         app.execute_local_tx(
                             intent,
@@ -2337,7 +2337,7 @@ impl WorkbookBridge {
                     ));
                 }
                 let intent = TxIntent::from_sheet_tab(SheetTabIntent::Append {
-                    sheet: Box::new(Sheet::new(name)),
+                    sheet: Box::new(Sheet::new_blank(name)),
                 });
                 if let Err(e) = WorkbookTx::execute_with_label(
                     &mut self.working_wb,

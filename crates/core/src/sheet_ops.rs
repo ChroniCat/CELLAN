@@ -15,6 +15,14 @@ pub(crate) fn valid_name(wb: &Workbook, except: Option<usize>, name: &str) -> bo
         && !wb.sheets.iter().enumerate().any(|(i, s)| Some(i) != except && s.name.eq_ignore_ascii_case(name))
 }
 
+impl Workbook {
+    /// Append only at the destination approved by a compound edit. Its caller
+    /// records the new tab and report together in a single transaction.
+    pub fn append_blank_report_sheet(&mut self, index: usize, name: &str) -> bool {
+        index == self.sheets.len() && insert_sheet(self, index, Sheet::new_blank(name))
+    }
+}
+
 /// Insert a new sheet while keeping existing local names and pending pivot
 /// attachments associated with their original sheets.
 pub fn insert_sheet(wb: &mut Workbook, idx: usize, mut sheet: Sheet) -> bool {

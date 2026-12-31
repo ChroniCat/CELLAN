@@ -1246,7 +1246,7 @@ pub fn build_translated_sheet(
         }
         NewSheetStyle::BilingualTable => {
             let desired = format!("{}_双语", src.name);
-            let mut out = Sheet::new(unique_sheet_name(&desired, &mut taken));
+            let mut out = Sheet::new_blank(unique_sheet_name(&desired, &mut taken));
             let mut hdr_style = CellStyle::default();
             hdr_style.bold = true;
             hdr_style.fill = Some([238, 244, 252]);

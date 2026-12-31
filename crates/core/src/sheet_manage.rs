@@ -1816,7 +1816,7 @@ pub fn build_directory(
         styles.intern(body_style(2, "", true, [146, 64, 14], false)),
     ];
 
-    let mut out = Sheet::new(final_name);
+    let mut out = Sheet::new_blank(final_name);
     let headers: [(&str, u16); 6] = [
         ("序号", s_hdr_center),
         ("工作表名称", s_hdr_left),

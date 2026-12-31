@@ -2148,7 +2148,7 @@ impl SheetApp {
             self.wb.styles.intern(make_row_style(true, false, true, false)),
         ];
 
-        let mut sh = Sheet::new(&sheet_name);
+        let mut sh = Sheet::new_blank(&sheet_name);
         let headers = [
             ("序号", 56.0f32),
             ("工作表", 116.0),

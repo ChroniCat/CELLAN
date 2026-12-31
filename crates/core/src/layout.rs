@@ -2289,7 +2289,9 @@ impl std::ops::Index<&u32> for AxisStyles {
 
 /// Excel 96 DPI 的默认列宽（54 pt = 72 px）
 pub const DEFAULT_COL_W: f32 = 72.0;
-/// Excel 96 DPI 的默认行高（14.25 pt = 19 px）
+/// Standard spreadsheet grid at 96 DPI (15 pt).
+pub(crate) const STANDARD_ROW_H: f32 = 20.0;
+/// Native blank tabs and legacy files omitting the height use 13.5 pt.
 pub const DEFAULT_ROW_H: f32 = 18.0;
 
 /// Run-length merged custom axis interval `[start, end]` sharing an identical `size`.

@@ -2804,15 +2804,10 @@ fn rewrite_worksheet_patch_inner(
                         }
                     }
                     None => {
-                        let reset_tw = if (crate::layout::pt_to_px(default_row_height as f32 / 20.0)
-                            - crate::layout::DEFAULT_ROW_H)
-                            .abs()
-                            <= 0.5
-                        {
-                            default_row_height
-                        } else {
-                            0x00FF
-                        };
+                        // The high bit makes this row inherit DEFAULTROWHEIGHT, as in
+                        // the fresh writer. With an explicit sheet default, 255 twips
+                        // would instead describe an auto-sized 17 px row.
+                        let reset_tw = 0x8000 | (default_row_height & 0x7FFF);
                         entry.body[6..8].copy_from_slice(&reset_tw.to_le_bytes());
                         grbit &= !0x0040;
                     }

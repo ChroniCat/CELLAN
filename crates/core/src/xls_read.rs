@@ -3073,7 +3073,7 @@ fn read_biff8_masked(
     wb.sheets.clear();
     wb.sheets.reserve(ws_meta.len());
     for (name, vis) in ws_meta {
-        let mut sh = Sheet::new(name);
+        let mut sh = Sheet::new_blank(name);
         sh.loading = true;
         sh.hidden = vis != SheetVisibility::Visible;
         sh.very_hidden = vis == SheetVisibility::VeryHidden;
@@ -3752,7 +3752,7 @@ fn load_stream_with_vba(path: &Path, stream: &[u8], has_vba: bool) -> Result<Wor
     wb.path = Some(path.to_path_buf());
     wb.sheets.clear();
     for sd in parsed {
-        let mut sh = Sheet::new(sd.name);
+        let mut sh = Sheet::new_blank(sd.name);
         sh.loading = true;
         for (r, c, cell) in sd.cells {
             sh.set(r, c, cell);

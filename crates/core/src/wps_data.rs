@@ -249,7 +249,7 @@ pub fn merge_tables(
     destination_epoch: DateSystem,
 ) -> Result<Sheet> {
     ensure!(!sources.is_empty(), "请选择数据表");
-    let mut out = Sheet::new("合并总表");
+    let mut out = Sheet::new_blank("合并总表");
     out.set(0, 0, text_cell("来源工作簿"));
     out.set(0, 1, text_cell("来源表名"));
     let mut columns = HashMap::new();
@@ -406,7 +406,7 @@ pub fn merge_workbooks_with_external_files(
 }
 
 pub fn directory(sheets: &[Sheet]) -> Sheet {
-    let mut out = Sheet::new("工作表目录");
+    let mut out = Sheet::new_blank("工作表目录");
     out.set(0, 0, text_cell("工作表"));
     let mut r = 1;
     for sh in sheets.iter().filter(|s| !s.hidden) {

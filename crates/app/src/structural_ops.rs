@@ -3168,7 +3168,7 @@ pub(crate) fn add_sheet(host: &mut impl StructuralOpsHost) {
         (prev_focus, name, ctx.net.is_some())
     };
     let intent = TxIntent::from_sheet_tab(SheetTabIntent::Append {
-        sheet: Box::new(Sheet::new(&name)),
+        sheet: Box::new(Sheet::new_blank(&name)),
     });
     match host.execute_local_tx(intent, None, prev_focus) {
         Ok(_) => {
@@ -3199,7 +3199,7 @@ pub(crate) fn insert_sheet_after(host: &mut impl StructuralOpsHost, after_idx: u
     };
     let intent = TxIntent::from_sheet_tab(SheetTabIntent::Insert {
         index: insert_at,
-        sheet: Box::new(Sheet::new(&name)),
+        sheet: Box::new(Sheet::new_blank(&name)),
     });
     match host.execute_local_tx(intent, Some("插入工作表".into()), prev_focus) {
         Ok(_) => {

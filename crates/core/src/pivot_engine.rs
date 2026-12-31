@@ -16527,7 +16527,7 @@ pub fn build_drill_down_sheet(
     let width = (c2.saturating_sub(c1) + 1) as usize;
     let data_rows = matched_rows.len();
 
-    let mut detail_sh = Sheet::new(sh_name.to_owned());
+    let mut detail_sh = Sheet::new_blank(sh_name.to_owned());
     detail_sh.loading = true;
     let pal = model.options.style_theme.palette();
     let thin_b = crate::style::Border {

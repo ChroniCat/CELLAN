@@ -845,10 +845,7 @@ pub(super) fn prepare_base(base: &Path, output: &Path, wb: &Workbook) -> Result<
         prepared.modified_parts.insert(part.clone());
         out.start_file(&part, crate::patch::zip_options_for_part(&part, Some(2)))?;
         out.write_all(b"<?xml version=\"1.0\" encoding=\"UTF-8\"?><worksheet xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\">")?;
-        if let Some((format, columns)) = super::fresh::shape_grid(&wb.sheets[index]) {
-            out.write_all(format.as_bytes())?;
-            out.write_all(columns.as_bytes())?;
-        }
+        super::fresh::write_initial_grid(&wb.sheets[index], &mut out)?;
         out.write_all(b"<sheetData/></worksheet>")?;
     }
     out.finish()?;

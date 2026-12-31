@@ -1606,7 +1606,7 @@ impl<'a> PartBuilder<'a> {
         let extra = &self.extras[part];
         let rows = self.plan.group_rows(self.parts[part].group);
         let len = self.len(part);
-        let mut sh = Sheet::new(self.parts[part].sheet_name.clone());
+        let mut sh = Sheet::new_blank(self.parts[part].sheet_name.clone());
         let mut cells = Vec::new();
         let mut styles = Vec::new();
         for (c, s) in pages {

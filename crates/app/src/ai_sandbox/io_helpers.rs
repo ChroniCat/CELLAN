@@ -1763,7 +1763,7 @@ fn populate_export_sheet(
         ));
     }
     let si = wb.sheets.len();
-    wb.sheets.push(Sheet::new(trimmed));
+    wb.sheets.push(Sheet::new_blank(trimmed));
     for (r_idx, row_val) in rows.iter().enumerate() {
         let row_arr = row_val.as_array().ok_or_else(|| {
             guard_err(
@@ -1927,7 +1927,7 @@ pub(crate) fn export_new_xlsx_file_with_progress(
         }
         JsonValue::Array(items) => {
             if items.is_empty() {
-                wb.sheets.push(Sheet::new("Sheet1"));
+                wb.sheets.push(Sheet::new_blank("Sheet1"));
             } else if items.iter().all(JsonValue::is_object) {
                 if items.len() > MAX_XLSX_EXPORT_SHEETS {
                     return Err(guard_err(

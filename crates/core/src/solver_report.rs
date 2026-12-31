@@ -57,7 +57,7 @@ pub fn build_answer_report_sheet(
     hdr_st.fill = Some([0xF3, 0xF4, 0xF6]);
     let hdr_sid = styles.intern(hdr_st);
 
-    let mut sh = Sheet::new(sheet_name);
+    let mut sh = Sheet::new_blank(sheet_name);
     let txt = |s: String| Cell {
         value: Value::Text(s.into()),
         formula: None,

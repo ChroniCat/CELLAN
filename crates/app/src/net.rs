@@ -19172,7 +19172,7 @@ impl PreparedGuestSnapshotBuilder {
     fn ensure_sheet(&mut self, si: usize) -> &mut sheetcore::Sheet {
         while self.sheets.len() <= si {
             let idx = self.sheets.len() + 1;
-            let mut sh = sheetcore::Sheet::new(format!("Sheet{idx}"));
+            let mut sh = sheetcore::Sheet::new_blank(format!("Sheet{idx}"));
             sh.loading = true;
             self.sheets.push(sh);
         }
