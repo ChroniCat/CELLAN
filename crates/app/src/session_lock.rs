@@ -5958,9 +5958,7 @@ beat={}
             std::fs::write(lock_path(&f), body).unwrap();
         };
 
-        // Start a mock room answering with a DIFFERENT room_tag (reused port!).
-        let other_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let reused_addr = other_listener.local_addr().unwrap().to_string();
+        // Start a stoppable mock room answering with a DIFFERENT room_tag (reused port!).
         let other_tag = room_tag("sess-other-room");
         let greeting = serde_json::to_string(&sheetcore::sync::Msg::ChallengeSalt {
             nonce: 1,
@@ -5971,14 +5969,10 @@ beat={}
             room_tag: other_tag,
         })
         .unwrap();
-        std::thread::spawn(move || {
-            let mut held = Vec::new();
-            for stream in other_listener.incoming().flatten() {
-                let mut stream = stream;
-                let _ = writeln!(stream, "{greeting}");
-                held.push(stream);
-            }
-        });
+        let mock_room = super::test_mock_room::MockRoomListener::start(greeting);
+        let reused_sock = mock_room.socket_addr();
+        let reused_addr = mock_room.addr_string();
+        let mock_exited = mock_room.exited_flag();
 
         // 1. Small forward skew within MAX_FUTURE_SKEW_SECS is still fresh,
         //    large forward skew (+1 hour) is rejected by `is_fresh`.
@@ -6021,6 +6015,20 @@ beat={}
             probe_host_for_file(&f, &fresh_wrong_port),
             HostLiveness::Dead,
             "aged card with fresh-looking beat on reused port must be Dead"
+        );
+
+        drop(mock_room);
+        assert!(
+            mock_exited.load(std::sync::atomic::Ordering::Acquire),
+            "mock room listener thread must exit cleanly on drop"
+        );
+        assert!(
+            std::net::TcpStream::connect_timeout(
+                &reused_sock,
+                std::time::Duration::from_millis(200),
+            )
+            .is_err(),
+            "mock room listener port must be released on drop"
         );
 
         let _ = std::fs::remove_dir_all(&dir);
@@ -6187,6 +6195,89 @@ beat={}
             "newly created 0-byte .elect must be unlinked when write/flush fails"
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod test_mock_room {
+    use std::io::Write;
+    use std::net::{SocketAddr, TcpListener, TcpStream};
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::thread::JoinHandle;
+    use std::time::Duration;
+
+    /// RAII-guarded mock TCP listener for collaboration room-identity tests.
+    /// Dropping the guard flips the stop flag, wakes `accept()` with a loopback
+    /// connect, and joins the worker thread so sockets and threads never leak.
+    pub(crate) struct MockRoomListener {
+        addr: SocketAddr,
+        stop: Arc<AtomicBool>,
+        exited: Arc<AtomicBool>,
+        handle: Option<JoinHandle<()>>,
+    }
+
+    impl MockRoomListener {
+        pub(crate) fn start(greeting: String) -> Self {
+            let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock room listener");
+            let addr = listener.local_addr().expect("mock room local_addr");
+            let stop = Arc::new(AtomicBool::new(false));
+            let exited = Arc::new(AtomicBool::new(false));
+            let stop_bg = Arc::clone(&stop);
+            let exited_bg = Arc::clone(&exited);
+            let handle = std::thread::spawn(move || {
+                let mut held = Vec::new();
+                for incoming in listener.incoming() {
+                    if stop_bg.load(Ordering::Acquire) {
+                        break;
+                    }
+                    if let Ok(mut stream) = incoming {
+                        let _ = writeln!(stream, "{greeting}");
+                        let _ = stream.flush();
+                        held.push(stream);
+                    }
+                    if stop_bg.load(Ordering::Acquire) {
+                        break;
+                    }
+                }
+                drop(held);
+                drop(listener);
+                exited_bg.store(true, Ordering::Release);
+            });
+            Self {
+                addr,
+                stop,
+                exited,
+                handle: Some(handle),
+            }
+        }
+
+        pub(crate) fn addr_string(&self) -> String {
+            self.addr.to_string()
+        }
+
+        pub(crate) fn socket_addr(&self) -> SocketAddr {
+            self.addr
+        }
+
+        pub(crate) fn exited_flag(&self) -> Arc<AtomicBool> {
+            Arc::clone(&self.exited)
+        }
+    }
+
+    impl Drop for MockRoomListener {
+        fn drop(&mut self) {
+            self.stop.store(true, Ordering::Release);
+            // Drop the wake-up client stream immediately before joining so the
+            // client side initiates FIN and the listener releases cleanly.
+            drop(TcpStream::connect_timeout(
+                &self.addr,
+                Duration::from_millis(500),
+            ));
+            if let Some(handle) = self.handle.take() {
+                let _ = handle.join();
+            }
+        }
     }
 }
 

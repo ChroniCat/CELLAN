@@ -24119,3 +24119,6 @@ mod m5p3c_ai_backstage_tests;
 
 #[cfg(test)]
 mod m5p3c_ui_controls_tests;
+
+#[cfg(test)]
+mod m5p3d1_app_tests;

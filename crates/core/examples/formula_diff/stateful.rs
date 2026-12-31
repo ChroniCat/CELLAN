@@ -3,9 +3,10 @@ use crate::formula_meta::{
     collect_volatile_map, diff_workbooks_exact, ensure_sheet, find_sheet_idx, read_grid_result,
 };
 use crate::schema::{
-    ENGINE_NAME, ENGINE_VERSION, SnapshotCell, SnapshotRecord, StatefulOp, StatefulPlan,
-    StatefulWatchCell, StatefulWatchRange, ValueObj, canonical_error_code, format_sheet_cell,
-    normalize_formula, parse_a1, parse_col_spec, parse_range,
+    ENGINE_NAME, ENGINE_VERSION, RowHiddenKind, SnapshotCell, SnapshotRecord, StatefulOp,
+    StatefulPlan, StatefulWatchCell, StatefulWatchRange, ValueObj, canonical_error_code,
+    format_sheet_cell, normalize_formula, parse_a1, parse_col_spec, parse_range,
+    parse_row_hidden_kind,
 };
 use anyhow::{Context, Result, anyhow, bail};
 use serde::Serialize;
@@ -438,26 +439,27 @@ fn apply_op(
             sheet,
             rows,
             row,
+            count,
             hidden,
             kind,
         } => {
             let si = find_sheet_idx(wb, sheet)?;
-            let is_filter = kind
-                .as_deref()
-                .is_some_and(|k| k.eq_ignore_ascii_case("filter"));
+            let hide_kind = parse_row_hidden_kind(kind.as_deref())?;
             let mut all_rows = rows.clone();
             if let Some(single) = *row {
-                all_rows.push(single);
+                let cnt = count.unwrap_or(1);
+                for offset in 0..cnt {
+                    all_rows.push(single.saturating_add(offset));
+                }
             }
             for r1 in all_rows {
                 if r1 == 0 || r1 > sheetcore::sync::MAX_ROWS {
                     bail!("set_row_hidden 1-based row out of range: {r1}");
                 }
                 let r0 = r1 - 1;
-                let target = if is_filter {
-                    &mut wb.sheets[si].hidden_rows
-                } else {
-                    &mut wb.sheets[si].hidden_rows_user
+                let target = match hide_kind {
+                    RowHiddenKind::Filter => &mut wb.sheets[si].hidden_rows,
+                    RowHiddenKind::User => &mut wb.sheets[si].hidden_rows_user,
                 };
                 if *hidden {
                     target.insert(r0);
@@ -492,6 +494,85 @@ fn verify_step_against_cold_full(wb: &Workbook, deps: &Deps) -> (bool, Vec<crate
     (diffs.is_empty(), diffs, cold_cycles)
 }
 
+fn normalize_abs_path(path: &Path) -> PathBuf {
+    use std::path::Component;
+    let mut out = PathBuf::new();
+    for comp in path.components() {
+        match comp {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                out.pop();
+            }
+            other => out.push(other.as_os_str()),
+        }
+    }
+    out
+}
+
+/// Resolve a stateful plan's optional `workbook` path identically to `stateful_oracle.ps1`:
+/// 1. Absolute path -> must exist as a file.
+/// 2. Relative path -> plan file parent directory first, then working directory fallback.
+/// 3. Missing specified path -> fail loudly instead of silently opening a blank workbook.
+pub fn resolve_plan_workbook_path_with_cwd(
+    plan_path: &Path,
+    workbook_spec: Option<&str>,
+    cwd_override: Option<&Path>,
+) -> Result<Option<PathBuf>> {
+    let Some(raw_spec) = workbook_spec.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(None);
+    };
+    let raw = Path::new(raw_spec);
+    if raw.is_absolute() {
+        let norm = normalize_abs_path(raw);
+        if norm.try_exists()? && norm.is_file() {
+            return Ok(Some(norm));
+        }
+        bail!(
+            "stateful plan workbook not found: '{}' (checked absolute path: '{}')",
+            raw_spec,
+            norm.display()
+        );
+    }
+
+    let cwd = match cwd_override {
+        Some(c) => normalize_abs_path(&std::path::absolute(c)?),
+        None => normalize_abs_path(&std::env::current_dir()?),
+    };
+    let plan_abs = if plan_path.is_absolute() {
+        normalize_abs_path(plan_path)
+    } else {
+        normalize_abs_path(&cwd.join(plan_path))
+    };
+    let plan_dir = plan_abs
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(cwd.as_path());
+
+    let plan_candidate = normalize_abs_path(&plan_dir.join(raw));
+    if plan_candidate.try_exists()? && plan_candidate.is_file() {
+        return Ok(Some(plan_candidate));
+    }
+
+    let cwd_candidate = normalize_abs_path(&cwd.join(raw));
+    if cwd_candidate.try_exists()? && cwd_candidate.is_file() {
+        return Ok(Some(cwd_candidate));
+    }
+
+    bail!(
+        "stateful plan workbook not found: '{}' (searched plan directory '{}' and working directory '{}')",
+        raw_spec,
+        plan_candidate.display(),
+        cwd_candidate.display()
+    )
+}
+
+pub fn resolve_plan_workbook_path(
+    plan_path: &Path,
+    workbook_spec: Option<&str>,
+) -> Result<Option<PathBuf>> {
+    resolve_plan_workbook_path_with_cwd(plan_path, workbook_spec, None)
+}
+
 pub fn run_stateful_diff(opts: StatefulOpts) -> Result<StatefulSummary> {
     // The plan is parsed before we know all inputs. Bind the actual bytes
     // parsed here, then compare them once the common input guard is in place.
@@ -501,21 +582,12 @@ pub fn run_stateful_diff(opts: StatefulOpts) -> Result<StatefulSummary> {
     let plan_digest = Sha256::digest(raw.as_bytes()).into();
     let plans = parse_plans(&opts.plan, &raw)?;
     drop(raw);
-    let plan_dir = opts
-        .plan
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .unwrap_or_else(|| Path::new("."));
 
-    // Preserve the CLI's working-directory first, plan-relative fallback. Bind every
-    // reference before opening any output, including workbooks in later plans.
+    // Resolve every specified workbook with plan-directory-first priority and CWD fallback;
+    // fail loudly if any specified workbook path does not exist.
     let mut workbooks = Vec::with_capacity(plans.len());
     for plan in &plans {
-        let path = match plan.workbook.as_deref().filter(|s| !s.trim().is_empty()) {
-            Some(name) if Path::new(name).try_exists()? => Some(PathBuf::from(name)),
-            Some(name) => Some(plan_dir.join(name)),
-            None => None,
-        };
+        let path = resolve_plan_workbook_path(&opts.plan, plan.workbook.as_deref())?;
         workbooks.push(path);
     }
     let inputs = std::iter::once(opts.plan.as_path()).chain(workbooks.iter().filter_map(Option::as_deref));
@@ -639,4 +711,321 @@ fn execute_plans(
         snapshots_emitted,
         incremental_mismatch_steps,
     })
+}
+
+#[cfg(test)]
+mod m5p3d1_tests {
+    use super::*;
+    use std::io::{BufRead, BufReader};
+    use tempfile::TempDir;
+
+    fn read_snapshots(path: &Path) -> Vec<SnapshotRecord> {
+        let f = File::open(path).expect("open snapshots jsonl");
+        BufReader::new(f)
+            .lines()
+            .map(|l| l.expect("read line"))
+            .filter(|l| !l.trim().is_empty())
+            .map(|l| serde_json::from_str::<SnapshotRecord>(&l).expect("parse SnapshotRecord"))
+            .collect()
+    }
+
+    fn save_single_value_workbook(path: &Path, val: f64) {
+        let mut wb = Workbook::new_blank();
+        wb.sheets[0].name = "Data".to_string();
+        wb.sheets[0].set(
+            0,
+            0,
+            Cell {
+                value: Value::Number(val),
+                formula: None,
+            },
+        );
+        sheetcore::xlsx::save(path, &wb).expect("save xlsx");
+    }
+
+    #[test]
+    fn m5p3d1_32_sort_range_omitted_and_null_ascending_defaults_to_ascending() {
+        let dir = TempDir::new().expect("tempdir");
+        let plan_path = dir.path().join("sort_default.json");
+        let snap_path = dir.path().join("sort_default.jsonl");
+
+        let plan_json = r#"{
+          "plan_id": "SF-SORT-DEFAULT",
+          "sheets": [
+            {
+              "name": "S1",
+              "cells": [
+                {"cell": "A1", "type": "string", "value": "Val"},
+                {"cell": "A2", "type": "number", "value": 300},
+                {"cell": "A3", "type": "number", "value": 100},
+                {"cell": "A4", "type": "number", "value": 200}
+              ]
+            }
+          ],
+          "watch_ranges": [{"sheet": "S1", "range": "A1:A4"}],
+          "steps": [
+            {
+              "step": 1,
+              "name": "sort_omitted_ascending",
+              "ops": [
+                {"op": "sort_range", "sheet": "S1", "range": "A1:A4", "key_col": "A", "has_header": true}
+              ]
+            },
+            {
+              "step": 2,
+              "name": "sort_explicit_desc",
+              "ops": [
+                {"op": "sort_range", "sheet": "S1", "range": "A1:A4", "key_col": "A", "ascending": false, "has_header": true}
+              ]
+            },
+            {
+              "step": 3,
+              "name": "sort_null_ascending",
+              "ops": [
+                {"op": "sort_range", "sheet": "S1", "range": "A1:A4", "key_col": "A", "ascending": null, "has_header": true}
+              ]
+            }
+          ]
+        }"#;
+        std::fs::write(&plan_path, plan_json).expect("write plan");
+
+        let summary = run_stateful_diff(StatefulOpts {
+            plan: plan_path,
+            output: snap_path.clone(),
+        })
+        .expect("run_stateful_diff");
+        assert_eq!(summary.incremental_mismatch_steps, 0);
+
+        let snaps = read_snapshots(&snap_path);
+        assert_eq!(snaps.len(), 4);
+        // Step 1 (omitted ascending -> ascending: 100, 200, 300)
+        assert_eq!(snaps[1].cells["S1!A2"].result, ValueObj::Number(100.0));
+        assert_eq!(snaps[1].cells["S1!A3"].result, ValueObj::Number(200.0));
+        assert_eq!(snaps[1].cells["S1!A4"].result, ValueObj::Number(300.0));
+        // Step 2 (explicit descending: 300, 200, 100)
+        assert_eq!(snaps[2].cells["S1!A2"].result, ValueObj::Number(300.0));
+        assert_eq!(snaps[2].cells["S1!A3"].result, ValueObj::Number(200.0));
+        assert_eq!(snaps[2].cells["S1!A4"].result, ValueObj::Number(100.0));
+        // Step 3 (null ascending -> ascending: 100, 200, 300)
+        assert_eq!(snaps[3].cells["S1!A2"].result, ValueObj::Number(100.0));
+        assert_eq!(snaps[3].cells["S1!A3"].result, ValueObj::Number(200.0));
+        assert_eq!(snaps[3].cells["S1!A4"].result, ValueObj::Number(300.0));
+    }
+
+    #[test]
+    fn m5p3d1_32_filter_hidden_vs_user_hidden_subtotal_parity() {
+        let dir = TempDir::new().expect("tempdir");
+        let plan_path = dir.path().join("hide_kind.json");
+        let snap_path = dir.path().join("hide_kind.jsonl");
+
+        let plan_json = r#"{
+          "plan_id": "SF-HIDE-KIND",
+          "sheets": [
+            {
+              "name": "Vis",
+              "cells": [
+                {"cell": "A1", "type": "string", "value": "Item"},
+                {"cell": "B1", "type": "string", "value": "Val"},
+                {"cell": "A2", "type": "string", "value": "R1"},
+                {"cell": "B2", "type": "number", "value": 100},
+                {"cell": "A3", "type": "string", "value": "R2"},
+                {"cell": "B3", "type": "number", "value": 200},
+                {"cell": "A4", "type": "string", "value": "R3"},
+                {"cell": "B4", "type": "number", "value": 300},
+                {"cell": "D2", "formula": "=SUBTOTAL(9,B2:B4)"},
+                {"cell": "D3", "formula": "=SUBTOTAL(109,B2:B4)"}
+              ]
+            }
+          ],
+          "watch": [
+            {"sheet": "Vis", "cell": "D2"},
+            {"sheet": "Vis", "cell": "D3"}
+          ],
+          "steps": [
+            {
+              "step": 1,
+              "name": "manual_hide_row_3",
+              "ops": [
+                {"op": "set_row_hidden", "sheet": "Vis", "rows": [3], "hidden": true, "kind": "user"}
+              ]
+            },
+            {
+              "step": 2,
+              "name": "filter_hide_row_4",
+              "ops": [
+                {"op": "set_row_hidden", "sheet": "Vis", "rows": [4], "hidden": true, "kind": "filter"}
+              ]
+            },
+            {
+              "step": 3,
+              "name": "unhide_filter_row_4",
+              "ops": [
+                {"op": "set_row_hidden", "sheet": "Vis", "rows": [4], "hidden": false, "kind": "filter"}
+              ]
+            }
+          ]
+        }"#;
+        std::fs::write(&plan_path, plan_json).expect("write plan");
+
+        let summary = run_stateful_diff(StatefulOpts {
+            plan: plan_path,
+            output: snap_path.clone(),
+        })
+        .expect("run_stateful_diff");
+        assert_eq!(summary.incremental_mismatch_steps, 0);
+
+        let snaps = read_snapshots(&snap_path);
+        assert_eq!(snaps.len(), 4);
+        // Step 0: nothing hidden -> both 600
+        assert_eq!(snaps[0].cells["Vis!D2"].result, ValueObj::Number(600.0));
+        assert_eq!(snaps[0].cells["Vis!D3"].result, ValueObj::Number(600.0));
+        // Step 1: manual hide row 3 (200) -> SUBTOTAL(9)=600, SUBTOTAL(109)=400
+        assert_eq!(snaps[1].cells["Vis!D2"].result, ValueObj::Number(600.0));
+        assert_eq!(snaps[1].cells["Vis!D3"].result, ValueObj::Number(400.0));
+        // Step 2: filter hide row 4 (300) -> SUBTOTAL(9)=300 (skips row 4 only), SUBTOTAL(109)=100 (skips rows 3 & 4)
+        assert_eq!(snaps[2].cells["Vis!D2"].result, ValueObj::Number(300.0));
+        assert_eq!(snaps[2].cells["Vis!D3"].result, ValueObj::Number(100.0));
+        // Step 3: unhide filter row 4 -> SUBTOTAL(9)=600, SUBTOTAL(109)=400 (manual row 3 stays hidden)
+        assert_eq!(snaps[3].cells["Vis!D2"].result, ValueObj::Number(600.0));
+        assert_eq!(snaps[3].cells["Vis!D3"].result, ValueObj::Number(400.0));
+
+        // Unknown hide kind must fail explicitly
+        assert!(parse_row_hidden_kind(Some("bogus")).is_err());
+    }
+
+    #[test]
+    fn m5p3d1_32_per_step_watch_ranges_and_watches_override() {
+        let dir = TempDir::new().expect("tempdir");
+        let plan_path = dir.path().join("per_step_observe.json");
+        let snap_path = dir.path().join("per_step_observe.jsonl");
+
+        let plan_json = r#"{
+          "plan_id": "SF-STEP-OBSERVE",
+          "sheets": [
+            {
+              "name": "S1",
+              "cells": [
+                {"cell": "A1", "type": "number", "value": 11},
+                {"cell": "B1", "type": "number", "value": 22}
+              ]
+            }
+          ],
+          "watches": [{"sheet": "S1", "range": "A1:A1"}],
+          "steps": [
+            {
+              "step": 1,
+              "name": "observe_b1_only",
+              "watches": [{"sheet": "S1", "range": "B1:B1"}],
+              "ops": [
+                {"op": "set_value", "sheet": "S1", "cell": "B1", "value": {"type": "number", "value": 25}}
+              ]
+            },
+            {
+              "step": 2,
+              "name": "observe_both",
+              "watch_ranges": [{"sheet": "S1", "range": "A1:B1"}],
+              "ops": []
+            }
+          ]
+        }"#;
+        std::fs::write(&plan_path, plan_json).expect("write plan");
+
+        let summary = run_stateful_diff(StatefulOpts {
+            plan: plan_path,
+            output: snap_path.clone(),
+        })
+        .expect("run_stateful_diff");
+        assert_eq!(summary.incremental_mismatch_steps, 0);
+
+        let snaps = read_snapshots(&snap_path);
+        assert_eq!(snaps.len(), 3);
+        // Step 0: inherits plan watches -> A1 only
+        assert!(snaps[0].cells.contains_key("S1!A1"));
+        assert!(!snaps[0].cells.contains_key("S1!B1"));
+        // Step 1: overridden via `watches` -> B1 only
+        assert!(!snaps[1].cells.contains_key("S1!A1"));
+        assert_eq!(snaps[1].cells["S1!B1"].result, ValueObj::Number(25.0));
+        // Step 2: overridden via `watch_ranges` -> both A1 and B1
+        assert_eq!(snaps[2].cells["S1!A1"].result, ValueObj::Number(11.0));
+        assert_eq!(snaps[2].cells["S1!B1"].result, ValueObj::Number(25.0));
+    }
+
+    #[test]
+    fn m5p3d1_1690_relative_workbook_prefers_plan_dir_over_cwd_and_fails_on_missing() {
+        let dir = TempDir::new().expect("tempdir");
+        let plan_dir = dir.path().join("plans");
+        let cwd_dir = dir.path().join("cwd");
+        std::fs::create_dir_all(&plan_dir).expect("mkdir plan_dir");
+        std::fs::create_dir_all(&cwd_dir).expect("mkdir cwd_dir");
+
+        let plan_wb = plan_dir.join("book.xlsx");
+        let cwd_wb = cwd_dir.join("book.xlsx");
+        let cwd_only = cwd_dir.join("cwd_only.xlsx");
+        save_single_value_workbook(&plan_wb, 111.0);
+        save_single_value_workbook(&cwd_wb, 222.0);
+        save_single_value_workbook(&cwd_only, 333.0);
+
+        let plan_path = plan_dir.join("plan.json");
+        std::fs::write(&plan_path, "{}").expect("placeholder plan");
+
+        // 1. Plan directory wins over CWD when both contain `book.xlsx`.
+        let resolved_plan =
+            resolve_plan_workbook_path_with_cwd(&plan_path, Some("book.xlsx"), Some(&cwd_dir))
+                .expect("resolve plan-dir workbook")
+                .expect("some path");
+        assert_eq!(resolved_plan, normalize_abs_path(&plan_wb));
+
+        // 2. CWD fallback works when file is not in plan directory.
+        let resolved_cwd =
+            resolve_plan_workbook_path_with_cwd(&plan_path, Some("cwd_only.xlsx"), Some(&cwd_dir))
+                .expect("resolve cwd fallback workbook")
+                .expect("some path");
+        assert_eq!(resolved_cwd, normalize_abs_path(&cwd_only));
+
+        // 3. Missing relative workbook fails loudly instead of opening a blank workbook.
+        let err = resolve_plan_workbook_path_with_cwd(
+            &plan_path,
+            Some("missing_book.xlsx"),
+            Some(&cwd_dir),
+        )
+        .expect_err("missing workbook must fail");
+        let msg = format!("{err:#}");
+        assert!(msg.contains("missing_book.xlsx"), "error should name workbook: {msg}");
+        assert!(msg.contains("plan directory"), "error should mention plan dir: {msg}");
+
+        // 4. End-to-end run_stateful_diff loads plan-dir book (111.0) and rejects missing book.
+        let ok_plan = r#"{
+          "plan_id": "SF-REL-OK",
+          "workbook": "book.xlsx",
+          "watch": [{"sheet": "Data", "cell": "A1"}],
+          "steps": []
+        }"#;
+        std::fs::write(&plan_path, ok_plan).expect("write ok plan");
+        let snap_path = dir.path().join("rel_ok.jsonl");
+        run_stateful_diff(StatefulOpts {
+            plan: plan_path.clone(),
+            output: snap_path.clone(),
+        })
+        .expect("run_stateful_diff with plan-relative workbook");
+        let snaps = read_snapshots(&snap_path);
+        assert_eq!(snaps.len(), 1);
+        assert_eq!(snaps[0].cells["Data!A1"].result, ValueObj::Number(111.0));
+
+        let bad_plan_path = plan_dir.join("bad_plan.json");
+        let bad_plan = r#"{
+          "plan_id": "SF-REL-MISSING",
+          "workbook": "does_not_exist.xlsx",
+          "watch": [{"sheet": "Data", "cell": "A1"}],
+          "steps": []
+        }"#;
+        std::fs::write(&bad_plan_path, bad_plan).expect("write bad plan");
+        let bad_out = dir.path().join("rel_bad.jsonl");
+        let err = run_stateful_diff(StatefulOpts {
+            plan: bad_plan_path,
+            output: bad_out.clone(),
+        })
+        .expect_err("missing workbook plan must fail loudly");
+        assert!(format!("{err:#}").contains("does_not_exist.xlsx"));
+        assert!(!bad_out.exists());
+    }
 }

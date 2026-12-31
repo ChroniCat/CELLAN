@@ -19,13 +19,11 @@ param(
     [ValidateSet('excel', 'wps', 'both')]
     [string]$Engine = 'both',
 
-    [Parameter(Mandatory = $true)]
-    [string]$Cases,
+    [string]$Cases = '',
 
     [string]$Fixture = '',
 
-    [Parameter(Mandatory = $true)]
-    [string]$OutDir,
+    [string]$OutDir = '',
 
     [ValidateRange(1, 5000)]
     [int]$BatchSize = 1000,
@@ -231,14 +229,129 @@ function Ensure-LeadingEq {
     return $t
 }
 
+function Test-PositionSensitiveFormula {
+    param([string]$Formula)
+    if ([string]::IsNullOrWhiteSpace($Formula)) { return $false }
+    $stripped = [regex]::Replace($Formula, '"(?:[^"]|"")*"|''(?:[^'']|'''')*''', '""')
+    if ($stripped.Contains('@')) { return $true }
+    if ($stripped -match '(?i)(?<![A-Za-z0-9_.])(?:_XLFN\.|_XLWS\.)?SINGLE\s*\(') { return $true }
+    if ($stripped -match '(?i)(?<![A-Za-z0-9_.])(?:_XLFN\.|_XLWS\.)?(?:ROW|COLUMN|SHEET)\s*\(\s*\)') { return $true }
+    if ($stripped -match '(?i)(?<![A-Za-z0-9_.])(?:_XLFN\.|_XLWS\.)?CELL\s*\([^,)]*\)') { return $true }
+    if ($stripped -match '(?i)(?<![A-Za-z0-9_.])(?:_XLFN\.|_XLWS\.)?INDIRECT\s*\(') {
+        $lits = [regex]::Matches($Formula, '"((?:[^"]|"")*)"')
+        if ($lits.Count -eq 0) { return $true }
+        foreach ($m in $lits) {
+            $lit = $m.Groups[1].Value.Replace('""', '"')
+            if ((-not $lit.Contains('!')) -or ($lit -match '(?i)(?:R\[|C\[|\bRC(?![0-9]))')) {
+                return $true
+            }
+        }
+    }
+    $noQual = [regex]::Replace($stripped, '(?:[A-Za-z_][A-Za-z0-9_.]*|""|'''')!(?:\$?[A-Za-z]{1,3}\$?\d+(?::\$?[A-Za-z]{1,3}\$?\d+)?)', ' ')
+    $a1Matches = [regex]::Matches($noQual, '(?<![A-Za-z0-9_!.$])\$?([A-Za-z]{1,3})\$?([1-9][0-9]*)(?![A-Za-z0-9_.(])')
+    foreach ($m in $a1Matches) {
+        $colS = $m.Groups[1].Value.ToUpperInvariant()
+        $rowN = 0
+        if ([int]::TryParse($m.Groups[2].Value, [ref]$rowN)) {
+            if ($rowN -le 1048576 -and ($colS.Length -lt 3 -or [string]::CompareOrdinal($colS, 'XFD') -le 0)) {
+                return $true
+            }
+        }
+    }
+    return $false
+}
+
+function Resolve-CaseTargetCoordinate {
+    param([object]$Case)
+    $sheetName = 'Eval'
+    if ($null -ne $Case -and $Case.PSObject.Properties['sheet'] -and -not [string]::IsNullOrWhiteSpace([string]$Case.sheet)) {
+        $sheetName = ([string]$Case.sheet).Trim()
+    }
+    $cellAddr = 'A1'
+    if ($null -ne $Case -and $Case.PSObject.Properties['cell'] -and -not [string]::IsNullOrWhiteSpace([string]$Case.cell)) {
+        $cellAddr = (([string]$Case.cell).Trim().ToUpperInvariant()) -replace '\$', ''
+    }
+    $isNonDefault = (-not $sheetName.Equals('Eval', [StringComparison]::OrdinalIgnoreCase)) -or ($cellAddr -ne 'A1')
+    return [ordered]@{
+        sheet = $sheetName
+        cell = $cellAddr
+        coord = "${sheetName}!${cellAddr}"
+        is_non_default = $isNonDefault
+    }
+}
+
+function Test-CaseRequiresExactCoordinate {
+    param([object]$Case)
+    if ($null -eq $Case) { return $false }
+    $hasSetup = (($Case.PSObject.Properties['setup'] -and $null -ne $Case.setup -and @($Case.setup).Count -gt 0) -or
+                 ($Case.PSObject.Properties['inputs'] -and $null -ne $Case.inputs -and @($Case.inputs).Count -gt 0))
+    $hasHidden = ($Case.PSObject.Properties['hidden_rows'] -and $null -ne $Case.hidden_rows -and @($Case.hidden_rows).Count -gt 0)
+    $hasNames = ($Case.PSObject.Properties['names'] -and $null -ne $Case.names -and @($Case.names).Count -gt 0)
+    $hasDateSys = ($Case.PSObject.Properties['date_system'] -and $null -ne $Case.date_system -and [string]$Case.date_system -ne '')
+    $hasCse = ($Case.PSObject.Properties['cse_range'] -and $null -ne $Case.cse_range -and [string]$Case.cse_range -ne '')
+    $isIsoFlag = ($Case.PSObject.Properties['isolated'] -and [bool]$Case.isolated)
+    $isPosFlag = ($Case.PSObject.Properties['position_sensitive'] -and [bool]$Case.position_sensitive)
+    $target = Resolve-CaseTargetCoordinate -Case $Case
+    $isPosFormula = Test-PositionSensitiveFormula -Formula ([string]$Case.formula)
+    return ($isIsoFlag -or $isPosFlag -or $hasSetup -or $hasHidden -or $hasNames -or $hasDateSys -or $hasCse -or $target.is_non_default -or $isPosFormula)
+}
+
+function Get-OracleCaseRouting {
+    param(
+        [System.Collections.IList]$AllCases,
+        [int]$BatchSize = 1000,
+        [int]$ArraySlotRows = 20,
+        [int]$ArraySlotsPerBatch = 40
+    )
+    $scalarQueue   = New-Object System.Collections.ArrayList
+    $arrayQueue    = New-Object System.Collections.ArrayList
+    $isolatedQueue = New-Object System.Collections.ArrayList
+    $coordsById    = [ordered]@{}
+    $phaseById     = [ordered]@{}
+
+    foreach ($c in $AllCases) {
+        $requiresExact = Test-CaseRequiresExactCoordinate -Case $c
+        $maxR = if ($c.PSObject.Properties['max_rows'] -and $null -ne $c.max_rows) { [int]$c.max_rows } else { 1 }
+        $maxC = if ($c.PSObject.Properties['max_cols'] -and $null -ne $c.max_cols) { [int]$c.max_cols } else { 1 }
+        $isArr = (($c.PSObject.Properties['is_array'] -and [bool]$c.is_array) -or ($maxR -gt 1) -or ($maxC -gt 1))
+
+        if ($requiresExact) {
+            [void]$isolatedQueue.Add($c)
+            $t = Resolve-CaseTargetCoordinate -Case $c
+            $coordsById[$c.id] = $t.coord
+            $phaseById[$c.id] = 'isolated'
+        } elseif ($isArr) {
+            $slotIdx = $arrayQueue.Count % $ArraySlotsPerBatch
+            $slotHeight = $ArraySlotRows + 2
+            $anchorRow = $slotIdx * $slotHeight + 1
+            [void]$arrayQueue.Add($c)
+            $coordsById[$c.id] = "_OracleArray!A${anchorRow}"
+            $phaseById[$c.id] = 'array'
+        } else {
+            $rowIdx = ($scalarQueue.Count % $BatchSize) + 1
+            [void]$scalarQueue.Add($c)
+            $coordsById[$c.id] = "_OracleScalar!A${rowIdx}"
+            $phaseById[$c.id] = 'scalar'
+        }
+    }
+
+    return [ordered]@{
+        scalar = $scalarQueue
+        array = $arrayQueue
+        isolated = $isolatedQueue
+        coords_by_id = $coordsById
+        phase_by_id = $phaseById
+    }
+}
+
 function Convert-ColIndexToLetters {
     param([int]$Col)
     $s = ''
     $n = $Col
     while ($n -gt 0) {
-        $rem = ($n - 1) % 26
-        $s = [char](65 + $rem) + $s
-        $n = [math]::Floor(($n - 1) / 26)
+        $rem = [int](($n - 1) % 26)
+        $s = [char][int](65 + $rem) + $s
+        $n = [int][math]::Floor(($n - 1) / 26)
     }
     return $s
 }
@@ -670,30 +783,12 @@ function Invoke-EngineRun {
         }
         $meta.calc_method = $calcMethod
 
-        # Partition cases into scalar_batch, array_batch, isolated
-        $scalarQueue   = New-Object System.Collections.ArrayList
-        $arrayQueue    = New-Object System.Collections.ArrayList
-        $isolatedQueue = New-Object System.Collections.ArrayList
-
-        foreach ($c in $AllCases) {
-            $hasSetup = ($null -ne $c.setup -and $c.setup.Count -gt 0) -or ($null -ne $c.inputs -and $c.inputs.Count -gt 0)
-            $hasHidden = ($null -ne $c.hidden_rows -and $c.hidden_rows.Count -gt 0)
-            $hasNames = ($null -ne $c.names -and $c.names.Count -gt 0)
-            $hasDateSys = ($null -ne $c.date_system -and [string]$c.date_system -ne '')
-            $hasCse = ($null -ne $c.cse_range -and [string]$c.cse_range -ne '')
-            $isIsolated = ([bool]$c.isolated) -or $hasSetup -or $hasHidden -or $hasNames -or $hasDateSys -or $hasCse
-            $maxR = if ($null -ne $c.max_rows) { [int]$c.max_rows } else { 1 }
-            $maxC = if ($null -ne $c.max_cols) { [int]$c.max_cols } else { 1 }
-            $isArr = ([bool]$c.is_array) -or ($maxR -gt 1) -or ($maxC -gt 1)
-
-            if ($isIsolated) {
-                [void]$isolatedQueue.Add($c)
-            } elseif ($isArr) {
-                [void]$arrayQueue.Add($c)
-            } else {
-                [void]$scalarQueue.Add($c)
-            }
-        }
+        # Partition cases into scalar_batch, array_batch, isolated (routing all position-sensitive
+        # and explicit-target-coordinate cases to exact-coordinate Phase 3 independently of batch size/order)
+        $routing = Get-OracleCaseRouting -AllCases $AllCases -BatchSize $BatchSize -ArraySlotRows $ArraySlotRows -ArraySlotsPerBatch $ArraySlotsPerBatch
+        $scalarQueue   = $routing.scalar
+        $arrayQueue    = $routing.array
+        $isolatedQueue = $routing.isolated
 
         $meta.scalar_batch_count = $scalarQueue.Count
         $meta.isolated_count = $isolatedQueue.Count
@@ -748,6 +843,7 @@ function Invoke-EngineRun {
                         result = $null
                         display = $null
                         formula_written = $null
+                        eval_coord = "_OracleScalar!A${rowIdx}"
                         spill_shape = @(1, 1)
                         spill_truncated = $false
                         guard_clean = $true
@@ -784,6 +880,7 @@ function Invoke-EngineRun {
                     result = $dec.val
                     display = $dec.display
                     formula_written = $formulas[$i]
+                    eval_coord = "_OracleScalar!A${rowIdx}"
                     spill_shape = @(1, 1)
                     spill_truncated = $false
                     guard_clean = $true
@@ -858,6 +955,7 @@ function Invoke-EngineRun {
                         result = $null
                         display = $null
                         formula_written = $null
+                        eval_coord = "_OracleArray!A${anchorRow}"
                         spill_shape = @(1, 1)
                         spill_truncated = $false
                         guard_clean = $true
@@ -970,6 +1068,7 @@ function Invoke-EngineRun {
                     result = $resVal
                     display = $disp
                     formula_written = $slotFormulas[$s]
+                    eval_coord = "_OracleArray!A${anchorRow}"
                     spill_shape = @($spillR, $spillC)
                     spill_truncated = $spillTruncated
                     guard_clean = $guardClean
@@ -1007,8 +1106,9 @@ function Invoke-EngineRun {
             try { $wb.ForceFullCalculation = $false } catch { }
             $wsScalar = Get-OrCreateWorksheet -Workbook $wb -Name '_OracleScalar'
             $caseSw = [System.Diagnostics.Stopwatch]::StartNew()
-            $targetSheetName = if ($c.sheet) { [string]$c.sheet } else { 'Eval' }
-            $targetCellAddr  = if ($c.cell)  { [string]$c.cell }  else { 'A1' }
+            $targetCoord = Resolve-CaseTargetCoordinate -Case $c
+            $targetSheetName = $targetCoord.sheet
+            $targetCellAddr  = $targetCoord.cell
             $f = Ensure-LeadingEq ([string]$c.formula)
             $maxR = if ($null -ne $c.max_rows -and [int]$c.max_rows -gt 1) { [int]$c.max_rows } elseif ([bool]$c.is_array) { $ArraySlotRows } else { 1 }
             $maxC = if ($null -ne $c.max_cols -and [int]$c.max_cols -gt 1) { [int]$c.max_cols } elseif ([bool]$c.is_array) { $ArraySlotCols } else { 1 }
@@ -1106,6 +1206,7 @@ function Invoke-EngineRun {
                         result = $null
                         display = $null
                         formula_written = $null
+                        eval_coord = $targetCoord.coord
                         spill_shape = @(1, 1)
                         spill_truncated = $false
                         guard_clean = $true
@@ -1206,6 +1307,7 @@ function Invoke-EngineRun {
                         result = $resVal
                         display = $disp
                         formula_written = $f
+                        eval_coord = $targetCoord.coord
                         spill_shape = @($spillR, $spillC)
                         spill_truncated = $spillTruncated
                         guard_clean = $guardClean
@@ -1289,36 +1391,44 @@ function Invoke-EngineRun {
 }
 
 # ---------------------------------------------------------------------------
-# Entry point
+# Entry point (skipped when dot-sourced for unit testing helper functions)
 # ---------------------------------------------------------------------------
-$casesPath = (Resolve-Path -LiteralPath $Cases).Path
-$fixtureAbs = if ($Fixture) { (Resolve-Path -LiteralPath $Fixture).Path } else { '' }
-if (-not (Test-Path -LiteralPath $OutDir)) {
-    New-Item -ItemType Directory -Path $OutDir -Force | Out-Null
-}
-$outAbs = (Resolve-Path -LiteralPath $OutDir).Path
-
-$inputHashes = [ordered]@{
-    cases = if ($casesPath) { Get-CellanOfficeInputHash $casesPath } else { $null }
-    fixture = if ($fixtureAbs) { Get-CellanOfficeInputHash $fixtureAbs } else { $null }
-}
-$allCases = New-Object System.Collections.ArrayList
-$reader = New-Object System.IO.StreamReader($casesPath, [System.Text.Encoding]::UTF8)
-try {
-    while ($null -ne ($line = $reader.ReadLine())) {
-        $trimmed = $line.Trim()
-        if ($trimmed.Length -eq 0) { continue }
-        [void]$allCases.Add(($trimmed | ConvertFrom-Json))
+if ($MyInvocation.InvocationName -ne '.') {
+    if ([string]::IsNullOrWhiteSpace($Cases)) {
+        throw 'Missing required parameter: -Cases'
     }
-} finally {
-    $reader.Dispose()
-}
+    if ([string]::IsNullOrWhiteSpace($OutDir)) {
+        throw 'Missing required parameter: -OutDir'
+    }
+    $casesPath = (Resolve-Path -LiteralPath $Cases).Path
+    $fixtureAbs = if ($Fixture) { (Resolve-Path -LiteralPath $Fixture).Path } else { '' }
+    if (-not (Test-Path -LiteralPath $OutDir)) {
+        New-Item -ItemType Directory -Path $OutDir -Force | Out-Null
+    }
+    $outAbs = (Resolve-Path -LiteralPath $OutDir).Path
 
-$enginesToRun = if ($Engine -eq 'both') { @('excel', 'wps') } else { @($Engine) }
-$summary = @()
-foreach ($eng in $enginesToRun) {
-    Write-Output "[oracle_com] Running $eng on $($allCases.Count) cases..."
-    $m = Invoke-EngineRun -EngineName $eng -AllCases $allCases -FixturePath $fixtureAbs -OutDirectory $outAbs
-    Write-Output ("[oracle_com] ${eng}: available=$($m.available) version=$($m.engine_version) formula2=$($m.formula2_supported) spill=$($m.has_spill_supported) private=$($m.new_private_instance) duration_ms=$($m.duration_ms) write_errors=$($m.write_error_count) spill_retries=$($m.spill_retry_count)")
-    $summary += $m
+    $inputHashes = [ordered]@{
+        cases = if ($casesPath) { Get-CellanOfficeInputHash $casesPath } else { $null }
+        fixture = if ($fixtureAbs) { Get-CellanOfficeInputHash $fixtureAbs } else { $null }
+    }
+    $allCases = New-Object System.Collections.ArrayList
+    $reader = New-Object System.IO.StreamReader($casesPath, [System.Text.Encoding]::UTF8)
+    try {
+        while ($null -ne ($line = $reader.ReadLine())) {
+            $trimmed = $line.Trim()
+            if ($trimmed.Length -eq 0) { continue }
+            [void]$allCases.Add(($trimmed | ConvertFrom-Json))
+        }
+    } finally {
+        $reader.Dispose()
+    }
+
+    $enginesToRun = if ($Engine -eq 'both') { @('excel', 'wps') } else { @($Engine) }
+    $summary = @()
+    foreach ($eng in $enginesToRun) {
+        Write-Output "[oracle_com] Running $eng on $($allCases.Count) cases..."
+        $m = Invoke-EngineRun -EngineName $eng -AllCases $allCases -FixturePath $fixtureAbs -OutDirectory $outAbs
+        Write-Output ("[oracle_com] ${eng}: available=$($m.available) version=$($m.engine_version) formula2=$($m.formula2_supported) spill=$($m.has_spill_supported) private=$($m.new_private_instance) duration_ms=$($m.duration_ms) write_errors=$($m.write_error_count) spill_retries=$($m.spill_retry_count)")
+        $summary += $m
+    }
 }

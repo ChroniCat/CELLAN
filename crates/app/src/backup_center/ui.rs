@@ -2188,7 +2188,21 @@ fn render_settings_tab(
                     });
                 });
 
-                ui.checkbox(&mut next.on_save, crate::i18n::pick("每次保存文档时自动留存一份历史快照", "Keep a snapshot whenever the workbook is saved"));
+                ui.checkbox(
+                    &mut next.on_save,
+                    crate::i18n::pick(
+                        "保存文档时留存历史快照",
+                        "Keep a snapshot on workbook save",
+                    ),
+                );
+                ui.label(
+                    RichText::new(crate::i18n::pick(
+                        "手动保存（Ctrl+S / 另存为）均会留存快照；连续自动保存在备份间隔冷却窗口内可能合并或跳过。",
+                        "Manual saves (Ctrl+S / Save As) always capture a snapshot; consecutive auto-saves may coalesce or skip within the backup interval cooldown.",
+                    ))
+                    .size(tokens::text::SMALL)
+                    .color(pal.text_weak),
+                );
 
                 ui.separator();
 

@@ -33,10 +33,10 @@ import sys
 import tarfile
 import urllib.request
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
-from PIL import Image, ImageDraw
-from playwright.sync_api import sync_playwright
+if TYPE_CHECKING:
+    from PIL import Image
 
 ROOT = Path(__file__).resolve().parent.parent
 OUT_DIR = ROOT / "assets" / "icons" / "modern"
@@ -1455,11 +1455,147 @@ def fetch_lucide_package(dest: Path) -> Path:
     return pkg_dir
 
 
+LICENSE_DIVIDER = (
+    "-------------------------------------------------------------------------------\n\n"
+)
+
+
+def format_license_header(lucide_version: str, lucide_count: int, custom_count: int) -> str:
+    return (
+        f"CELLAN Modern Icon Set Attribution\n"
+        f"===================================\n\n"
+        f"1. Lucide Icons v{lucide_version} ({lucide_count} icons)\n"
+        f"   Source: https://lucide.dev / npm package `lucide-static@{lucide_version}`\n"
+        f"   License: ISC License (with Feather-derived icons under MIT License), reproduced verbatim below.\n\n"
+        f"2. Custom CELLAN Spreadsheet Icons ({custom_count} icons)\n"
+        f"   Authored in matching 24x24 optical stroke style for CELLAN (MIT License).\n"
+        f"   CJK glyphs in ZhS / ZhT are derived from Noto Sans SC Bold (SIL Open Font License 1.1).\n\n"
+        f"{LICENSE_DIVIDER}"
+    )
+
+
+def validate_icon_inventory(
+    sources: dict[str, Any],
+    manifest: dict[str, Any] | None = None,
+) -> tuple[int, int]:
+    """Validate icon order, contiguous 0..N-1 indices, and Lucide + custom counts."""
+    icon_order = sources.get("icon_order")
+    if icon_order != ICON_ORDER:
+        raise ValueError(
+            f"sources.json icon_order mismatch: expected {len(ICON_ORDER)} icons in ICON_ORDER"
+        )
+    if len(set(ICON_ORDER)) != len(ICON_ORDER):
+        raise ValueError("Duplicate entries found in ICON_ORDER")
+
+    icons = sources.get("icons")
+    if not isinstance(icons, dict):
+        raise ValueError("sources.json missing 'icons' mapping")
+    if set(icons.keys()) != set(ICON_ORDER):
+        missing = sorted(set(ICON_ORDER) - set(icons.keys()))
+        extra = sorted(set(icons.keys()) - set(ICON_ORDER))
+        raise ValueError(f"sources.json icon keys mismatch: missing={missing}, extra={extra}")
+
+    lucide_names: set[str] = set()
+    custom_names: set[str] = set()
+    for name in ICON_ORDER:
+        src = icons[name].get("source", "")
+        if src.startswith("lucide:"):
+            lucide_names.add(name)
+        elif src.startswith("custom:"):
+            custom_names.add(name)
+        else:
+            raise ValueError(f"Unexpected icon source for {name!r}: {src!r}")
+
+    lucide_count = len(lucide_names)
+    custom_count = len(custom_names)
+    if lucide_count + custom_count != len(ICON_ORDER):
+        raise ValueError(
+            f"Icon tally mismatch: lucide ({lucide_count}) + custom ({custom_count}) != total ({len(ICON_ORDER)})"
+        )
+    if lucide_names != set(LUCIDE_MAP.keys()):
+        raise ValueError(
+            f"LUCIDE_MAP ({len(LUCIDE_MAP)}) out of sync with sources.json lucide icons ({lucide_count})"
+        )
+
+    if manifest is not None:
+        m_icons = manifest.get("icons")
+        if not isinstance(m_icons, list) or len(m_icons) != len(ICON_ORDER):
+            raise ValueError(
+                f"manifest.json icon count mismatch: got {len(m_icons) if isinstance(m_icons, list) else 'invalid'}, expected {len(ICON_ORDER)}"
+            )
+        mono_count = manifest.get("mono_grid", {}).get("count")
+        if mono_count != len(ICON_ORDER):
+            raise ValueError(f"manifest.json mono_grid.count={mono_count} != {len(ICON_ORDER)}")
+        indices = [entry.get("index") for entry in m_icons]
+        expected_indices = list(range(len(ICON_ORDER)))
+        if indices != expected_indices:
+            raise ValueError(
+                f"manifest.json indices are not contiguous 0..{len(ICON_ORDER) - 1}"
+            )
+        for idx, (entry, name) in enumerate(zip(m_icons, ICON_ORDER)):
+            if entry.get("name") != name:
+                raise ValueError(f"manifest.json icon[{idx}] name={entry.get('name')!r} != {name!r}")
+            if entry.get("source") != icons[name]["source"]:
+                raise ValueError(
+                    f"manifest.json icon[{idx}] ({name}) source={entry.get('source')!r} != {icons[name]['source']!r}"
+                )
+
+    return lucide_count, custom_count
+
+
+def sync_license_file(
+    lucide_version: str,
+    lucide_count: int,
+    custom_count: int,
+    license_body: str | None = None,
+    out_dir: Path = OUT_DIR,
+) -> Path:
+    """Write or refresh LICENSE-LUCIDE.txt header counts while preserving the verbatim license body."""
+    out_dir.mkdir(parents=True, exist_ok=True)
+    license_path = out_dir / "LICENSE-LUCIDE.txt"
+    if license_body is None:
+        if not license_path.is_file():
+            raise FileNotFoundError(
+                f"Cannot refresh {license_path} offline because it does not exist; pass --lucide-dir or --fetch-lucide."
+            )
+        existing = license_path.read_text(encoding="utf-8")
+        if LICENSE_DIVIDER not in existing:
+            raise ValueError(f"Missing divider in {license_path}; cannot safely preserve license body")
+        _, license_body = existing.split(LICENSE_DIVIDER, 1)
+
+    expected = format_license_header(lucide_version, lucide_count, custom_count) + license_body
+    license_path.write_text(expected, encoding="utf-8")
+    return license_path
+
+
+def verify_license_file(
+    lucide_version: str,
+    lucide_count: int,
+    custom_count: int,
+    out_dir: Path = OUT_DIR,
+) -> None:
+    license_path = out_dir / "LICENSE-LUCIDE.txt"
+    text = license_path.read_text(encoding="utf-8")
+    expected_header = format_license_header(lucide_version, lucide_count, custom_count)
+    if not text.startswith(expected_header):
+        raise ValueError(
+            f"{license_path} header out of sync with icon inventory "
+            f"(expected Lucide v{lucide_version}: {lucide_count} icons, custom: {custom_count} icons)"
+        )
+
+
 def load_or_build_sources(lucide_dir: Path | None, fetch_lucide: bool) -> dict[str, Any]:
     sources_path = OUT_DIR / "sources.json"
     if lucide_dir is None and not fetch_lucide and sources_path.is_file():
         print(f"[sources] loading offline sources from {sources_path}")
-        return json.loads(sources_path.read_text(encoding="utf-8"))
+        data = json.loads(sources_path.read_text(encoding="utf-8"))
+        lucide_count, custom_count = validate_icon_inventory(data)
+        sync_license_file(data.get("lucide_version", "unknown"), lucide_count, custom_count)
+        print(
+            f"[license] refreshed {OUT_DIR / 'LICENSE-LUCIDE.txt'} "
+            f"(Lucide {data.get('lucide_version', 'unknown')}: {lucide_count}, custom: {custom_count})"
+        )
+        return data
 
     if lucide_dir is None:
         cache_dir = Path(os.environ.get("TEMP", ".")) / "cellan-lucide-cache"
@@ -1470,25 +1606,6 @@ def load_or_build_sources(lucide_dir: Path | None, fetch_lucide: bool) -> dict[s
     icons_dir = pkg_dir / "icons"
     pkg_json = json.loads((pkg_dir / "package.json").read_text(encoding="utf-8"))
     lucide_version = pkg_json.get("version", "unknown")
-
-    # Copy ISC + Feather MIT LICENSE verbatim into assets/icons/modern/LICENSE-LUCIDE.txt
-    license_src = pkg_dir / "LICENSE"
-    OUT_DIR.mkdir(parents=True, exist_ok=True)
-    header = (
-        f"CELLAN Modern Icon Set Attribution\n"
-        f"===================================\n\n"
-        f"1. Lucide Icons v{lucide_version} ({len(LUCIDE_MAP)} icons)\n"
-        f"   Source: https://lucide.dev / npm package `lucide-static@{lucide_version}`\n"
-        f"   License: ISC License (with Feather-derived icons under MIT License), reproduced verbatim below.\n\n"
-        f"2. Custom CELLAN Spreadsheet Icons ({len(ICON_ORDER) - len(LUCIDE_MAP)} icons)\n"
-        f"   Authored in matching 24x24 optical stroke style for CELLAN (MIT License).\n"
-        f"   CJK glyphs in ZhS / ZhT are derived from Noto Sans SC Bold (SIL Open Font License 1.1).\n\n"
-        f"-------------------------------------------------------------------------------\n\n"
-    )
-    (OUT_DIR / "LICENSE-LUCIDE.txt").write_text(
-        header + license_src.read_text(encoding="utf-8"),
-        encoding="utf-8",
-    )
 
     custom_svgs = build_custom_svgs()
     entries: dict[str, Any] = {}
@@ -1528,8 +1645,12 @@ def load_or_build_sources(lucide_dir: Path | None, fetch_lucide: bool) -> dict[s
         "icon_order": ICON_ORDER,
         "icons": entries,
     }
+    lucide_count, custom_count = validate_icon_inventory(data)
+    # Copy ISC + Feather MIT LICENSE verbatim into assets/icons/modern/LICENSE-LUCIDE.txt
+    license_src = pkg_dir / "LICENSE"
+    sync_license_file(lucide_version, lucide_count, custom_count, license_src.read_text(encoding="utf-8"))
     sources_path.write_text(json.dumps(data, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
-    print(f"[sources] wrote {len(entries)} icons to {sources_path} (Lucide {lucide_version}: {len(LUCIDE_MAP)}, custom: {len(ICON_ORDER) - len(LUCIDE_MAP)})")
+    print(f"[sources] wrote {len(entries)} icons to {sources_path} (Lucide {lucide_version}: {lucide_count}, custom: {custom_count})")
     return data
 
 
@@ -1598,6 +1719,8 @@ svg {{ display: block; shape-rendering: geometricPrecision; }}
 </style></head>
 <body><div class="grid">{body_cells}</div></body>
 </html>"""
+
+    from PIL import Image
 
     page = browser.new_page(
         viewport={"width": width, "height": height},
@@ -1711,6 +1834,8 @@ def build_contact_sheets(
     color_specs: dict[str, tuple[bool, list[tuple[int, str]]]],
 ) -> None:
     """Render Light & Dark visual QA sheets at 32px and 16px so every icon can be inspected."""
+    from PIL import Image, ImageDraw
+
     out_dir.mkdir(parents=True, exist_ok=True)
     palettes = {
         "light": {
@@ -1818,9 +1943,33 @@ def main() -> int:
     parser.add_argument("--lucide-dir", type=Path, default=None, help="Path to extracted lucide-static package")
     parser.add_argument("--fetch-lucide", action="store_true", help="Download latest lucide-static from npm")
     parser.add_argument("--contact-sheet", type=Path, default=None, help="Output dir for Light/Dark QA contact sheets")
+    parser.add_argument("--sync-license", action="store_true", help="Validate offline inventory and refresh LICENSE-LUCIDE.txt without rendering PNGs")
+    parser.add_argument("--check", action="store_true", help="Verify sources.json, manifest.json, and LICENSE-LUCIDE.txt counts match without modifying files")
     args = parser.parse_args()
 
+    if args.check:
+        sources = json.loads((OUT_DIR / "sources.json").read_text(encoding="utf-8"))
+        manifest = json.loads((OUT_DIR / "manifest.json").read_text(encoding="utf-8"))
+        lucide_count, custom_count = validate_icon_inventory(sources, manifest)
+        verify_license_file(sources["lucide_version"], lucide_count, custom_count)
+        print(
+            f"[check] OK: {len(ICON_ORDER)} icons (indices 0..{len(ICON_ORDER) - 1}; "
+            f"Lucide v{sources['lucide_version']}: {lucide_count}, custom: {custom_count})"
+        )
+        return 0
+
     sources = load_or_build_sources(args.lucide_dir, args.fetch_lucide)
+    if args.sync_license:
+        manifest = json.loads((OUT_DIR / "manifest.json").read_text(encoding="utf-8"))
+        lucide_count, custom_count = validate_icon_inventory(sources, manifest)
+        verify_license_file(sources["lucide_version"], lucide_count, custom_count)
+        print(
+            f"[sync-license] OK: {len(ICON_ORDER)} icons (Lucide v{sources['lucide_version']}: {lucide_count}, custom: {custom_count})"
+        )
+        return 0
+
+    from playwright.sync_api import sync_playwright
+
     icons = sources["icons"]
 
     mono_svgs = [icons[name]["mono"] for name in ICON_ORDER]
@@ -1919,6 +2068,7 @@ def main() -> int:
             for i, name in enumerate(ICON_ORDER)
         ],
     }
+    validate_icon_inventory(sources, manifest)
     (OUT_DIR / "manifest.json").write_text(json.dumps(manifest, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
     generate_rust_meta(accent_rows, color_specs)
 

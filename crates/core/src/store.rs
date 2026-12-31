@@ -21110,16 +21110,16 @@ mod wave5_storage_tests {
                     store.set(r, 1, c.clone());
                     oracle_cells.insert((r, 1), c);
                 }
-                // Col 2: Two pages with 90 disjoint Dict entries each -> split merges > 128 -> Dense fallback!
+                // Col 2: Two pages with 160 disjoint Dict entries each -> non-aligned +50 split merges 50+160=210 > DICT_TEXT_MAX_UNIQUE (192) -> Dense fallback!
                 let page_id = r / PAGE_ROWS;
-                let tag = format!("D{page_id}_{}", (r % 90));
+                let tag = format!("D{page_id}_{}", (r % 160));
                 let c2 = Cell {
                     value: Value::Text(tag.into()),
                     formula: None,
                 };
                 store.set(r, 2, c2.clone());
                 oracle_cells.insert((r, 2), c2);
-                // Col 3: High-cardinality text (> 128 unique per page) -> Dense slab (skip-dict path)
+                // Col 3: High-cardinality text (> 192 unique per page) -> Dense slab (skip-dict path)
                 let c3 = Cell {
                     value: Value::Text(format!("INV-{r:06}").into()),
                     formula: None,
@@ -21238,6 +21238,15 @@ mod wave5_storage_tests {
         assert!(matches!(
             store.page(2).unwrap().cols.get(1).unwrap().as_ref(),
             ColSlab::Values(vs) if vs.is_dict_text()
+        ));
+        // Col 2 merges 50 + 160 = 210 > DICT_TEXT_MAX_UNIQUE (192) disjoint Dict entries -> Dense fallback!
+        assert!(matches!(
+            store.page(2).unwrap().cols.get(2).unwrap().as_ref(),
+            ColSlab::Values(vs) if !vs.is_dict_text() && !vs.is_sparse()
+        ));
+        assert!(matches!(
+            store_no_j.page(2).unwrap().cols.get(2).unwrap().as_ref(),
+            ColSlab::Values(vs) if !vs.is_dict_text() && !vs.is_sparse()
         ));
         // Col 0 Uniform(7) stays Uniform(7) across non-aligned split on interior page 2!
         assert!(styles.page(2).unwrap().get_col(0).unwrap().is_uniform());

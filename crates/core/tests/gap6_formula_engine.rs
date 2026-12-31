@@ -249,15 +249,49 @@ fn sort_multikey_text_regex_date_ols_dbcs_numberstring_accrint_and_dsum_formula(
     assert_eq!(num_at(&wb, 0, 6, 2), 1.0);
     assert_eq!(num_at(&wb, 0, 6, 3), 1.0);
     #[cfg(windows)]
-    let han_bytes = {
-        use windows_sys::Win32::Globalization::{GetACP, WideCharToMultiByte};
-        unsafe { WideCharToMultiByte(GetACP(), 0, &('中' as u16), 1,
-            std::ptr::null_mut(), 0, std::ptr::null(), std::ptr::null_mut()) as f64 }
+    let (han_bytes, is_dbcs) = {
+        use windows_sys::Win32::Globalization::{
+            GetACP, GetLocaleInfoEx, LOCALE_IDEFAULTANSICODEPAGE, WideCharToMultiByte,
+        };
+        let ansi = unsafe { GetACP() };
+        let han = unsafe {
+            WideCharToMultiByte(
+                ansi,
+                0,
+                &('中' as u16),
+                1,
+                std::ptr::null_mut(),
+                0,
+                std::ptr::null(),
+                std::ptr::null_mut(),
+            ) as f64
+        };
+        let legacy = if ansi == 65001 {
+            let mut buf = [0u16; 16];
+            let n = unsafe {
+                GetLocaleInfoEx(
+                    std::ptr::null(),
+                    LOCALE_IDEFAULTANSICODEPAGE,
+                    buf.as_mut_ptr(),
+                    buf.len() as i32,
+                )
+            };
+            if n > 1 {
+                String::from_utf16_lossy(&buf[..n as usize - 1])
+                    .parse()
+                    .unwrap_or(ansi)
+            } else {
+                ansi
+            }
+        } else {
+            ansi
+        };
+        (han, matches!(legacy, 932 | 936 | 949 | 950 | 1361))
     };
     #[cfg(not(windows))]
-    let han_bytes = 2.0;
+    let (han_bytes, is_dbcs) = (2.0, true);
     assert_eq!(num_at(&wb, 0, 7, 0), 2.0 + 2.0 * han_bytes);
-    assert_eq!(txt_at(&wb, 0, 7, 1), "中文");
+    assert_eq!(txt_at(&wb, 0, 7, 1), if is_dbcs { "中文" } else { "中文AB" });
     assert_eq!(txt_at(&wb, 0, 7, 2), "壹仟贰佰叁拾肆");
     assert!((num_at(&wb, 0, 7, 3) - 50.0).abs() < 1e-6);
 

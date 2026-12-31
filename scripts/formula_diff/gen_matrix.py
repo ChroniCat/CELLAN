@@ -19,13 +19,17 @@ from typing import Any, Dict, List, Optional, Sequence, Set, Tuple
 from fixture_builder import build_fixture
 from schema import (
     DYNAMIC_ARRAY_FUNCTIONS,
+    DYNAMIC_REF_FUNCTIONS,
     EXTERNAL_OR_UI_FUNCTIONS,
     LOCALE_SENSITIVE_FUNCTIONS,
     VOLATILE_FUNCTIONS,
     ensure_leading_eq,
     extract_functions,
+    is_position_sensitive_formula,
     parse_fncat_catalog,
+    resolve_sweep_param_plan,
     tol_class_for_functions,
+    validate_sweep_call,
     write_json,
     write_jsonl,
 )
@@ -67,8 +71,11 @@ class MatrixBuilder:
             funcs = [fn_up] + funcs
 
         has_extra = bool(setup or hidden_rows or date_system or cse_range)
-        iso = isolated or has_extra
-        dedup_key = (f, sheet if iso else "", cell if iso else "", iso)
+        pos_sensitive = is_position_sensitive_formula(f)
+        norm_cell = cell.strip().upper().replace("$", "")
+        has_pinned_coord = (sheet.strip().lower() != "eval") or (norm_cell != "A1")
+        iso = bool(isolated or has_extra or pos_sensitive or has_pinned_coord)
+        dedup_key = (f, sheet if iso else "", norm_cell if iso else "", iso)
         if not has_extra and dedup_key in self.seen_keys:
             return
         self.seen_keys.add(dedup_key)
@@ -89,6 +96,10 @@ class MatrixBuilder:
             tag_list.append("external_or_ui")
         if is_array and "dynamic_array" not in tag_list:
             tag_list.append("dynamic_array")
+        if pos_sensitive and "position_sensitive" not in tag_list:
+            tag_list.append("position_sensitive")
+        if any(x in DYNAMIC_REF_FUNCTIONS for x in funcs) and "dynamic_ref" not in tag_list:
+            tag_list.append("dynamic_ref")
 
         seq = self.counters.get(fn_up, 0) + 1
         self.counters[fn_up] = seq
@@ -107,6 +118,7 @@ class MatrixBuilder:
             "sheet": sheet,
             "cell": cell,
             "isolated": bool(iso),
+            "position_sensitive": bool(pos_sensitive),
             "volatile": bool(volatile),
             "tol_class": t_class,
             "tags": tag_list,
@@ -213,6 +225,16 @@ class MatrixBuilder:
         for expr in arr_exprs:
             is_arr = not (expr.startswith("=SUM(") or expr.startswith("=@"))
             self.add("ARRAY_OPS", expr, is_array=is_arr, tags=["array_broadcast"])
+        # Explicit row-2 pinned implicit-intersection case (intersects Data!$D$2:$D$6 at row 2 -> 10)
+        self.add(
+            "ARRAY_OPS",
+            f"=@{self.R['num_small']}",
+            is_array=False,
+            sheet="Eval",
+            cell="A2",
+            isolated=True,
+            tags=["array_broadcast", "position_sensitive"],
+        )
 
     # ------------------------------------------------------------------
     # Layer 2: Deep Domain-Specific Boundary Suites
@@ -1016,7 +1038,14 @@ class MatrixBuilder:
     # ------------------------------------------------------------------
     # Layer 3: Universal Signature-Driven Poison Sweeper Across ALL 500 Functions
     # ------------------------------------------------------------------
-    def _default_arg_for_param(self, fn: str, p_name: str, idx: int) -> str:
+    def _default_arg_for_param(
+        self,
+        fn: str,
+        p_name: str,
+        idx: int,
+        *,
+        total_args: Optional[int] = None,
+    ) -> str:
         """Synthesize a semantically valid default argument expression for any parameter name."""
         S, R = self.S, self.R
         p = p_name.lower().replace("'", "")
@@ -1048,12 +1077,28 @@ class MatrixBuilder:
         if fn == "PERCENTOF":
             return R["num_small"] if idx == 0 else R["num"]
         if fn in ("BYROW", "BYCOL"):
+            if "lambda" in p:
+                return "LAMBDA(rw,SUM(rw))"
             return R["mat2_a"] if idx == 0 else "LAMBDA(rw,SUM(rw))"
         if fn == "MAP":
-            return R["num_small"] if idx == 0 else "LAMBDA(x,x+1)"
+            if "lambda" in p:
+                if total_args is not None and total_args >= 3:
+                    return "LAMBDA(a,b,a+b)"
+                return "LAMBDA(x,x+1)"
+            if "array2" in p or idx == 1:
+                return R["pos_small"]
+            return R["num_small"]
         if fn in ("REDUCE", "SCAN"):
+            if "initial" in p:
+                return "0"
+            if "array" in p:
+                return R["num_small"]
+            if "lambda" in p:
+                return "LAMBDA(acc,v,acc+v)"
             return ["0", R["num_small"], "LAMBDA(acc,v,acc+v)"][min(idx, 2)]
         if fn == "MAKEARRAY":
+            if "lambda" in p:
+                return "LAMBDA(rw,cl,rw+cl)"
             return ["2", "2", "LAMBDA(rw,cl,rw+cl)"][min(idx, 2)]
         if fn == "LAMBDA":
             return "x" if idx == 0 else "x+1"
@@ -1385,36 +1430,60 @@ class MatrixBuilder:
                 self.add(fn, f"=RANDBETWEEN({S['err_div0']},10)", tags=["sweep", "volatile", "poison"])
                 continue
 
-            req_params = [p for p in params if not p["optional"]]
-            n_req = max(1, len(req_params)) if params else 0
-            if fn == "IF":
-                n_req = 2
-            base_args = [self._default_arg_for_param(fn, params[i]["name"], i) for i in range(n_req)]
+            plan = resolve_sweep_param_plan(entry)
+            baseline_slots = plan["baseline_slots"]
+            base_args = [
+                self._default_arg_for_param(
+                    fn,
+                    slot["name"],
+                    i,
+                    total_args=len(baseline_slots),
+                )
+                for i, slot in enumerate(baseline_slots)
+            ]
 
-            # 1) Required-only baseline call
-            self.add(fn, f"={fn}({','.join(base_args)})", tags=["sweep", "baseline"])
+            def emit_validated_sweep(expr: str, tags_list: List[str]) -> None:
+                err = validate_sweep_call(entry, expr)
+                if err is not None:
+                    raise ValueError(f"Invalid sweep formula generated for {fn}: {err}")
+                self.add(fn, expr, tags=tags_list)
+
+            # 1) Required baseline call (preserves leading optional prefix + trailing required callbacks)
+            emit_validated_sweep(f"={fn}({','.join(base_args)})", ["sweep", "baseline"])
+
+            # 1b) For leading-optional-prefix functions (e.g. REDUCE/SCAN), also test omitted leading slot
+            if plan["omitted_prefix_slots"]:
+                omitted_args = list(base_args)
+                omitted_args[0] = ""
+                emit_validated_sweep(
+                    f"={fn}({','.join(omitted_args)})",
+                    ["sweep", "omitted_optional_prefix"],
+                )
 
             # 2) Also test with first optional arg if available (skip paired variadics like IFS/GETPIVOTDATA)
-            if len(params) > n_req and fn not in ("IFS", "SWITCH", "GETPIVOTDATA", "SUMIFS", "COUNTIFS", "AVERAGEIFS", "MAXIFS", "MINIFS", "SORTBY"):
-                opt_args = base_args + [self._default_arg_for_param(fn, params[n_req]["name"], n_req)]
-                self.add(fn, f"={fn}({','.join(opt_args)})", tags=["sweep", "with_optional"])
+            if plan["optional_slots"]:
+                opt_slots = plan["optional_slots"]
+                opt_args = [
+                    self._default_arg_for_param(
+                        fn,
+                        slot["name"],
+                        i,
+                        total_args=len(opt_slots),
+                    )
+                    for i, slot in enumerate(opt_slots)
+                ]
+                emit_validated_sweep(f"={fn}({','.join(opt_args)})", ["sweep", "with_optional"])
 
-            # 3) Single-argument poison injection across argument positions!
-            # Inject full 10-poison set into arg 0, and key subset into arg 1..min(n_req,3)
-            for arg_idx in range(min(n_req, 3)):
-                # Skip injecting scalar poison into literal lambda slots
-                if "lambda" in params[arg_idx]["name"].lower():
-                    continue
-                if fn in ("GROUPBY", "PIVOTBY") and arg_idx == len(base_args) - 1:
-                    continue
+            # 3) Single-argument poison injection across non-callback argument positions!
+            # Inject full 10-poison set into first injectable slot (arg 0), and key subset into later slots
+            for arg_idx in plan["injectable_indices"]:
                 chosen_poisons = poison_values if arg_idx == 0 else poison_values[:5]
                 for p_lbl, p_ref in chosen_poisons:
                     mut = list(base_args)
                     mut[arg_idx] = p_ref
-                    self.add(
-                        fn,
+                    emit_validated_sweep(
                         f"={fn}({','.join(mut)})",
-                        tags=["sweep", f"arg{arg_idx}", f"poison_{p_lbl}"],
+                        ["sweep", f"arg{arg_idx}", f"poison_{p_lbl}"],
                     )
 
     def build_all(self) -> List[Dict[str, Any]]:

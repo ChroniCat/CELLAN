@@ -109,9 +109,9 @@ powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File .\script
 | `GO_WITH_WARNINGS` | 指出缺少历史样本、环境不可比、工作树变更或告警。耗时采用联合阈值 `current > max(base × 1.10, base + 1.0 ms)`（内存增长 > 15%），首轮任一同环境超限项均自动再测两轮取中位数。复测后只有单轮偏高的指标标记 `TRANSIENT`；未校准指标三轮均退化超 50% 标记 `SEVERE`（报告单列人工复核表，不直接判 `NO-GO`） |
 | `NO-GO` | 必跑测试、样本规模与字段校验失败，或正确性、共享耗时及反盲区硬限制失败，立即停止。经校准的同一指标对同一基准连续三轮超限也会停止。保留首轮和全部复测数据 |
 
-环境标识由 CPU、可用处理器数、内存容量、系统版本、Rust 编译器、构建配置与相关编译参数摘要组成。标识不同只展示数值，不判 `NO-GO`；主发版机传入 `-RequireSameEnvironment`（`publish.ps1` 默认开启）会在环境漂移时显式输出差异字段并提示重锚基线，异机/CI 可用 `scripts/test-performance-ab.ps1` 做同机 Base vs HEAD A/B 对比。相同配置的电脑可能共用标识，仍要核对机器负载和磁盘状态。未经校准的百分比告警需人工复核。`Release` 原有的 M0 对比与 `-FailOnRegression` 仍单独生效。反盲区 7 组测试的 ms/MiB 实测值同步写入成绩单参与相对回归对比。
+环境标识由 CPU、可用处理器数、内存容量、系统版本、Rust 编译器、构建配置与相关编译参数摘要组成。标识不同只展示数值，不判 `NO-GO`；主发版机传入 `-RequireSameEnvironment`（`publish.ps1` 默认开启）会在环境漂移时按基准（`fixed` / `stable`）分别输出差异字段，仅在固定基准不一致时提示重锚固定基线，异机/CI 可用 `scripts/test-performance-ab.ps1` 做同机 Base vs HEAD A/B 对比。相同配置的电脑可能共用标识，仍要核对机器负载和磁盘状态。未经校准的百分比告警需人工复核。`Release` 原有的 M0 对比与 `-FailOnRegression` 仍单独生效。反盲区 7 组测试的 ms/MiB 实测值同步写入成绩单参与相对回归对比。
 
-[校准清单](performance-calibration.json)初始为空。普通办公电脑实测后，按固定负载和同一环境多次复测，记录正常波动和异常样本。确认可稳定复现后，在 `rules` 数组中为每组指标登记测量环境的 `environment`（报告的 `environment.id`）、被比较基准的完整 `commit` 和 `metrics` 数组（如 `shared.frame_p95_ms`）。仅在基准、候选环境及清单同时匹配时自动追加两次复测。更换基准或环境后重新校准，不能自动沿用原结论。
+[校准清单](performance-calibration.json)初始为空。只要当前环境与任一对比基准（固定基准或稳定版参考）一致，且首轮任一指标超过联合阈值，**即使校准清单为空也会自动追加两次复测**取中位数（首轮标记 `RECHECK`，复测后按中位数输出 `TRANSIENT`、`WARN` 或 `SEVERE`）。校准清单决定的是“是否升级为硬阻断 `NO-GO`”：普通办公电脑实测后，按固定负载和同一环境多次复测，记录正常波动和异常样本；确认可稳定复现后，在 `rules` 数组中为每组指标登记测量环境的 `environment`（报告的 `environment.id`）、被比较基准的完整 `commit` 和 `metrics` 数组（如 `shared.frame_p95_ms`）。**仅当被比较基准、候选环境及校准清单同时匹配，且该指标连续三轮均超限时，才会触发硬阻断 `NO-GO`。** 更换基准或环境后重新校准，不能自动沿用原结论。
 
 出现数据错误、崩溃、永久挂起或其他失败时先修复再复测。记录异常影响、复现条件和处理结论。禁止通过改写历史基准、缩小样本、移除测试或关闭断言消除失败。
 

@@ -6361,9 +6361,7 @@ mod collab_outbox_session_tests {
         let wb = Workbook::new_blank();
         sheetcore::xlsx::save_atomic(&file, &wb).unwrap();
 
-        // Another room answers on the reused port with a different room_tag.
-        let other_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let addr = other_listener.local_addr().unwrap().to_string();
+        // Another room answers on the reused port with a different room_tag (RAII-stopped on drop).
         let greeting = serde_json::to_string(&sheetcore::sync::Msg::ChallengeSalt {
             nonce: 1,
             salt: sheetcore::wire::b64_encode(&[1; 16]),
@@ -6373,15 +6371,10 @@ mod collab_outbox_session_tests {
             room_tag: session_lock::room_tag("sess-unrelated-room"),
         })
         .unwrap();
-        std::thread::spawn(move || {
-            let mut held = Vec::new();
-            for stream in other_listener.incoming().flatten() {
-                use std::io::Write;
-                let mut stream = stream;
-                let _ = writeln!(stream, "{greeting}");
-                held.push(stream);
-            }
-        });
+        let mock_room = session_lock::test_mock_room::MockRoomListener::start(greeting);
+        let reused_sock = mock_room.socket_addr();
+        let addr = mock_room.addr_string();
+        let mock_exited = mock_room.exited_flag();
 
         session_lock::ensure_sidecar_dir(&file).unwrap();
         let card_path = session_lock::lock_path(&file);
@@ -6423,6 +6416,19 @@ mod collab_outbox_session_tests {
             );
             outcome.release_election_now();
         }
+        drop(mock_room);
+        assert!(
+            mock_exited.load(std::sync::atomic::Ordering::Acquire),
+            "mock room listener thread must exit cleanly on drop"
+        );
+        assert!(
+            std::net::TcpStream::connect_timeout(
+                &reused_sock,
+                Duration::from_millis(200),
+            )
+            .is_err(),
+            "mock room listener port must be released on drop"
+        );
     }
 
     #[test]

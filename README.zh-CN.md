@@ -157,12 +157,23 @@ cargo test -p sheetcore
 
 # 桌面端单元测试与回归套件（TestEnv 隔离 TEMP / LOCALAPPDATA，不污染本机配置）
 cargo test -p app --no-default-features --features glow --bin app
+```
 
-# 生成公开发布单文件静态签名包（不嵌入本机内网 IP，不启动后台服务）
-powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\scripts\publish.ps1 2.1 "版本更新说明" -NoServe
+正式签名发版需在已授权的签名环境执行（仓库外私钥 `%USERPROFILE%\.cellan-release\signing-key.blob` 须与源码内嵌公钥匹配）。下方 `<X.YY>` 请替换为与 `crates/app/Cargo.toml` 一致的目标版本号（例如当前版本 `2.19`）：
 
-# 正式内网单文件静态签名发版（+crt-static、ECDSA 签名与本机内网热更新服务）
-powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\scripts\publish.ps1 2.1 "版本更新说明"
+```powershell
+# 1. 在任务或集成分支同步版本号、签名公钥与 Cargo.lock，审阅并提交
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\scripts\publish.ps1 <X.YY> -PrepareOnly
+
+# 2. 在该干净提交上运行完整 Windows 准入门禁，通过后合入/快进至 main
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\scripts\verify-main.ps1 -Publish
+
+# 3. 从已过准入的 main 提交检出干净发布 worktree，执行正式签名打包：
+#    公开发布单文件静态签名包（不嵌入本机内网 IP，不启动后台服务）
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\scripts\publish.ps1 <X.YY> "版本更新说明" -NoServe
+
+#    或正式内网单文件静态签名发版（+crt-static、ECDSA 签名与本机内网热更新服务）
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\scripts\publish.ps1 <X.YY> "版本更新说明"
 ```
 
 更多打包细节见 [packaging/README.md](packaging/README.md)，开发与发版协作规范见 [AGENTS.md](AGENTS.md)。

@@ -869,6 +869,21 @@ pub(crate) enum OptionsAction {
     OpenProfileDialog,
 }
 
+/// 选项「保存与恢复」说明文案：明确区分后台自动写回、关闭前弹窗确认（不静默写回）以及独立的自动恢复草稿开关。
+pub(crate) fn save_recovery_options_note(autorecover_enabled: bool) -> &'static str {
+    if autorecover_enabled {
+        pick(
+            "「自动保存」与「自动恢复草稿」相互独立：开启自动保存会在后台写回已保存的原文件；关闭自动保存时不会自动写回，关闭有修改的工作簿会先弹窗询问（不会静默写入）。开启恢复草稿后才会在独立恢复区定时保留异常退出草稿。",
+            "AutoSave and AutoRecover are independent: AutoSave writes changes back to saved workbooks in the background; when AutoSave is off, changes are not written silently and closing a modified workbook prompts for confirmation. AutoRecover drafts are saved in a separate recovery area only while AutoRecover is enabled.",
+        )
+    } else {
+        pick(
+            "「自动保存」与「自动恢复草稿」相互独立：开启自动保存会在后台写回已保存的原文件；关闭自动保存时不会自动写回，关闭有修改的工作簿会先弹窗询问（不会静默写入）。当前已关闭自动恢复草稿，不会生成异常退出恢复草稿。",
+            "AutoSave and AutoRecover are independent: AutoSave writes changes back to saved workbooks in the background; when AutoSave is off, changes are not written silently and closing a modified workbook prompts for confirmation. AutoRecover is currently off, so no crash-recovery drafts will be created.",
+        )
+    }
+}
+
 /// 「选项」统一偏好设置对话框（主题 / 自动保存与恢复 / 公式与错误检查 / 编辑与滚动 / 协作与更新）。
 pub(crate) fn show_options_dialog(
     ctx: &egui::Context,
@@ -1497,8 +1512,8 @@ pub(crate) fn show_options_dialog(
                         .checkbox(
                             &mut opts.prefs.autorecover,
                             pick(
-                                "自动保存恢复草稿（含未命名工作簿）",
-                                "Save AutoRecover drafts automatically (including untitled workbooks)",
+                                "启用自动恢复草稿（独立于自动保存，含未命名工作簿）",
+                                "Enable AutoRecover drafts (independent of AutoSave; includes untitled workbooks)",
                             ),
                         )
                         .changed()
@@ -1521,8 +1536,8 @@ pub(crate) fn show_options_dialog(
                         .checkbox(
                             opts.autosave,
                             pick(
-                                "自动将修改写回已保存的工作簿",
-                                "AutoSave changes back to saved workbooks",
+                                "开启自动保存（后台自动写回已保存的原文件）",
+                                "Enable AutoSave (write changes back to saved workbooks in the background)",
                             ),
                         )
                         .changed()
@@ -1532,12 +1547,9 @@ pub(crate) fn show_options_dialog(
                     }
                     ui.add_space(6.0);
                     ui.label(
-                        egui::RichText::new(pick(
-                            "恢复草稿单独保存。关闭有修改的工作簿时会询问是否保存。",
-                            "Recovery drafts are stored separately. You will still be asked before closing modified workbooks.",
-                        ))
-                        .size(11.0)
-                        .color(pal.text_weak),
+                        egui::RichText::new(save_recovery_options_note(opts.prefs.autorecover))
+                            .size(11.0_f32)
+                            .color(pal.text_weak),
                     );
                     if ui_kit::secondary_button(ui, pick("查看恢复草稿…", "View AutoRecover Drafts…")).clicked() {
                         do_open_recovery = true;
@@ -1572,14 +1584,22 @@ pub(crate) fn show_options_dialog(
                         .checkbox(
                             &mut opts.prefs.backup_on_save,
                             pick(
-                                "保存工作簿时自动记录历史快照",
-                                "Automatically capture a snapshot when saving a workbook",
+                                "保存工作簿时留存历史快照",
+                                "Keep history snapshots on workbook save",
                             ),
                         )
                         .changed()
                     {
                         prefs_dirty = true;
                     }
+                    ui.label(
+                        egui::RichText::new(pick(
+                            "手动保存均会记录快照；连续自动保存在定时备份间隔内可能合并或跳过。",
+                            "Manual saves always record a snapshot; consecutive auto-saves may coalesce or skip within the backup interval cooldown.",
+                        ))
+                        .size(11.0_f32)
+                        .color(pal.text_weak),
+                    );
                     ui.horizontal(|ui| {
                         ui.label(pick("空间上限", "Max storage"));
                         let mut max_mb = opts.prefs.backup_max_mb.clamp(128, 10240) as f64;

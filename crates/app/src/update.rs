@@ -1231,6 +1231,10 @@ fn resolve_redirect_target(
     }
     let req_path = if loc.starts_with('/') {
         loc.to_string()
+    } else if loc.starts_with('?') {
+        let base_path = current.req_path.split('?').next().unwrap_or("/");
+        let base_path = if base_path.is_empty() { "/" } else { base_path };
+        format!("{base_path}{loc}")
     } else {
         let base_path = current.req_path.split('?').next().unwrap_or("/");
         let dir_prefix = match base_path.rfind('/') {
@@ -2952,6 +2956,16 @@ pub(crate) fn make_test_signed_release(
 }
 
 #[cfg(test)]
+pub(crate) fn resolve_redirect_target_for_test(
+    current_url: &str,
+    location: &str,
+) -> Result<(String, String), String> {
+    let current = parse_http_target(current_url)?;
+    let resolved = resolve_redirect_target(&current, location)?;
+    Ok((resolved.base.host_header, resolved.req_path))
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -4005,6 +4019,110 @@ mod tests {
         let part = staging_file_path("99.82", "part").unwrap();
         assert!(!part.exists(), "cancelled HTTP download must remove .part");
         let _ = srv.join();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn m5p3d1_1663_query_only_redirects_preserve_manifest_and_installer_paths_end_to_end() {
+        let env = crate::test_env::TestEnv::new("update-1663-query-redirect-e2e");
+        let kp = cng::TestKeyPair::generate();
+        env.sc("SC_UPDATE_PUBKEY", &kp.pubkey_hex);
+
+        let payload: Vec<u8> = (0..64_000u32).map(|i| ((i * 13) % 251) as u8).collect();
+        let (manifest, full) = make_test_signed_release(&kp, "99.91", &payload, "query redirect");
+        let man_bytes = manifest.to_manifest_text().into_bytes();
+
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let addr = listener.local_addr().unwrap();
+        let base_url = format!("http://{addr}/r");
+        let full_bg = full.clone();
+        let srv = std::thread::spawn(move || {
+            let mut seen_paths = Vec::new();
+            for step in 0..5 {
+                let (mut s, _) = listener.accept().unwrap();
+                let mut reader = BufReader::new(s.try_clone().unwrap());
+                let mut req_line = String::new();
+                reader.read_line(&mut req_line).unwrap();
+                loop {
+                    let mut h = String::new();
+                    if reader.read_line(&mut h).unwrap() == 0 || h == "\r\n" || h == "\n" {
+                        break;
+                    }
+                }
+                let path = req_line
+                    .split_whitespace()
+                    .nth(1)
+                    .unwrap_or("")
+                    .to_string();
+                seen_paths.push(path.clone());
+                match step {
+                    0 => {
+                        assert_eq!(path, "/r/manifest.txt");
+                        let _ = s.write_all(
+                            b"HTTP/1.1 302 Found\r\nLocation: ?v=219\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                        );
+                    }
+                    1 => {
+                        assert_eq!(path, "/r/manifest.txt?v=219");
+                        let _ = write!(
+                            s,
+                            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            man_bytes.len()
+                        );
+                        let _ = s.write_all(&man_bytes);
+                    }
+                    2 => {
+                        assert_eq!(path, "/r/CELLAN.exe");
+                        let _ = s.write_all(
+                            b"HTTP/1.1 307 Temporary Redirect\r\nLocation: ?old=1\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                        );
+                    }
+                    3 => {
+                        assert_eq!(path, "/r/CELLAN.exe?old=1");
+                        let _ = s.write_all(
+                            b"HTTP/1.1 302 Found\r\nLocation: ?v=219#frag\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                        );
+                    }
+                    _ => {
+                        assert_eq!(path, "/r/CELLAN.exe?v=219");
+                        let _ = write!(
+                            s,
+                            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            full_bg.len()
+                        );
+                        let _ = s.write_all(&full_bg);
+                    }
+                }
+                let _ = s.flush();
+            }
+            seen_paths
+        });
+
+        let avail = check_http(&base_url)
+            .expect("query-only redirect on manifest.txt must succeed")
+            .expect("newer release");
+        assert_eq!(avail.manifest.version, "99.91");
+        assert!(
+            matches!(&avail.source, UpdateSource::Http { base_url: u } if u == &base_url),
+            "clean_url must preserve /r prefix after query-only redirect, got {:?}",
+            avail.source
+        );
+        let downloaded = download_and_verify(&avail, |_, _| {})
+            .expect("chained query-only redirects on CELLAN.exe must preserve filename");
+        assert_eq!(std::fs::read(&downloaded).unwrap(), full);
+
+        let seen = srv.join().unwrap();
+        let seen_refs: Vec<&str> = seen.iter().map(String::as_str).collect();
+        assert_eq!(
+            seen_refs,
+            vec![
+                "/r/manifest.txt",
+                "/r/manifest.txt?v=219",
+                "/r/CELLAN.exe",
+                "/r/CELLAN.exe?old=1",
+                "/r/CELLAN.exe?v=219",
+            ]
+        );
     }
 }
 

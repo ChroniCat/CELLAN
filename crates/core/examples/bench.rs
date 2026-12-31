@@ -21,14 +21,21 @@ fn build(n: usize) -> Workbook {
     wb
 }
 
+/// Inclusive 0-based row range `(start, end)` for a rolling window of `window` rows ending at `end`.
+fn rolling_window_0based(end: usize, window: usize) -> (usize, usize) {
+    let span = window.max(1);
+    let start = end.saturating_sub(span - 1);
+    (start, end)
+}
+
 fn build_sum_slices(rows: usize, window: usize) -> Workbook {
     let mut wb = Workbook::new_blank();
     for r in 0..rows as u32 {
         wb.sheets[0].set(r, 0, Cell { value: Value::Number((r % 100) as f64), formula: None });
-        let end = (r as usize).saturating_sub(window) + 1;
+        let (start, end) = rolling_window_0based(r as usize, window);
         wb.sheets[0].set(r, 3, Cell {
             value: Value::Number(0.0),
-            formula: Some(format!("=SUM(A{}:A{})", end.max(1), r + 1).into()),
+            formula: Some(format!("=SUM(A{}:A{})", start + 1, end + 1).into()),
         });
     }
     wb
@@ -158,4 +165,41 @@ fn regression_probes() {
     wb.sheets[0].insert_rows(199_990, 1);
     println!("bottom insert 400000 cells: {:?}, cleared={}", start.elapsed(), wb.sheets[0].cleared.len());
     assert_eq!(wb.sheets[0].value(200_000, 0), Value::Number(199999.0));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn m5p3d1_1612_rolling_window_range_is_exact_inclusive_width() {
+        assert_eq!(rolling_window_0based(0, 50), (0, 0));
+        assert_eq!(rolling_window_0based(48, 50), (0, 48));
+        assert_eq!(rolling_window_0based(49, 50), (0, 49));
+        assert_eq!(rolling_window_0based(50, 50), (1, 50));
+        assert_eq!(rolling_window_0based(51, 50), (2, 51));
+        assert_eq!(rolling_window_0based(99, 50), (50, 99));
+        assert_eq!(rolling_window_0based(5, 1), (5, 5));
+
+        let mut wb = build_sum_slices(120, 50);
+        let formula_at = |r: u32| {
+            wb.sheets[0]
+                .get(r, 3)
+                .and_then(|c| c.formula.clone())
+                .expect("rolling sum formula")
+        };
+        assert_eq!(formula_at(0).as_ref(), "=SUM(A1:A1)");
+        assert_eq!(formula_at(49).as_ref(), "=SUM(A1:A50)");
+        assert_eq!(formula_at(50).as_ref(), "=SUM(A2:A51)");
+        assert_eq!(formula_at(51).as_ref(), "=SUM(A3:A52)");
+        assert_eq!(formula_at(99).as_ref(), "=SUM(A51:A100)");
+
+        formula::recalc_all(&mut wb);
+        // Row 49: sum(0..=49) = 1225
+        assert_eq!(wb.sheets[0].value(49, 3), Value::Number(1225.0));
+        // Row 50: sum(1..=50) = 1275
+        assert_eq!(wb.sheets[0].value(50, 3), Value::Number(1275.0));
+        // Row 51: sum(2..=51) = 1325 (off-by-one A2:A52 would include row 1 and yield 1326)
+        assert_eq!(wb.sheets[0].value(51, 3), Value::Number(1325.0));
+    }
 }

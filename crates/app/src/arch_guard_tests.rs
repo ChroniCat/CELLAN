@@ -3953,13 +3953,19 @@ fn m6_added_sites_with_options(
     }).collect()
 }
 
-fn m6_git(root: &Path, args: &[&str]) -> String {
-    let out = std::process::Command::new("git").current_dir(root).args(args).output().expect("run git");
-    assert!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
-    String::from_utf8(out.stdout).expect("git output must be UTF-8")
+fn m6_try_git(root: &Path, args: &[&str]) -> Result<String, String> {
+    let out = std::process::Command::new("git")
+        .current_dir(root)
+        .args(args)
+        .output()
+        .map_err(|e| format!("run git {args:?}: {e}"))?;
+    if !out.status.success() {
+        return Err(format!("git {args:?}: {}", String::from_utf8_lossy(&out.stderr)));
+    }
+    String::from_utf8(out.stdout).map_err(|e| format!("git output must be UTF-8: {e}"))
 }
 
-fn m6_base_git_fallback(root: &Path) -> Option<String> {
+pub(crate) fn m6_base_git_fallback(root: &Path) -> Option<String> {
     // Standalone source archives may not have a Git history (or may be unpacked
     // beneath an unrelated parent repository). Require `.git` at `root` itself
     // (directory in primary clones or pointer file in git worktrees).
@@ -3982,13 +3988,17 @@ fn m6_base_git_fallback(root: &Path) -> Option<String> {
     probe(&["merge-base", "HEAD", "origin/main"]).or_else(|| probe(&["rev-parse", "--verify", "HEAD^"]))
 }
 
-fn m6_base(root: &Path) -> Option<String> {
-    if let Ok(base) = std::env::var("CELLAN_ARCH_DIFF_BASE") {
-        assert!(base.len() == 40 && base.bytes().all(|b| b.is_ascii_hexdigit()),
-            "CELLAN_ARCH_DIFF_BASE must be a full commit ID");
-        return Some(base);
+pub(crate) fn m6_base_with_override(
+    root: &Path,
+    explicit_base: Option<&str>,
+) -> Result<Option<String>, String> {
+    if let Some(base) = explicit_base {
+        if base.len() == 40 && base.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Ok(Some(base.to_owned()));
+        }
+        return Err("CELLAN_ARCH_DIFF_BASE must be a full commit ID".to_owned());
     }
-    m6_base_git_fallback(root)
+    Ok(m6_base_git_fallback(root))
 }
 
 fn m6_relaxed_caps(before: &str, table: &str, current: &[(&str, usize)]) -> Vec<String> {
@@ -4064,17 +4074,23 @@ fn m6_guard_selection_edit_boundary() {
     }
 }
 
-#[test]
-fn m6_guard_app_incremental_admission() {
-    let root = repo_root();
-    let Some(base) = m6_base(&root) else {
+pub(crate) fn m6_incremental_admission_for_root(
+    root: &Path,
+    explicit_base: Option<&str>,
+) -> Result<bool, String> {
+    let Some(base) = m6_base_with_override(root, explicit_base)? else {
         eprintln!("No Git reference available for standalone M6 incremental checks");
-        return;
+        return Ok(false);
     };
     let dir = "crates/app/src";
-    let changed = m6_git(&root, &["diff", "--no-renames", "--diff-filter=AMT", "--name-status",
-        "-z", &base, "--", dir]);
-    let untracked = m6_git(&root, &["ls-files", "--others", "--exclude-standard", "-z", "--", dir]);
+    let changed = m6_try_git(
+        root,
+        &["diff", "--no-renames", "--diff-filter=AMT", "--name-status", "-z", &base, "--", dir],
+    )?;
+    let untracked = m6_try_git(
+        root,
+        &["ls-files", "--others", "--exclude-standard", "-z", "--", dir],
+    )?;
     let mut files = BTreeMap::new();
     let mut parts = changed.split_terminator('\0');
     while let Some(status) = parts.next() {
@@ -4086,24 +4102,45 @@ fn m6_guard_app_incremental_admission() {
     let mut failures = Vec::new();
     for (path, new) in files {
         if path == M6_GUARDS {
-            m6_verify_caps(&m6_git(&root, &["show", &format!("{base}:{path}")]));
+            m6_verify_caps(&m6_try_git(root, &["show", &format!("{base}:{path}")])?);
         }
-        if !path.ends_with(".rs") || m6_test_file(&root, path) { continue; }
-        let src = fs::read_to_string(root.join(path)).expect("read changed Rust file");
+        if !path.ends_with(".rs") || m6_test_file(root, path) { continue; }
+        let src = fs::read_to_string(root.join(path))
+            .map_err(|e| format!("read changed Rust file {path}: {e}"))?;
         let allow_core_recalc = path == M6_RECALC_HOST;
         let sites = if new {
             m6_sites_with_options(&src, false, allow_core_recalc)
         } else {
-            let old = m6_git(&root, &["show", &format!("{base}:{path}")]);
-            let diff = m6_git(&root, &["diff", "--no-color", "--no-ext-diff", "--no-textconv",
-                "--no-renames", "--unified=0", &base, "--", path]);
+            let old = m6_try_git(root, &["show", &format!("{base}:{path}")])?;
+            let diff = m6_try_git(
+                root,
+                &[
+                    "diff", "--no-color", "--no-ext-diff", "--no-textconv",
+                    "--no-renames", "--unified=0", &base, "--", path,
+                ],
+            )?;
             m6_added_sites_with_options(&old, &src, &diff, allow_core_recalc)
         };
         for site in sites {
             failures.push(format!("{path}:{}: {}", site.first, site.rule));
         }
     }
-    assert!(failures.is_empty(), "M6: route edits through the transaction host\n{}", failures.join("\n"));
+    if !failures.is_empty() {
+        return Err(format!(
+            "M6: route edits through the transaction host\n{}",
+            failures.join("\n")
+        ));
+    }
+    Ok(true)
+}
+
+#[test]
+fn m6_guard_app_incremental_admission() {
+    let root = repo_root();
+    let explicit = std::env::var("CELLAN_ARCH_DIFF_BASE").ok();
+    if let Err(err) = m6_incremental_admission_for_root(&root, explicit.as_deref()) {
+        panic!("{err}");
+    }
 }
 
 #[test]
@@ -4803,30 +4840,60 @@ mod tests {
 #[test]
 fn m6_base_dynamic_merge_base_and_non_git_fallback() {
     let root = repo_root();
-    let resolved = m6_base_git_fallback(&root)
-        .expect("git checkout must dynamically resolve a 40-char M6 fallback base");
-    assert_eq!(resolved.len(), 40);
-    assert!(resolved.bytes().all(|b| b.is_ascii_hexdigit()));
-    // Must match `git merge-base HEAD origin/main` when origin/main exists, else `HEAD^`.
-    let expected = std::process::Command::new("git")
-        .current_dir(&root)
-        .args(["merge-base", "HEAD", "origin/main"])
-        .output()
-        .ok()
-        .filter(|o| o.status.success())
-        .or_else(|| {
-            std::process::Command::new("git")
+    let expected_root_base = if root.join(".git").exists() {
+        let probe = |args: &[&str]| -> Option<String> {
+            let out = std::process::Command::new("git")
                 .current_dir(&root)
-                .args(["rev-parse", "--verify", "HEAD^"])
+                .args(args)
                 .output()
-                .ok()
-                .filter(|o| o.status.success())
-        })
-        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_owned())
-        .expect("repo must have origin/main or HEAD^");
-    assert_eq!(resolved, expected);
+                .ok()?;
+            if !out.status.success() {
+                return None;
+            }
+            let sha = String::from_utf8(out.stdout).ok()?.trim().to_owned();
+            (sha.len() == 40 && sha.bytes().all(|b| b.is_ascii_hexdigit())).then_some(sha)
+        };
+        probe(&["merge-base", "HEAD", "origin/main"])
+            .or_else(|| probe(&["rev-parse", "--verify", "HEAD^"]))
+    } else {
+        None
+    };
 
-    // Outside any Git repository: must gracefully return None.
+    let resolved = m6_base_git_fallback(&root);
+    assert_eq!(
+        resolved, expected_root_base,
+        "m6_base_git_fallback must match dynamic merge-base/HEAD^ when Git history exists, or None in standalone/shallow copies"
+    );
+    if let Some(ref sha) = resolved {
+        assert_eq!(sha.len(), 40);
+        assert!(sha.bytes().all(|b| b.is_ascii_hexdigit()));
+    } else if !root.join(".git").exists() {
+        assert_eq!(
+            m6_base_with_override(&root, None),
+            Ok(None),
+            "standalone non-Git source copy must cleanly fall back to None when CELLAN_ARCH_DIFF_BASE is unset"
+        );
+        assert_eq!(
+            m6_incremental_admission_for_root(&root, None),
+            Ok(false),
+            "standalone non-Git incremental admission must succeed cleanly via fallback"
+        );
+    }
+
+    // Explicitly configured invalid CELLAN_ARCH_DIFF_BASE must fail closed in both Git and standalone copies.
+    let bad_hex = "z".repeat(40);
+    for bad in ["", "HEAD^", "not-a-commit", bad_hex.as_str()] {
+        assert!(
+            m6_base_with_override(&root, Some(bad)).is_err(),
+            "invalid explicit CELLAN_ARCH_DIFF_BASE `{bad}` must fail"
+        );
+        assert!(
+            m6_incremental_admission_for_root(&root, Some(bad)).is_err(),
+            "incremental admission must reject invalid explicit CELLAN_ARCH_DIFF_BASE `{bad}`"
+        );
+    }
+
+    // Outside any Git repository: must gracefully return None, while explicit commit IDs fail closed.
     let env = crate::test_env::TestEnv::new("m6-base-dynamic-fallback");
     let non_git = env.path("standalone-src");
     fs::create_dir_all(&non_git).expect("create non-git dir");
@@ -4835,13 +4902,25 @@ fn m6_base_dynamic_merge_base_and_non_git_fallback() {
         None,
         "non-git source archive directory must yield None"
     );
+    assert_eq!(
+        m6_incremental_admission_for_root(&non_git, None),
+        Ok(false),
+        "non-git source archive directory without explicit base must skip cleanly"
+    );
+    assert!(
+        m6_incremental_admission_for_root(&non_git, Some(&"0".repeat(40))).is_err(),
+        "non-git directory with explicit CELLAN_ARCH_DIFF_BASE must fail closed"
+    );
 
-    // Git repo without origin/main: single commit yields None; 2 commits falls back to HEAD^.
+    // Git repo without origin/main: single commit yields None; 2 commits falls back to HEAD^;
+    // adding origin/main prefers merge-base over HEAD^; nested non-git subdir still yields None.
     let git_dir = env.path("local-repo");
     fs::create_dir_all(&git_dir).expect("create git dir");
+    let ceiling = env.root().to_path_buf();
     let run_git = |args: &[&str]| {
         let out = std::process::Command::new("git")
             .current_dir(&git_dir)
+            .env("GIT_CEILING_DIRECTORIES", &ceiling)
             .args(args)
             .output()
             .expect("spawn git");
@@ -4855,6 +4934,7 @@ fn m6_base_dynamic_merge_base_and_non_git_fallback() {
     run_git(&["init", "-q"]);
     run_git(&["config", "user.email", "test@cellan.local"]);
     run_git(&["config", "user.name", "CELLAN Test"]);
+    run_git(&["config", "commit.gpgsign", "false"]);
     fs::write(git_dir.join("a.txt"), "v1\n").unwrap();
     run_git(&["add", "a.txt"]);
     run_git(&["commit", "-q", "-m", "c1"]);
@@ -4871,6 +4951,22 @@ fn m6_base_dynamic_merge_base_and_non_git_fallback() {
         m6_base_git_fallback(&git_dir).as_deref(),
         Some(c1.as_str()),
         "repo without origin/main must fall back dynamically to HEAD^"
+    );
+    let nested_non_git = git_dir.join("standalone-sub");
+    fs::create_dir_all(&nested_non_git).expect("create nested non-git dir");
+    assert_eq!(
+        m6_base_git_fallback(&nested_non_git),
+        None,
+        "non-git copy nested under a parent Git repo must still yield None"
+    );
+    run_git(&["update-ref", "refs/remotes/origin/main", &c1]);
+    fs::write(git_dir.join("a.txt"), "v3\n").unwrap();
+    run_git(&["add", "a.txt"]);
+    run_git(&["commit", "-q", "-m", "c3"]);
+    assert_eq!(
+        m6_base_git_fallback(&git_dir).as_deref(),
+        Some(c1.as_str()),
+        "repo with origin/main must dynamically resolve merge-base HEAD origin/main over HEAD^"
     );
 }
 

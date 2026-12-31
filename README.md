@@ -157,12 +157,23 @@ cargo test -p sheetcore
 
 # Desktop unit & regression test suite (TestEnv isolates TEMP / LOCALAPPDATA)
 cargo test -p app --no-default-features --features glow --bin app
+```
 
-# Public single-EXE static signed release package (no LAN IP embedded, no daemon)
-powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\scripts\publish.ps1 2.1 "Release notes" -NoServe
+Formal signed releases require an authorized signing machine holding the out-of-repo private key (`%USERPROFILE%\.cellan-release\signing-key.blob` matching the embedded public key). Replace `<X.YY>` with the target release version (matching `crates/app/Cargo.toml`, e.g., `2.19`):
 
-# Intranet single-EXE static signed release (+crt-static, ECDSA signature & local update daemon)
-powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\scripts\publish.ps1 2.1 "Release notes"
+```powershell
+# 1. On a branch, sync version, embedded public key, and Cargo.lock, then review & commit
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\scripts\publish.ps1 <X.YY> -PrepareOnly
+
+# 2. Run full Windows admission on that clean commit and merge/fast-forward into main
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\scripts\verify-main.ps1 -Publish
+
+# 3. From a clean detached release worktree at the admitted main commit, build the signed release:
+#    Public single-EXE static signed package (no LAN IP embedded, no update daemon)
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\scripts\publish.ps1 <X.YY> "Release notes" -NoServe
+
+#    Or intranet single-EXE static signed release (+crt-static, ECDSA signature & local update daemon)
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\scripts\publish.ps1 <X.YY> "Release notes"
 ```
 
 See [packaging/README.md](packaging/README.md) for packaging details and [AGENTS.md](AGENTS.md) for development and release guidelines.

@@ -4,6 +4,7 @@ use std::sync::LazyLock;
 #[cfg(windows)]
 mod zh_sg_width;
 
+#[derive(Clone, Copy)]
 struct CodePages {
     ansi: u32,
     legacy: u32,
@@ -66,6 +67,59 @@ impl CodePages {
             }
         }
         encode(self.ansi, first)
+    }
+
+    #[cfg(any(windows, test))]
+    fn byte_length(&self, text: &crate::model::CellText) -> usize {
+        if text.is_empty() || text.is_ascii() || self.ansi == 65001 {
+            // CellText's display encodes each unpaired UTF-16 unit as U+FFFD,
+            // exactly as non-strict WideCharToMultiByte(CP_UTF8) does.
+            return text.len();
+        }
+        #[cfg(windows)]
+        {
+            use windows_sys::Win32::Globalization::WideCharToMultiByte;
+            let units = text.utf16();
+            let n = unsafe {
+                WideCharToMultiByte(
+                    self.ansi,
+                    0,
+                    units.as_ptr(),
+                    units.len() as i32,
+                    std::ptr::null_mut(),
+                    0,
+                    std::ptr::null(),
+                    std::ptr::null_mut(),
+                )
+            };
+            n as usize
+        }
+        #[cfg(not(windows))]
+        {
+            if self.dbcs() {
+                text.chars().map(|ch| if ch.is_ascii() { 1 } else { 2 }).sum()
+            } else {
+                text.chars().count()
+            }
+        }
+    }
+
+    #[cfg(test)]
+    fn position_width(&self, unit: u16) -> usize {
+        if unit < 0xa0 || (0xd800..=0xdfff).contains(&unit) {
+            return 1;
+        }
+        if !self.dbcs() {
+            return 1;
+        }
+        #[cfg(windows)]
+        {
+            if legacy_wide(unit) { 2 } else { 1 }
+        }
+        #[cfg(not(windows))]
+        {
+            2
+        }
     }
 }
 
@@ -170,6 +224,24 @@ fn encode(_cp: u32, first: u16) -> u16 {
 
 static SYSTEM_PAGES: LazyLock<CodePages> = LazyLock::new(system_pages);
 
+#[cfg(test)]
+thread_local! {
+    static TEST_PAGES: std::cell::Cell<Option<CodePages>> = const { std::cell::Cell::new(None) };
+}
+
+#[cfg(test)]
+fn with_code_pages<T>(pages: CodePages, f: impl FnOnce() -> T) -> T {
+    struct Reset(Option<CodePages>);
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            TEST_PAGES.with(|c| c.set(self.0));
+        }
+    }
+    let prev = TEST_PAGES.with(|c| c.replace(Some(pages)));
+    let _guard = Reset(prev);
+    f()
+}
+
 pub(super) fn japanese_width() -> bool {
     SYSTEM_PAGES.legacy == 932
 }
@@ -185,20 +257,13 @@ pub(super) fn code(first: u16) -> u16 {
 /// LENB counts the actual bytes of the whole string in the system ANSI page.
 /// This differs from the one/two-position accounting used by the B slice functions.
 pub(super) fn byte_length(text: &crate::model::CellText) -> usize {
+    #[cfg(test)]
+    if let Some(pages) = TEST_PAGES.with(std::cell::Cell::get) {
+        return pages.byte_length(text);
+    }
     #[cfg(windows)]
     {
-        use windows_sys::Win32::Globalization::WideCharToMultiByte;
-        if text.is_empty() || text.is_ascii() || SYSTEM_PAGES.ansi == 65001 {
-            // CellText's display encodes each unpaired UTF-16 unit as U+FFFD,
-            // exactly as non-strict WideCharToMultiByte(CP_UTF8) does.
-            return text.len();
-        }
-        let units = text.utf16();
-        let n = unsafe {
-            WideCharToMultiByte(SYSTEM_PAGES.ansi, 0, units.as_ptr(), units.len() as i32,
-                std::ptr::null_mut(), 0, std::ptr::null(), std::ptr::null_mut())
-        };
-        n as usize
+        SYSTEM_PAGES.byte_length(text)
     }
     #[cfg(not(windows))]
     text.chars().map(|ch| if ch.is_ascii() { 1 } else { 2 }).sum()
@@ -208,6 +273,10 @@ pub(super) fn byte_length(text: &crate::model::CellText) -> usize {
 /// of a surrogate pair are single UTF-16 positions for MIDB, FINDB and REPLACEB.
 pub(super) fn position_width(unit: u16) -> usize {
     if unit < 0xa0 || (0xd800..=0xdfff).contains(&unit) { return 1; }
+    #[cfg(test)]
+    if let Some(pages) = TEST_PAGES.with(std::cell::Cell::get) {
+        return pages.position_width(unit);
+    }
     #[cfg(windows)]
     {
         use std::sync::atomic::{AtomicU8, Ordering::Relaxed};
@@ -330,5 +399,87 @@ mod tests {
         assert_eq!(utf8.character(256), None);
         assert_eq!(utf8.character(0x8100), None);
         assert_eq!(utf8.character(65536), None);
+    }
+
+    #[test]
+    fn m5p3d1_20_dbcs_b_functions_parameterized_by_codepages() {
+        use crate::formula::{FValue, eval_formula};
+        use crate::model::{CellText, Workbook};
+
+        let wb = Workbook::new_blank();
+        let ab_han = CellText::from("AB中文");
+        let han_ab = CellText::from("中文AB");
+
+        // 1) CP1252 (Western single-byte ANSI, non-DBCS):
+        //    LENB("AB中文") = 4 (each non-ASCII maps to 1-byte '?' in CP1252),
+        //    position_width('中') = 1 so LEFTB("中文AB", 4) keeps all 4 chars.
+        let cp1252 = CodePages { ansi: 1252, legacy: 1252 };
+        assert!(!cp1252.dbcs());
+        assert_eq!(cp1252.byte_length(&ab_han), 4);
+        assert_eq!(cp1252.position_width('中' as u16), 1);
+        with_code_pages(cp1252, || {
+            assert_eq!(eval_formula(&wb, 0, r#"=LENB("AB中文")"#), FValue::Number(4.0));
+            assert_eq!(eval_formula(&wb, 0, r#"=LEFTB("中文AB", 4)"#), FValue::Text("中文AB".into()));
+            assert_eq!(eval_formula(&wb, 0, r#"=LEFTB("中文AB", 2)"#), FValue::Text("中文".into()));
+            assert_eq!(eval_formula(&wb, 0, r#"=RIGHTB("中文AB", 3)"#), FValue::Text("文AB".into()));
+            assert_eq!(eval_formula(&wb, 0, r#"=MIDB("中文AB", 2, 2)"#), FValue::Text("文A".into()));
+            assert_eq!(eval_formula(&wb, 0, r#"=FINDB("B", "中文AB", 1)"#), FValue::Number(4.0));
+            assert_eq!(eval_formula(&wb, 0, r#"=SEARCHB("b", "中文AB", 1)"#), FValue::Number(4.0));
+            assert_eq!(eval_formula(&wb, 0, r#"=REPLACEB("中文AB", 2, 2, "X")"#), FValue::Text("中XB".into()));
+        });
+
+        // 2) CP936 (Simplified Chinese GBK, DBCS):
+        //    LENB("AB中文") = 6 (2 + 2*2), position_width('中') = 2 so LEFTB("中文AB", 4) = "中文".
+        let cp936 = CodePages { ansi: 936, legacy: 936 };
+        assert!(cp936.dbcs());
+        assert_eq!(cp936.byte_length(&ab_han), 6);
+        assert_eq!(cp936.position_width('中' as u16), 2);
+        with_code_pages(cp936, || {
+            assert_eq!(eval_formula(&wb, 0, r#"=LENB("AB中文")"#), FValue::Number(6.0));
+            assert_eq!(eval_formula(&wb, 0, r#"=LEFTB("中文AB", 4)"#), FValue::Text("中文".into()));
+            assert_eq!(eval_formula(&wb, 0, r#"=LEFTB("中文AB", 3)"#), FValue::Text("中 ".into()));
+            assert_eq!(eval_formula(&wb, 0, r#"=RIGHTB("中文AB", 4)"#), FValue::Text("文AB".into()));
+            assert_eq!(eval_formula(&wb, 0, r#"=RIGHTB("中文AB", 3)"#), FValue::Text(" AB".into()));
+            assert_eq!(eval_formula(&wb, 0, r#"=MIDB("中文AB", 3, 3)"#), FValue::Text("文A".into()));
+            assert_eq!(eval_formula(&wb, 0, r#"=MIDB("中文AB", 2, 3)"#), FValue::Text(" 文".into()));
+            assert_eq!(eval_formula(&wb, 0, r#"=FINDB("B", "中文AB", 1)"#), FValue::Number(6.0));
+            assert_eq!(eval_formula(&wb, 0, r#"=SEARCHB("b", "中文AB", 1)"#), FValue::Number(6.0));
+            assert_eq!(eval_formula(&wb, 0, r#"=REPLACEB("中文AB", 3, 2, "X")"#), FValue::Text("中XAB".into()));
+        });
+
+        // 3) UTF-8 active ACP (65001) + legacy DBCS fallback (936):
+        //    LENB uses UTF-8 byte length (2 + 2*3 = 8), while LEFTB/RIGHTB/MIDB/FINDB/REPLACEB
+        //    still use 2-position DBCS widths via the legacy regional codepage (936).
+        let utf8_legacy_936 = CodePages { ansi: 65001, legacy: 936 };
+        assert!(utf8_legacy_936.dbcs());
+        assert_eq!(utf8_legacy_936.byte_length(&ab_han), 8);
+        assert_eq!(utf8_legacy_936.position_width('中' as u16), 2);
+        with_code_pages(utf8_legacy_936, || {
+            assert_eq!(eval_formula(&wb, 0, r#"=LENB("AB中文")"#), FValue::Number(8.0));
+            assert_eq!(eval_formula(&wb, 0, r#"=LEFTB("中文AB", 4)"#), FValue::Text("中文".into()));
+            assert_eq!(eval_formula(&wb, 0, r#"=LEFTB("中文AB", 3)"#), FValue::Text("中 ".into()));
+            assert_eq!(eval_formula(&wb, 0, r#"=RIGHTB("中文AB", 4)"#), FValue::Text("文AB".into()));
+            assert_eq!(eval_formula(&wb, 0, r#"=MIDB("中文AB", 3, 3)"#), FValue::Text("文A".into()));
+            assert_eq!(eval_formula(&wb, 0, r#"=FINDB("B", "中文AB", 1)"#), FValue::Number(6.0));
+            assert_eq!(eval_formula(&wb, 0, r#"=REPLACEB("中文AB", 3, 2, "X")"#), FValue::Text("中XAB".into()));
+        });
+
+        // 4) UTF-8 active ACP (65001) + legacy Western ANSI fallback (1252):
+        //    LENB uses UTF-8 byte length (8), while legacy 1252 is non-DBCS so width('中') = 1
+        //    and LEFTB("中文AB", 4) returns all 4 characters "中文AB".
+        let utf8_legacy_1252 = CodePages { ansi: 65001, legacy: 1252 };
+        assert!(!utf8_legacy_1252.dbcs());
+        assert_eq!(utf8_legacy_1252.byte_length(&ab_han), 8);
+        assert_eq!(utf8_legacy_1252.byte_length(&han_ab), 8);
+        assert_eq!(utf8_legacy_1252.position_width('中' as u16), 1);
+        with_code_pages(utf8_legacy_1252, || {
+            assert_eq!(eval_formula(&wb, 0, r#"=LENB("AB中文")"#), FValue::Number(8.0));
+            assert_eq!(eval_formula(&wb, 0, r#"=LEFTB("中文AB", 4)"#), FValue::Text("中文AB".into()));
+            assert_eq!(eval_formula(&wb, 0, r#"=LEFTB("中文AB", 2)"#), FValue::Text("中文".into()));
+            assert_eq!(eval_formula(&wb, 0, r#"=RIGHTB("中文AB", 3)"#), FValue::Text("文AB".into()));
+            assert_eq!(eval_formula(&wb, 0, r#"=MIDB("中文AB", 2, 2)"#), FValue::Text("文A".into()));
+            assert_eq!(eval_formula(&wb, 0, r#"=FINDB("B", "中文AB", 1)"#), FValue::Number(4.0));
+            assert_eq!(eval_formula(&wb, 0, r#"=REPLACEB("中文AB", 2, 2, "X")"#), FValue::Text("中XB".into()));
+        });
     }
 }

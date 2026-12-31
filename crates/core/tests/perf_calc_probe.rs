@@ -71,7 +71,191 @@ fn ms(d: std::time::Duration) -> f64 {
     d.as_secs_f64() * 1000.0
 }
 
-fn print_anatomy(label: &str, wb: &Workbook) {
+fn parse_raw_flag(val: Option<&str>) -> bool {
+    matches!(val, Some("1") | Some("true") | Some("TRUE") | Some("yes") | Some("YES"))
+}
+
+/// Raw sheet names, CF rule expressions/literals, and formula text are redacted by default
+/// so manual timing logs never leak business content. Set `CELLAN_CALC_PROBE_RAW=1` to opt in.
+fn probe_raw_enabled() -> bool {
+    parse_raw_flag(std::env::var("CELLAN_CALC_PROBE_RAW").ok().as_deref())
+}
+
+fn fmt_sheet_label(si: usize, name: &str, raw: bool) -> String {
+    if raw {
+        format!("sheet#{si} ({name:?})")
+    } else {
+        format!("sheet#{si}")
+    }
+}
+
+fn fmt_pivot_label(pi: usize, name: &str, src_si: usize, src_sheet: &str, raw: bool) -> String {
+    if raw {
+        format!("pivot#{pi} ({name:?}) src=sheet#{src_si} ({src_sheet:?})")
+    } else {
+        format!("pivot#{pi} src=sheet#{src_si}")
+    }
+}
+
+fn formula_kind(f: &str) -> &'static str {
+    let body = f.trim().trim_start_matches('=').trim();
+    if body.is_empty() {
+        return "empty";
+    }
+    let ident_len = body
+        .bytes()
+        .take_while(|b| b.is_ascii_alphanumeric() || *b == b'_' || *b == b'.')
+        .count();
+    if ident_len > 0 && body.as_bytes().get(ident_len) == Some(&b'(') {
+        let func = &body[..ident_len];
+        if func.eq_ignore_ascii_case("VLOOKUP")
+            || func.eq_ignore_ascii_case("HLOOKUP")
+            || func.eq_ignore_ascii_case("XLOOKUP")
+            || func.eq_ignore_ascii_case("LOOKUP")
+            || func.eq_ignore_ascii_case("INDEX")
+            || func.eq_ignore_ascii_case("MATCH")
+            || func.eq_ignore_ascii_case("XMATCH")
+        {
+            "lookup"
+        } else if func.eq_ignore_ascii_case("SUMIFS")
+            || func.eq_ignore_ascii_case("SUMIF")
+            || func.eq_ignore_ascii_case("COUNTIFS")
+            || func.eq_ignore_ascii_case("COUNTIF")
+            || func.eq_ignore_ascii_case("AVERAGEIFS")
+            || func.eq_ignore_ascii_case("AVERAGEIF")
+            || func.eq_ignore_ascii_case("SUMPRODUCT")
+        {
+            "cond_agg"
+        } else if func.eq_ignore_ascii_case("SUM")
+            || func.eq_ignore_ascii_case("AVERAGE")
+            || func.eq_ignore_ascii_case("MIN")
+            || func.eq_ignore_ascii_case("MAX")
+            || func.eq_ignore_ascii_case("COUNT")
+            || func.eq_ignore_ascii_case("COUNTA")
+            || func.eq_ignore_ascii_case("SUBTOTAL")
+            || func.eq_ignore_ascii_case("AGGREGATE")
+        {
+            "agg"
+        } else if func.eq_ignore_ascii_case("IF")
+            || func.eq_ignore_ascii_case("IFS")
+            || func.eq_ignore_ascii_case("IFERROR")
+            || func.eq_ignore_ascii_case("IFNA")
+            || func.eq_ignore_ascii_case("SWITCH")
+        {
+            "branch"
+        } else {
+            "call"
+        }
+    } else if body.starts_with('"') {
+        "text_literal"
+    } else if body.as_bytes()[0].is_ascii_digit() {
+        "number_expr"
+    } else {
+        "expr"
+    }
+}
+
+fn fmt_formula_summary(f: &str, max_raw_chars: Option<usize>, raw: bool) -> String {
+    let kind = formula_kind(f);
+    let char_len = f.chars().count();
+    if raw {
+        let shown: String = match max_raw_chars {
+            Some(limit) => f.chars().take(limit).collect(),
+            None => f.to_owned(),
+        };
+        format!("kind={kind} len={char_len} raw={shown:?}")
+    } else {
+        format!("kind={kind} len={char_len}")
+    }
+}
+
+fn cf_kind_tag(kind: &cf::CfKind) -> &'static str {
+    match kind {
+        cf::CfKind::CellIs { .. } => "CellIs",
+        cf::CfKind::Text { .. } => "Text",
+        cf::CfKind::TextMatch { .. } => "TextMatch",
+        cf::CfKind::TimePeriod { .. } => "TimePeriod",
+        cf::CfKind::Blanks { .. } => "Blanks",
+        cf::CfKind::Errors { .. } => "Errors",
+        cf::CfKind::Dup { .. } => "Dup",
+        cf::CfKind::Top { .. } => "Top",
+        cf::CfKind::Avg { .. } => "Avg",
+        cf::CfKind::Expr { .. } => "Expr",
+        cf::CfKind::Scale { .. } => "Scale",
+        cf::CfKind::Bar { .. } => "Bar",
+        cf::CfKind::IconSet { .. } => "IconSet",
+    }
+}
+
+fn format_cf_block_line(bi: usize, blk: &cf::CfBlock, raw: bool) -> String {
+    if raw {
+        let rules: Vec<String> = blk.rules.iter().map(|r| format!("{:?}", r.kind)).collect();
+        format!("  CF block {bi}: ranges={:?} rules={rules:?}", blk.ranges)
+    } else {
+        let kinds: Vec<&'static str> = blk.rules.iter().map(|r| cf_kind_tag(&r.kind)).collect();
+        format!(
+            "  CF block {bi}: ranges={} rules={} kinds={kinds:?}",
+            blk.ranges.len(),
+            blk.rules.len()
+        )
+    }
+}
+
+fn format_inc_recalc_formula_line(
+    f_key: CellKey,
+    clos_sz: usize,
+    dt_upd: f64,
+    dt_dirty: f64,
+    eval_n: usize,
+    f_text: &str,
+    raw: bool,
+) -> String {
+    let summary = fmt_formula_summary(f_text, Some(60), raw);
+    format!(
+        "  [IncRecalc:formula] sheet#{} R{}C{} key={f_key:?} closure={clos_sz} update_cell={dt_upd:.2}ms recalc_dirty={dt_dirty:.2}ms (eval={eval_n}) {summary}",
+        f_key.0,
+        f_key.1 + 1,
+        f_key.2 + 1
+    )
+}
+
+fn format_deep_dive_slow_formula_line(
+    si: usize,
+    r: u32,
+    c: u32,
+    dt: f64,
+    reads: Option<usize>,
+    f_text: &str,
+    max_raw_chars: Option<usize>,
+    raw: bool,
+) -> String {
+    let summary = fmt_formula_summary(f_text, max_raw_chars, raw);
+    match reads {
+        Some(n) => format!(
+            "    {dt:>7.2}ms sheet#{si} R{}C{} reads={n:<8} {summary}",
+            r + 1,
+            c + 1
+        ),
+        None => format!("    {dt:>7.2}ms sheet#{si} R{}C{} {summary}", r + 1, c + 1),
+    }
+}
+
+fn format_empty_cached_formula_line(
+    si: usize,
+    r: u32,
+    c: u32,
+    f_text: Option<&str>,
+    raw: bool,
+) -> String {
+    let summary = f_text
+        .map(|f| fmt_formula_summary(f, None, raw))
+        .unwrap_or_else(|| "kind=none len=0".to_owned());
+    format!("  empty cached formula: sheet#{si} R{}C{} {summary}", r + 1, c + 1)
+}
+
+fn format_anatomy_report(label: &str, wb: &Workbook, raw: bool) -> String {
+    use std::fmt::Write as _;
+    let mut out = String::new();
     let mut total_cells = 0usize;
     let mut total_formulas = 0usize;
     let mut total_arrays = 0usize;
@@ -82,9 +266,10 @@ fn print_anatomy(label: &str, wb: &Workbook) {
     let mut total_merges = 0usize;
     let mut total_filters = 0usize;
 
-    println!("\n======================================================================");
-    println!("WORKBOOK: {label}");
-    println!(
+    let _ = writeln!(out, "\n======================================================================");
+    let _ = writeln!(out, "WORKBOOK: {label}");
+    let _ = writeln!(
+        out,
         "  sheets={} styles={} names={} pivots={} links={} calc_manual={} calc_iterate={} load_incomplete={}",
         wb.sheets.len(),
         wb.styles.len(),
@@ -112,26 +297,29 @@ fn print_anatomy(label: &str, wb: &Workbook) {
             total_filters += 1;
         }
         if cells > 0 || formulas > 0 || cf_rules > 0 || !sh.tables.is_empty() || sh.filter.is_some() {
-            println!(
-                "  [sheet {si}] {:?} bounds={:?} cells={} formulas={} arrays={} spill_shapes={} dyn_decls={} cf={}/{} tables={} filter={} merges={}",
-                sh.name,
-                bounds,
-                cells,
-                formulas,
+            let sheet_lbl = fmt_sheet_label(si, &sh.name, raw);
+            let _ = writeln!(
+                out,
+                "  [{sheet_lbl}] bounds={bounds:?} cells={cells} formulas={formulas} arrays={} spill_shapes={} dyn_decls={} cf={}/{cf_rules} tables={} filter={} merges={}",
                 sh.arrays.len(),
                 sh.spill_shapes.len(),
                 sh.dynamic_formula_declarations().len(),
                 sh.cf.blocks.len(),
-                cf_rules,
                 sh.tables.len(),
                 sh.filter.is_some(),
                 sh.merges.len(),
             );
         }
     }
-    println!(
+    let _ = write!(
+        out,
         "  TOTAL: cells={total_cells} formulas={total_formulas} arrays={total_arrays} spills={total_spills} cf={total_cf_blocks}/{total_cf_rules} tables={total_tables} filters={total_filters} merges={total_merges}"
     );
+    out
+}
+
+fn print_anatomy(label: &str, wb: &Workbook) {
+    println!("{}", format_anatomy_report(label, wb, probe_raw_enabled()));
 }
 
 fn find_high_fanout_inputs(wb: &Workbook, deps: &Deps) -> (Option<CellKey>, Option<(CellKey, usize)>, Option<(CellKey, usize, String)>) {
@@ -343,9 +531,17 @@ fn benchmark_recalc_suite(label: &str, wb_loaded: &Workbook) {
         let t0 = Instant::now();
         let n = formula::recalc_dirty(&mut wb_inc, &deps_mut, &[f_key]);
         let dt_dirty = ms(t0.elapsed());
-        let short_f: String = f_text.chars().take(60).collect();
         println!(
-            "  [IncRecalc:formula] key={f_key:?} closure={clos_sz} update_cell={dt_upd:.2}ms recalc_dirty={dt_dirty:.2}ms (eval={n}) f={short_f:?}"
+            "{}",
+            format_inc_recalc_formula_line(
+                f_key,
+                clos_sz,
+                dt_upd,
+                dt_dirty,
+                n,
+                &f_text,
+                probe_raw_enabled(),
+            )
         );
     }
 }
@@ -490,10 +686,11 @@ fn probe_03_structural_and_undo() {
         let bounds = wb_orig.sheet(target_si).used_bounds().unwrap_or((0, 0, 10, 5));
         let mid_row = ((bounds.0 + bounds.2) / 2).max(5);
 
+        let raw = probe_raw_enabled();
         println!("\n======================================================================");
         println!(
-            "STRUCTURAL & UNDO: {label} | target_sheet[{target_si}]={:?} cells={} formulas={} bounds={bounds:?} supports_structural={}",
-            wb_orig.sheet(target_si).name,
+            "STRUCTURAL & UNDO: {label} | target={} cells={} formulas={} bounds={bounds:?} supports_structural={}",
+            fmt_sheet_label(target_si, &wb_orig.sheet(target_si).name, raw),
             wb_orig.sheet(target_si).len(),
             wb_orig.sheet(target_si).formula_count(),
             deps_orig.supports_structural(&wb_orig)
@@ -704,10 +901,10 @@ fn probe_04_data_ops() {
                 .unwrap_or(0);
             let src_rows = model.spec.source.2.saturating_sub(model.spec.source.0);
             let src_cols = model.spec.source.3.saturating_sub(model.spec.source.1) + 1;
+            let raw = probe_raw_enabled();
             println!(
-                "  [Pivot {pi}] {:?} src={:?}({src_rows}x{src_cols}) target_sheet={} rows={} cols={} vals={} filters={}",
-                model.name,
-                model.source_sheet,
+                "  [{}] ({src_rows}x{src_cols}) target=sheet#{} rows={} cols={} vals={} filters={}",
+                fmt_pivot_label(pi, &model.name, src_si, &model.source_sheet, raw),
                 model.target_sheet,
                 model.spec.rows.len(),
                 model.spec.cols.len(),
@@ -801,8 +998,8 @@ fn probe_04_data_ops() {
         let bounds = sh.used_bounds().unwrap_or((0, 0, 10, 5));
         let range = sh.filter.as_ref().map(|f| f.range).unwrap_or(bounds);
         println!(
-            "\nDATA SHEET: {label} sheet[{target_si}]={:?} cells={} range={range:?} has_filter={}",
-            sh.name,
+            "\nDATA SHEET: {label} {} cells={} range={range:?} has_filter={}",
+            fmt_sheet_label(target_si, &sh.name, probe_raw_enabled()),
             sh.len(),
             sh.filter.is_some()
         );
@@ -1121,8 +1318,8 @@ fn probe_04_data_ops() {
                 (eval_vp(60, 20), eval_vp(2000, 15))
             };
             println!(
-                "  {label} sheet[{si}]={:?} blocks={n_blocks} rules={n_rules} | stats_cold={dt_stats_cold:.2}ms warm={dt_stats_warm:.2}ms(chg={changed_warm}) after_1edit={dt_stats_edit:.2}ms(chg={changed_edit}) | RuleIndex={dt_idx:.2}ms | raw_vp={dt_vp:.2}ms(hits={hits_vp}) raw_big={dt_big:.2}ms(hits={hits_big}) | rf_vp={dt_vp_rf:.2}ms rf_big={dt_big_rf:.2}ms | cached_vp={dt_vp_cached:.2}ms cached_big={dt_big_cached:.2}ms",
-                sh.name
+                "  {label} {} blocks={n_blocks} rules={n_rules} | stats_cold={dt_stats_cold:.2}ms warm={dt_stats_warm:.2}ms(chg={changed_warm}) after_1edit={dt_stats_edit:.2}ms(chg={changed_edit}) | RuleIndex={dt_idx:.2}ms | raw_vp={dt_vp:.2}ms(hits={hits_vp}) raw_big={dt_big:.2}ms(hits={hits_big}) | rf_vp={dt_vp_rf:.2}ms rf_big={dt_big_rf:.2}ms | cached_vp={dt_vp_cached:.2}ms cached_big={dt_big_cached:.2}ms",
+                fmt_sheet_label(si, &sh.name, probe_raw_enabled())
             );
         }
     }
@@ -1168,13 +1365,20 @@ fn probe_05_deep_dive() {
     use sheetcore::pivot_multi::{AxisField, PivotLayout, PivotSpec2, ShowAs, ValueField};
     use std::io::Read;
 
+    let raw = probe_raw_enabled();
     println!("\n==================== A. Excel_reference_20k SHEET 78 / 74 / 8 / PLAN ====================");
     {
         let (wb, _) = xlsx::load_diag(Path::new(XLSX_CORPUS[4].1)).expect("load Excel_reference");
         let sh78 = wb.sheet(78);
-        println!("Sheet 78 {:?}: bounds={:?} formulas={} cf_blocks={}", sh78.name, sh78.used_bounds(), sh78.formula_count(), sh78.cf.blocks.len());
+        println!(
+            "{}: bounds={:?} formulas={} cf_blocks={}",
+            fmt_sheet_label(78, &sh78.name, raw),
+            sh78.used_bounds(),
+            sh78.formula_count(),
+            sh78.cf.blocks.len()
+        );
         for (bi, blk) in sh78.cf.blocks.iter().enumerate() {
-            println!("  CF block {bi}: ranges={:?} rules={:?}", blk.ranges, blk.rules.iter().map(|r| format!("{:?}", r.kind)).collect::<Vec<_>>());
+            println!("{}", format_cf_block_line(bi, blk, raw));
         }
         let mut slow_cells: Vec<(f64, u32, u32, usize, String)> = Vec::new();
         for (k, view) in sh78.formula_cells() {
@@ -1186,9 +1390,9 @@ fn probe_05_deep_dive() {
             }
         }
         slow_cells.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap());
-        println!("  Top slowest formulas on sheet 78:");
+        println!("  Top slowest formulas on sheet#78:");
         for (dt, r, c, reads, f) in slow_cells.iter().take(15) {
-            println!("    {dt:>7.2}ms R{}C{} reads={reads:<8} {f}", r + 1, c + 1);
+            println!("{}", format_deep_dive_slow_formula_line(78, *r, *c, *dt, Some(*reads), f, None, raw));
         }
 
         // Also check sheet 74 top slowest formulas
@@ -1205,9 +1409,9 @@ fn probe_05_deep_dive() {
             }
         }
         slow74.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap());
-        println!("  Top slowest formulas on sheet 74 (total {} >=0.2ms):", slow74.len());
+        println!("  Top slowest formulas on sheet#74 (total {} >=0.2ms):", slow74.len());
         for (dt, r, c, f) in slow74.iter().take(15) {
-            println!("    {dt:>7.2}ms R{}C{} {}", r + 1, c + 1, f.chars().take(100).collect::<String>());
+            println!("{}", format_deep_dive_slow_formula_line(74, *r, *c, *dt, None, f, Some(100), raw));
         }
 
         // Check empty cached formulas count & why plan_loaded_formula_cache returns Full
@@ -1216,12 +1420,8 @@ fn probe_05_deep_dive() {
             for (k, view) in sh.formula_cells() {
                 if view.value_is_empty() {
                     if empty_cached < 10 {
-                        println!(
-                            "  empty cached formula: ({si},{},{}) {:?}",
-                            k.row,
-                            k.col,
-                            view.formula_ref().map(|f| f.as_cow())
-                        );
+                        let f_cow = view.formula_ref().map(|f| f.as_cow());
+                        println!("{}", format_empty_cached_formula_line(si, k.row, k.col, f_cow.as_deref(), raw));
                     }
                     empty_cached += 1;
                 }
@@ -1234,7 +1434,13 @@ fn probe_05_deep_dive() {
     {
         let (wb, _) = xlsx::load_diag(Path::new(XLSX_CORPUS[3].1)).expect("load perf_sheet_5m");
         let sh2 = wb.sheet(2);
-        println!("perf_sheet_5m sheet[2] {:?}: bounds={:?} formulas={} tables={}", sh2.name, sh2.used_bounds(), sh2.formula_count(), sh2.tables.len());
+        println!(
+            "perf_sheet_5m {}: bounds={:?} formulas={} tables={}",
+            fmt_sheet_label(2, &sh2.name, raw),
+            sh2.used_bounds(),
+            sh2.formula_count(),
+            sh2.tables.len()
+        );
         let tx = sheetcore::transform::CoordTransform::from_structural(2, &Structural::InsertRows { at: 5, n: 1 });
         println!("  InsertRows(at=5,n=1) preflight={:?}", tx.preflight(&wb));
         let tx_c = sheetcore::transform::CoordTransform::from_structural(2, &Structural::InsertCols { at: 2, n: 1 });
@@ -1243,21 +1449,39 @@ fn probe_05_deep_dive() {
             if let Some(cell) = sh2.get(r, c) {
                 let t0 = Instant::now();
                 let (_v, reads) = formula::eval_formula_reads(&wb, 2, cell.formula.as_deref().unwrap_or(""));
-                println!("  cell R{}C{} f={:?} cold={:.2}ms reads={reads}", r + 1, c + 1, cell.formula, ms(t0.elapsed()));
+                println!(
+                    "{}",
+                    format_deep_dive_slow_formula_line(
+                        2,
+                        r,
+                        c,
+                        ms(t0.elapsed()),
+                        Some(reads),
+                        cell.formula.as_deref().unwrap_or(""),
+                        None,
+                        raw,
+                    )
+                );
             }
         }
         // Check why col 270 existed in sheet 1 (-202506)
         let sh1 = wb.sheet(1);
-        println!("  sheet[1] {:?}: bounds={:?} style_max={:?} col_styles={:?}", sh1.name, sh1.used_bounds(), sh1.styles.max_coords(), sh1.col_styles.keys().take(10).collect::<Vec<_>>());
+        println!(
+            "  {}: bounds={:?} style_max={:?} col_styles={:?}",
+            fmt_sheet_label(1, &sh1.name, raw),
+            sh1.used_bounds(),
+            sh1.styles.max_coords(),
+            sh1.col_styles.keys().take(10).collect::<Vec<_>>()
+        );
     }
 
     println!("\n==================== C. 03_data_pivots 65K-ROW PIVOT & UNDO BREAKDOWN ====================");
     {
         let (wb, _) = xlsx::load_diag(Path::new(XLSX_CORPUS[2].1)).expect("load 03_data_pivots");
-        // 1) Synthetic 65k-row PivotTable on 交易明细 (sheet 16: 65,540 rows x 24 cols)
+        // 1) Synthetic 65k-row PivotTable on sheet 16 (65,540 rows x 24 cols)
         let sh16 = wb.sheet(16);
         let range = sh16.filter.as_ref().map(|f| f.range).unwrap_or((5, 0, 65545, 23));
-        println!("  65k Pivot source: sheet[16]={:?} range={range:?}", sh16.name);
+        println!("  65k Pivot source: {} range={range:?}", fmt_sheet_label(16, &sh16.name, raw));
         let spec = PivotSpec2 {
             source: range,
             rows: vec![AxisField::plain(2), AxisField::plain(4)],
@@ -1350,8 +1574,8 @@ fn probe_05_deep_dive() {
             let fixed_blocks = cf::parse_cf_blocks(&stripped);
             let fixed_rules: usize = fixed_blocks.iter().map(|b| b.rules.len()).sum();
             println!(
-                "  sheet[{si}] {:?}: raw_parsed_blocks={} vs unprefixed_blocks={} rules={}",
-                wb.sheet(si).name,
+                "  {}: raw_parsed_blocks={} vs unprefixed_blocks={} rules={}",
+                fmt_sheet_label(si, &wb.sheet(si).name, raw),
                 raw_blocks.len(),
                 fixed_blocks.len(),
                 fixed_rules
@@ -1426,5 +1650,122 @@ fn paired_measurement_never_reads_the_previous_success() {
             assert_eq!(std::fs::read(&b).unwrap(), old.1);
             assert_eq!(std::fs::read_dir(r.path()).unwrap().count(), 2, "round cleaned");
         }
+    }
+}
+
+#[test]
+fn m5p3d1_1614_calc_probe_redacts_content_by_default_and_allows_raw_opt_in() {
+    assert!(!parse_raw_flag(None));
+    assert!(!parse_raw_flag(Some("")));
+    assert!(!parse_raw_flag(Some("0")));
+    assert!(!parse_raw_flag(Some("false")));
+    assert!(parse_raw_flag(Some("1")));
+    assert!(parse_raw_flag(Some("true")));
+    assert!(parse_raw_flag(Some("TRUE")));
+    assert!(parse_raw_flag(Some("yes")));
+
+    let secret_sheet = "CONFIDENTIAL_PAYROLL_1614";
+    let secret_formula = r#"="SECRET_MARKER_1614""#;
+    let secret_lookup = r#"=VLOOKUP("SECRET_KEY_1614",A1:B2,2,FALSE)"#;
+    let secret_cf_expr = r#"=A1="SECRET_CF_EXPR_1614""#;
+    let secret_cf_text = "SECRET_CF_TEXT_1614";
+    let secret_pivot = "SECRET_PIVOT_1614";
+
+    let mut wb = Workbook::new_blank();
+    wb.sheets[0].name = secret_sheet.into();
+    wb.sheets[0].set(
+        0,
+        0,
+        Cell {
+            value: Value::Empty,
+            formula: Some(secret_formula.into()),
+        },
+    );
+    wb.sheets[0].set(
+        1,
+        0,
+        Cell {
+            value: Value::Empty,
+            formula: Some(secret_lookup.into()),
+        },
+    );
+    let cf_block = cf::CfBlock {
+        ranges: vec![(0, 0, 5, 5)],
+        rules: vec![
+            cf::CfRule {
+                kind: cf::CfKind::Expr {
+                    formula: secret_cf_expr.into(),
+                    dxf: 0,
+                },
+                stop: false,
+                priority: 1,
+            },
+            cf::CfRule {
+                kind: cf::CfKind::Text {
+                    contains: secret_cf_text.into(),
+                    dxf: 0,
+                },
+                stop: false,
+                priority: 2,
+            },
+        ],
+        pivot: false,
+    };
+    wb.sheets[0].cf.blocks.push(cf_block.clone());
+
+    let default_logs = [
+        format_anatomy_report("synthetic", &wb, false),
+        format_inc_recalc_formula_line((0, 0, 0), 3, 1.25, 2.5, 4, secret_formula, false),
+        format_deep_dive_slow_formula_line(0, 1, 0, 4.75, Some(12), secret_lookup, None, false),
+        format_empty_cached_formula_line(0, 0, 0, Some(secret_formula), false),
+        format_cf_block_line(0, &cf_block, false),
+        fmt_pivot_label(0, secret_pivot, 0, secret_sheet, false),
+    ]
+    .join("\n");
+
+    for secret in [
+        secret_sheet,
+        "SECRET_MARKER_1614",
+        "SECRET_KEY_1614",
+        "SECRET_CF_EXPR_1614",
+        secret_cf_text,
+        secret_pivot,
+    ] {
+        assert!(
+            !default_logs.contains(secret),
+            "default calc probe log leaked sensitive content {secret:?}:\n{default_logs}"
+        );
+    }
+    assert!(default_logs.contains("sheet#0"));
+    assert!(default_logs.contains("R1C1"));
+    assert!(default_logs.contains("R2C1"));
+    assert!(default_logs.contains("kind=text_literal"));
+    assert!(default_logs.contains("kind=lookup"));
+    assert!(default_logs.contains("len="));
+    assert!(default_logs.contains("4.75ms"));
+    assert!(default_logs.contains("kinds=[\"Expr\", \"Text\"]"));
+
+    let raw_logs = [
+        format_anatomy_report("synthetic", &wb, true),
+        format_inc_recalc_formula_line((0, 0, 0), 3, 1.25, 2.5, 4, secret_formula, true),
+        format_deep_dive_slow_formula_line(0, 1, 0, 4.75, Some(12), secret_lookup, None, true),
+        format_empty_cached_formula_line(0, 0, 0, Some(secret_formula), true),
+        format_cf_block_line(0, &cf_block, true),
+        fmt_pivot_label(0, secret_pivot, 0, secret_sheet, true),
+    ]
+    .join("\n");
+
+    for secret in [
+        secret_sheet,
+        "SECRET_MARKER_1614",
+        "SECRET_KEY_1614",
+        "SECRET_CF_EXPR_1614",
+        secret_cf_text,
+        secret_pivot,
+    ] {
+        assert!(
+            raw_logs.contains(secret),
+            "opt-in raw calc probe log should include {secret:?}:\n{raw_logs}"
+        );
     }
 }

@@ -1100,14 +1100,15 @@ fn firewalled_live_host_with_clock_skew_is_never_stolen_and_writes_fw_hint() {
     session_lock::set_dir_marked_shared(&path, true).unwrap();
     let ctx = egui::Context::default();
 
-    // 构造一个被防火墙/网段隔离拦截的活跃宿主卡片：RFC1112 保留地址 `240.0.0.1:7878`（不被本机 TUN 代理劫持且非 RST），
+    // 构造一个被防火墙/网段隔离拦截的活跃宿主卡片：使用 session_lock 测试内置的确定性超时桩地址
+    // `10.255.255.1:7878`（绝不触达本机真实网络栈或受宿主机路由/ECONNREFUSED 差异影响），
     // `.lock` 和 `.elect` 的文本 beat 比本机慢 60 秒（模拟客户端时钟快 60s -> !is_fresh），
     // 但文件 mtime 是新鲜的（刚刚写入文件系统）。
     let fw_sess = "live_fw_host_sess";
     let skewed_beat = session_lock::now_secs().saturating_sub(60);
     let started_ms = session_lock::now_ms().saturating_sub(60_000);
     let lock_body = format!(
-        "version=2\nfile=finance.xlsx\nhost=240.0.0.1:7878\nhosts=240.0.0.1:7878\nuser=防火墙宿主\nmachine=FW-HOST\npid=9999\nbeat={skewed_beat}\nsession={fw_sess}\nstarted_ms={started_ms}\nsecret=fwsecret123\npeers=2\n"
+        "version=2\nfile=finance.xlsx\nhost=10.255.255.1:7878\nhosts=10.255.255.1:7878\nuser=防火墙宿主\nmachine=FW-HOST\npid=9999\nbeat={skewed_beat}\nsession={fw_sess}\nstarted_ms={started_ms}\nsecret=fwsecret123\npeers=2\n"
     );
     let elect_body = format!(
         "machine=FW-HOST\npid=9999\nbeat={skewed_beat}\nsession={fw_sess}\n"
@@ -3975,7 +3976,7 @@ fn beat_lock_does_not_clobber_foreign_unreachable_but_fresh_and_demotes() {
     host.begin_edit(Some("333".into()));
     assert!(host.commit_edit(None));
 
-    // Write a foreign UnreachableButFresh `.lock` + matching `.elect` (RFC1112 reserved address).
+    // Write a foreign UnreachableButFresh `.lock` + matching `.elect` using the deterministic timeout stub.
     let fw_sess = "foreign_fw_host_h11";
     let beat = session_lock::now_secs();
     let started_ms = session_lock::now_ms();
@@ -3983,7 +3984,7 @@ fn beat_lock_does_not_clobber_foreign_unreachable_but_fresh_and_demotes() {
     std::fs::write(
         session_lock::lock_path(&path),
         format!(
-            "version=2\nfile=ledger.xlsx\nhost=240.0.0.1:7878\nhosts=240.0.0.1:7878\nuser=对端宿主\nmachine=FW-PEER\npid=8888\nbeat={beat}\nsession={fw_sess}\nstarted_ms={started_ms}\npeers=2\n"
+            "version=2\nfile=ledger.xlsx\nhost=10.255.255.1:7878\nhosts=10.255.255.1:7878\nuser=对端宿主\nmachine=FW-PEER\npid=8888\nbeat={beat}\nsession={fw_sess}\nstarted_ms={started_ms}\npeers=2\n"
         ),
     )
     .unwrap();
@@ -4301,7 +4302,7 @@ fn run_file_election_preflight_gates_expected_dead_on_graceful_close() {
     std::fs::write(
         session_lock::lock_path(&path),
         format!(
-            "version=2\nfile=ledger.xlsx\nhost=240.0.0.1:7878\nhosts=240.0.0.1:7878\nuser=原宿主\nmachine=HOST-A\npid=4321\nbeat={beat}\nsession={live_sess}\nstarted_ms={started_ms}\npeers=1\n"
+            "version=2\nfile=ledger.xlsx\nhost=10.255.255.1:7878\nhosts=10.255.255.1:7878\nuser=原宿主\nmachine=HOST-A\npid=4321\nbeat={beat}\nsession={live_sess}\nstarted_ms={started_ms}\npeers=1\n"
         ),
     )
     .unwrap();

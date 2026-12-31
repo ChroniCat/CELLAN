@@ -968,6 +968,46 @@ enum AutoSaveUiMode {
     Discovering,
 }
 
+/// 顶栏自动保存开关的悬停说明：严格区分后台自动写回、关闭前弹窗确认（不静默写回）与独立的自动恢复草稿设置。
+pub(crate) fn normal_autosave_toggle_tooltip(
+    shared_host: bool,
+    autosave_on: bool,
+    autorecover_on: bool,
+) -> &'static str {
+    if shared_host {
+        if autosave_on {
+            crate::i18n::pick(
+                "此共享工作簿已开启自动保存，会在后台写回原文件；关闭后需按 Ctrl+S 手动保存，关闭前如有未保存修改会先弹窗询问。",
+                "AutoSave is on for this shared workbook and writes changes back in the background. When off, press Ctrl+S to save manually; closing with unsaved changes prompts for confirmation.",
+            )
+        } else {
+            crate::i18n::pick(
+                "此共享工作簿已关闭自动保存，不会在后台或关闭时静默写回原文件；可按 Ctrl+S 手动保存，关闭前如有未保存修改会先弹窗询问。",
+                "AutoSave is off for this shared workbook and will not silently write back in the background or on close. Press Ctrl+S to save manually; closing with unsaved changes prompts for confirmation.",
+            )
+        }
+    } else {
+        match (autosave_on, autorecover_on) {
+            (true, true) => crate::i18n::pick(
+                "自动保存已开启：已保存工作簿会在后台自动写回原文件；关闭后不会自动写回，关闭有修改的工作簿时会先弹窗询问。自动恢复草稿为独立设置（当前已开启，可在「选项 → 保存与恢复」中单独关闭）。",
+                "AutoSave is on: saved workbooks write changes back in the background. When turned off, changes are not written silently and closing a modified workbook prompts for confirmation. AutoRecover drafts are configured independently (currently on in Options → Save & Recovery).",
+            ),
+            (true, false) => crate::i18n::pick(
+                "自动保存已开启：已保存工作簿会在后台自动写回原文件；关闭后不会自动写回，关闭有修改的工作簿时会先弹窗询问。独立的「自动恢复草稿」当前已关闭，不会生成异常退出恢复草稿（可在「选项 → 保存与恢复」中开启）。",
+                "AutoSave is on: saved workbooks write changes back in the background. When turned off, changes are not written silently and closing a modified workbook prompts for confirmation. Independent AutoRecover drafts are currently off, so no crash-recovery drafts are created (enable in Options → Save & Recovery).",
+            ),
+            (false, true) => crate::i18n::pick(
+                "自动保存已关闭：不会在后台或关闭时静默写回原文件，请按 Ctrl+S 手动保存；关闭有修改的工作簿时会弹出确认询问。独立的「自动恢复草稿」当前已开启，会在独立恢复区定时保留异常退出草稿。",
+                "AutoSave is off: changes are not silently written back in the background or on close (use Ctrl+S to save manually); closing a modified workbook prompts for confirmation. Independent AutoRecover drafts are currently on and save crash-recovery drafts separately.",
+            ),
+            (false, false) => crate::i18n::pick(
+                "自动保存已关闭：不会在后台或关闭时静默写回原文件，请按 Ctrl+S 手动保存；关闭有修改的工作簿时会弹出确认询问。独立的「自动恢复草稿」也已关闭，不会生成异常退出恢复草稿（可在「选项 → 保存与恢复」中单独开启）。",
+                "AutoSave is off: changes are not silently written back in the background or on close (use Ctrl+S to save manually); closing a modified workbook prompts for confirmation. Independent AutoRecover drafts are also off, so no crash-recovery drafts are created (enable separately in Options → Save & Recovery).",
+            ),
+        }
+    }
+}
+
 struct CollabStatusPillSpec {
     text: String,
     tooltip: String,
@@ -4194,7 +4234,7 @@ pub(crate) fn update_phase3_top_chrome_and_formula_bar(
                 let en = crate::i18n::is_en();
                 let narrow = full.width() < if en { 1280.0 } else { 1080.0 };
                 let delegated = host.is_delegated_collab_client();
-                let (collab_save_status, shared_host, normal_autosave_on) = {
+                let (collab_save_status, shared_host, normal_autosave_on, autorecover_on) = {
                     let r = host.ctx();
                     let status = crate::collab_session::compute_collab_save_status(
                         r.doc_uid,
@@ -4207,7 +4247,8 @@ pub(crate) fn update_phase3_top_chrome_and_formula_bar(
                     let sh = r.net.as_ref().is_some_and(|n| n.hosting)
                         && r.doc.collab.peers_list.len() > 1;
                     let on = r.tasks.shared_autosave.unwrap_or(r.app.autosave);
-                    (status, sh, on)
+                    let ar = r.app.prefs.autorecover;
+                    (status, sh, on, ar)
                 };
                 let (as_mode, as_label, label_color, pill_on, hover_tip): (
                     AutoSaveUiMode,
@@ -4389,19 +4430,12 @@ pub(crate) fn update_phase3_top_chrome_and_formula_bar(
                                 crate::i18n::pick("自动保存", "AutoSave"),
                                 ribbon_pal.text,
                                 normal_autosave_on,
-                                if shared_host {
-                                    crate::i18n::pick(
-                                        "切换这份共享工作簿的自动保存。关闭后仍可按 Ctrl+S 保存。",
-                                        "Toggle AutoSave for this shared workbook. You can still save manually with Ctrl+S.",
-                                    )
-                                    .to_string()
-                                } else {
-                                    crate::i18n::pick(
-                                        "开启后在后台自动写回原文件；同时自动在独立恢复区保留草稿，关闭修改后的工作簿会先询问。",
-                                        "Automatically saves changes in the background while keeping AutoRecover drafts.",
-                                    )
-                                    .to_string()
-                                },
+                                normal_autosave_toggle_tooltip(
+                                    shared_host,
+                                    normal_autosave_on,
+                                    autorecover_on,
+                                )
+                                .to_string(),
                             ),
                         }
                     }
