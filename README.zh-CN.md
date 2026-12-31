@@ -94,7 +94,7 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\scripts\test-performan
 
 ## 下载与使用 | Download
 
-前往 [**GitHub Releases**](https://github.com/ChroniCat/CELLAN/releases/latest) 下载最新版 **`CELLAN.exe`**（或便携压缩包），**单文件免安装，双击即可运行**。
+前往 [**GitHub Releases**](https://github.com/ChroniCat/CELLAN/releases/latest)，支持 x86-64-v3 的 Windows 10/11 电脑优先下载 **`CELLAN-windows-x86_64-v3.exe`**。运行这份签名包即可向同一局域网的兼容客户端提供更新。旧版附件名为 `CELLAN.exe`。单文件免安装，双击即可运行。
 
 - **系统要求**：Windows 10 / 11 x64（需支持 AVX2 指令集的 CPU，约 2013 年及以后主流处理器），无需安装 Office、WebView2、.NET 或 VC++ 运行库。
 - **首次运行提示**：独立开源构建未附带商业 EV 代码签名证书，首次启动时 Windows SmartScreen 可能弹出「Windows 已保护你的电脑」；核对 Release 页面附带的 SHA-256 校验值后，点击「更多信息」→「仍要运行」即可。
@@ -106,7 +106,7 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\scripts\test-performan
 ### 1. Local-First 零配置局域网协同与防篡改审计
 - **单文件一键共享 & 共享盘自动发现**：本地打开的任意表格均可一键发起局域网共享并复制邀请链接，同事在首页粘贴即可加入；也支持在共享目录内自动发现同文件协作会话，实时同步选区光标、单元格编辑、编辑租约锁、批注线程与结构变更。
 - **去中心化防篡改审计日志**：操作审计（默认关闭，按需开启，哈希链签名防篡改），逐步记录每次操作的人、时间、范围与前后值，支持在统一审计面板按成员、时间、工作表和操作类型筛选，并可展开查看涉及的单元格。
-- **内网签名自更新与 P2P 供种**：采用 ECDSA P-256 数字签名校验与尾部 `CLNUPD01` 自包含封装，支持局域网静默热更新与协同节点接力分发。
+- **签名更新** 支持公司发版服务、同网段独立接力和 GitHub 稳定版。运行签名新版的同事能提供更新，无需共享工作簿。程序会静默跳过无法访问的 GitHub，安装前校验目标平台、签名和文件摘要。详见[更新说明](packaging/README.md)。
 - **文件恢复与本地历史**：新建表和已命名文档均支持后台恢复草稿。崩溃后可从侧栏接续编辑，已保存文件可从“文件 → 信息”打开本地版本历史并导出副本。
 
 ### 2. 高兼容度原生电子表格核心（`sheetcore`）

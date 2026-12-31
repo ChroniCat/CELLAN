@@ -1424,7 +1424,7 @@ impl SystemBackdrop {
 pub const WIN11_MICA_MIN_BUILD: u32 = 22_621;
 
 #[cfg(windows)]
-fn windows_os_version() -> (u32, u32, u32) {
+pub(crate) fn windows_os_version() -> (u32, u32, u32) {
     static VER: OnceLock<(u32, u32, u32)> = OnceLock::new();
     *VER.get_or_init(|| {
         #[repr(C)]

@@ -1,14 +1,18 @@
-//! 内网零配置签名自更新引擎（HTTP 固定发版源 + 局域网实时协作无感接力 + 兼容共享目录）。
+//! 签名更新。保留原内网、共享目录和房间接力，支持独立局域网发现和 GitHub 发行包。
 //!
 //! 安全模型：
 //! - 发版端持有本机 ECDSA P-256 私钥（`%USERPROFILE%\.cellan-release\signing-key.blob`，不进仓库），
 //!   客户端内置对应公钥 [`DEFAULT_PUBKEY_HEX`]。
 //! - 每次打包生成 `manifest.txt`（含 `version / exe / size / sha256 / sig / notes`），并将签名清单作为
 //!   PE Overlay 尾部标记（`CLNUPD01`）直接附着在 `CELLAN.exe` 末尾。
-//! - 无论是从发版机 HTTP 静态源拉取，还是从「局域网实时协作」房间里版本更高的同事客户端接力拉取，
-//!   客户端在落盘替换前都必须同时通过 **ECDSA P-256 公钥验签** 与 **全文件 SHA-256 摘要校验**。
+//! - 所有来源的安装包都必须在落盘替换前通过 **ECDSA P-256 公钥验签** 与 **SHA-256 摘要校验**。
 //!   未签名的本地开发调试构建不含 `CLNUPD01` 尾部，绝不会向同事广播半成品。
 
+pub(crate) mod channels;
+mod github;
+pub(crate) mod lan;
+
+use channels::{CHANNEL_TARGET, is_channel_manifest};
 use sha2::{Digest, Sha256};
 use std::io::{BufRead, BufReader, Read, Seek, SeekFrom, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream, ToSocketAddrs};
@@ -114,6 +118,9 @@ pub struct SignedManifest {
 pub enum UpdateSource {
     /// 内网 HTTP 发版源（如 `http://192.168.x.x:48768`）
     Http { base_url: String },
+    /// Signed file offered by another running instance on this network.
+    Lan { endpoint: std::net::SocketAddrV4 },
+    GitHub,
     /// 局域网实时协作房间内持有官方签名包的成员接力供种
     CollabPeer { peer_site: u32, peer_name: String },
     /// 已配置并带有合法签名的共享盘目录
@@ -133,6 +140,8 @@ pub struct AvailableUpdate {
 impl AvailableUpdate {
     pub fn source_label(&self) -> String {
         match &self.source {
+            UpdateSource::Lan { .. } => crate::i18n::pick("局域网内的同事", "Local network peer").into(),
+            UpdateSource::GitHub => "GitHub Releases".into(),
             UpdateSource::Http { base_url } => format!("内网发版服务（{base_url}）"),
             UpdateSource::CollabPeer { peer_name, .. } => {
                 format!("局域网协作成员「{peer_name}」接力同步")
@@ -672,7 +681,8 @@ pub(crate) mod cng {
 
 /// 校验 `SignedManifest` 的 ECDSA P-256 数字签名（使用指定公钥十六进制串）
 pub fn verify_manifest_sig_with_pubkey(manifest: &SignedManifest, pubkey_hex: &str) -> bool {
-    if !is_valid_version_str(&manifest.version)
+    if !channels::compatible_manifest(manifest)
+        || !is_valid_version_str(&manifest.version)
         || !is_safe_exe_filename(&manifest.exe)
         || manifest.size == 0
         || manifest.size > MAX_EXE_BYTES
@@ -1817,8 +1827,18 @@ pub fn probe_all_sources() -> Result<Option<AvailableUpdate>, String> {
 }
 
 pub(crate) fn probe_sources_at_least(current: Option<&str>) -> Result<Option<AvailableUpdate>, String> {
+    probe_configured_sources(current, None)
+}
+
+fn probe_configured_sources(
+    current: Option<&str>,
+    avoid: Option<&UpdateSource>,
+) -> Result<Option<AvailableUpdate>, String> {
     let cached = required_manifest();
     let acceptable = |offer: &AvailableUpdate| {
+        if avoid == Some(&offer.source) && current == Some(offer.manifest.version.as_str()) {
+            return false;
+        }
         current.into_iter().chain(cached.as_ref().map(|m| m.version.as_str()))
             .all(|floor| offer.manifest.version == floor || is_newer(&offer.manifest.version, floor))
     };
@@ -1951,7 +1971,7 @@ pub(crate) fn download_for_attempt(
             avail.manifest.version, VERSION
         ));
     }
-    if !verify_manifest_sig(&avail.manifest) {
+    if !channels::valid_for_source(avail) {
         return Err("更新清单缺少有效官方签名，无法自动安装".into());
     }
     // A cancelled download may still be winding down when the next one starts.
@@ -1965,6 +1985,12 @@ pub(crate) fn download_for_attempt(
     let _ = std::fs::remove_file(&verified_path);
 
     let res: Result<Option<String>, String> = match &avail.source {
+        UpdateSource::Lan { endpoint } => lan::download(
+            *endpoint, &avail.manifest, &part_path, cancel_gen, &mut on_progress,
+        ),
+        UpdateSource::GitHub => github::download(
+            &avail.manifest, &part_path, cancel_gen, &mut on_progress,
+        ),
         UpdateSource::Http { base_url } => download_from_http(
             base_url,
             &avail.manifest,

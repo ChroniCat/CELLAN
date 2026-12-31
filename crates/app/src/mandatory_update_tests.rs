@@ -667,3 +667,59 @@ fn cancellation_and_install_admission_compete_for_the_same_attempt() {
         }
     }
 }
+
+#[test]
+fn independent_relay_real_frame_allows_later_only_on_unavailable_temporary_download() {
+    let env = TestEnv::new("relay-frame");
+    let ctx = egui::Context::default();
+    ctx.enable_accesskit();
+    let mut app = SheetApp::new_with_context(&ctx, None);
+    let kp = update::cng::TestKeyPair::generate();
+    env.sc("SC_UPDATE_PUBKEY", &kp.pubkey_hex);
+    let manifest =
+        |v| update::make_test_signed_release(&kp, v, b"MZ", "[CELLAN:windows-x86_64-v3] Test").0;
+    let relay = update::AvailableUpdate {
+        manifest: manifest("99.2"),
+        source: update::UpdateSource::Lan {
+            endpoint: std::net::SocketAddrV4::new([192, 168, 0, 7].into(), 48769),
+        },
+    };
+    assert!(app.net.is_none());
+    let (tx, rx) = std::sync::mpsc::channel();
+    app.app.update_ui.rx = Some(rx);
+    tx.send(UpdateWorkerMsg::CheckDone {
+        manual: false,
+        result: Ok(Some(relay.clone())),
+    })
+    .unwrap();
+    let _ = frame(&mut *app, &ctx, RawInput::default());
+    assert!(app.app.update_ui.required() && app.app.update_ui.dialog_open);
+    assert!(app.app.update_ui.peer_doc_uid.is_none());
+    assert!(!app.app.update_ui.downloading);
+    app.app.update_ui.downloading = true;
+    app.app.update_ui.download_attempt = Some(update::DownloadAttempt::new());
+    click(&mut *app, &ctx, tr("取消下载", "Cancel download"));
+    assert!(!app.app.update_ui.downloading && !app.app.update_ui.can_retry_later());
+    assert!(app.app.update_ui.required());
+    app.app.update_ui.fail_download("peer offline".into());
+    click(&mut *app, &ctx, tr("稍后重试", "Try later"));
+    assert!(!app.app.update_ui.required());
+    let ui = &mut app.app.update_ui;
+    assert!(ui.offer(
+        update::AvailableUpdate {
+            manifest: manifest("99.1"),
+            source: update::UpdateSource::Http {
+                base_url: "http://127.0.0.1:1".into()
+            },
+        },
+        None
+    ));
+    assert!(ui.offer(relay, None));
+    ui.downloading = true;
+    ui.download_attempt = Some(update::DownloadAttempt::new());
+    assert_eq!(ui.cancel_download(true), (None, true));
+    assert!(!ui.can_retry_later());
+    let pending = ui.available.as_ref().unwrap();
+    assert_eq!(pending.manifest.version, "99.1");
+    assert_eq!(pending.source, update::UpdateSource::PendingSource);
+}

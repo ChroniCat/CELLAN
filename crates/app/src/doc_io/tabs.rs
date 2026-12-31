@@ -471,12 +471,15 @@ pub(crate) fn spawn_update_check(
     let (tx, rx) = std::sync::mpsc::channel();
     a.update_ui.rx = Some(rx);
     let floor = a.update_ui.available.as_ref().map(|offer| offer.manifest.version.clone());
+    let avoid = a.update_ui.available.as_ref()
+        .filter(|offer| manual && a.update_ui.error.is_some()
+            && !matches!(offer.source, update::UpdateSource::PendingSource))
+        .map(|offer| offer.source.clone())
+        .or_else(|| a.update_ui.channels.failed_source(Instant::now()).cloned());
+    let public_due = a.update_ui.channels.public_due(manual, Instant::now());
     crate::bg_gate::spawn_named("cellan-doc-io-tabs", move || {
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(
-            || match floor.as_deref() {
-                Some(version) => update::probe_sources_at_least(Some(version)),
-                None => update::probe_all_sources(),
-            },
+            || update::channels::probe(floor.as_deref(), avoid.as_ref(), public_due),
         ))
         .unwrap_or_else(|_| Err("检查更新后台线程异常退出".into()));
         let _ = tx.send(UpdateWorkerMsg::CheckDone { manual, result });
@@ -513,6 +516,7 @@ pub(crate) fn start_update_install(host: &mut impl DocIoHost, ctx: &egui::Contex
     a.update_ui.checking = false;
     a.update_ui.error = None;
     a.update_ui.downloading = true;
+    a.update_ui.channels.download_failed = false;
     a.update_ui.installing = false;
     a.update_ui.progress = Some((0, avail.manifest.size.max(1)));
     a.update_ui.download_attempt = None;
@@ -905,15 +909,11 @@ pub(crate) fn update_probe<H: DocIoHost>(host: &mut H, ctx: &egui::Context) {
                     cleanup_stale_macro_temp_files();
                 });
                 a.update_ui.restore_required_update();
-                if force_probe
-                    || a.update_ui.required()
-                    || !update::candidate_http_urls().is_empty()
-                    || update::dir().is_some()
-                {
-                    Some(force_probe)
-                } else {
-                    None
+                if auto_probe && !is_headless_probe_env() {
+                    a.update_ui.channels.start(ctx);
                 }
+                // Public-only installations may have no configured HTTP URL or share.
+                Some(force_probe)
             } else {
                 *a.update_done = true;
                 None
@@ -931,6 +931,16 @@ pub(crate) fn update_probe<H: DocIoHost>(host: &mut H, ctx: &egui::Context) {
     }
     if ui.checking {
         ctx.request_repaint_after(Duration::from_millis(250));
+    }
+    if auto_probe && !ui.downloading && ui.installed_ready_version.is_none()
+        && let Some(nearby) = ui.channels.nearby()
+        && ui.available.as_ref().is_none_or(|old| {
+            update::is_newer(&nearby.manifest.version, &old.manifest.version)
+                || matches!(old.source, update::UpdateSource::PendingSource)
+        })
+        && ui.offer(nearby, None)
+    {
+        *c.status = "局域网内发现新版，请点击「立即更新」。".into();
     }
     let pending_source = ui.available.as_ref()
         .is_some_and(|a| matches!(a.source, update::UpdateSource::PendingSource));
@@ -993,20 +1003,20 @@ pub(crate) fn update_probe<H: DocIoHost>(host: &mut H, ctx: &egui::Context) {
                             && a.update_ui.offer(offer, None)
                         {
                             *c.status = "已找到可用的新版，请点击「立即更新」。".into();
-                        } else if manual || pending_source {
-                            a.update_ui.error = Some("请连接公司内网后重试，或联系管理员获取新版安装包。".into());
+                        } else if manual {
+                            a.update_ui.error = Some("暂未发现其他可用来源。请重试，或联系管理员获取新版安装包。".into());
                         }
                         continue;
                     }
                     match result {
                         Ok(None) => {
                             if manual {
-                                let msg_txt = format!("当前已是最新版本 v{}", update::VERSION);
+                                let msg_txt = format!("暂未发现比 v{} 更新的可用版本", update::VERSION);
                                 *c.status = msg_txt.clone();
                                 notice_to_push = Some(NoticeBanner {
                                     level: NoticeLevel::Info,
                                     title: msg_txt,
-                                    detail: "已核对所有内网与协作更新源，当前无需升级。".into(),
+                                    detail: "已检查可用的更新源，离线来源会在后台重试。".into(),
                                     actions: vec![],
                                     tag: Some("update_check_result"),
                                     target_doc_uid: None,

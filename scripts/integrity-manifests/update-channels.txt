@@ -1,0 +1,17 @@
+app-bin update::channels::tests::platform_marker_is_authenticated_and_legacy_is_scoped_to_configured_sources
+app-bin update::channels::tests::channels_select_newest_compatible_source_and_honor_retry_floor
+app-bin update::channels::tests::volatile_source_failure_recovers_without_unlocking_existing_mandatory_version
+app-bin update::channels::tests::silent_public_outage_does_not_change_normal_install_or_retry_schedule
+app-bin update::channels::tests::switch_source_uses_same_version_share_when_http_package_is_missing
+app-bin update::github::tests::github_stable_target_is_pinned_and_only_two_pe_bytes_are_probed
+app-bin update::github::tests::github_redirects_reject_other_origins_repos_targets_and_loops
+app-bin update::github::tests::github_probe_skips_missing_wrong_or_untrusted_releases
+app-bin update::github::tests::github_probe_checks_executable_range_size_and_magic
+app-bin update::github::tests::github_download_is_bounded_cancellable_and_uses_signed_version
+app-bin update::lan::tests::lan_loopback_beacon_probe_download_and_finalize
+app-bin update::lan::tests::lan_rejects_replays_spoofed_headers_and_unsafe_sources
+app-bin update::lan::tests::lan_stream_fails_over_only_between_identical_signed_packages
+app-bin update::lan::tests::lan_seed_handles_replacement_and_rejects_non_protocol_requests
+app-bin update::lan::tests::lan_limits_and_shutdown_release_background_resources
+app-bin mandatory_update::tests::independent_relay_real_frame_allows_later_only_on_unavailable_temporary_download
+app-bin update::channels::tests::publisher_stages_matching_platform_pair_without_modifying_signed_bytes

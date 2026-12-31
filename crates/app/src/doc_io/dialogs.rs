@@ -1520,6 +1520,7 @@ pub(crate) fn update_dialog<H: DocIoHost>(host: &mut H, ctx: &egui::Context) {
     let mut do_recheck = false;
     let mut do_cancel_download = false;
     let mut do_switch_source = false;
+    let mut do_retry_later = false;
     let en = crate::i18n::is_en();
     let tr = crate::i18n::pick;
     ui_kit::window(ctx, tr("软件更新", "Software Update"), 456.0)
@@ -1627,7 +1628,8 @@ pub(crate) fn update_dialog<H: DocIoHost>(host: &mut H, ctx: &egui::Context) {
             };
             ui_kit::state_banner(ui, ui_kit::StateKind::Info, &found_title, &detail);
 
-            if !avail.manifest.notes.is_empty() {
+            let notes = update::channels::display_notes(&avail.manifest.notes);
+            if !notes.is_empty() {
                 ui.add_space(8.0);
                 ui.label(
                     egui::RichText::new(tr("更新内容", "Release Notes"))
@@ -1650,7 +1652,7 @@ pub(crate) fn update_dialog<H: DocIoHost>(host: &mut H, ctx: &egui::Context) {
                                 ui.set_width(ui.available_width());
                                 ui.add(
                                     egui::Label::new(
-                                        egui::RichText::new(&avail.manifest.notes)
+                                        egui::RichText::new(notes)
                                             .size(12.0)
                                             .color(pal.text),
                                     )
@@ -1702,6 +1704,9 @@ pub(crate) fn update_dialog<H: DocIoHost>(host: &mut H, ctx: &egui::Context) {
                 });
             } else if !downloading {
                 ui_kit::footer(ui, |ui| {
+                    if state.can_retry_later() {
+                        do_retry_later = ui_kit::secondary_button(ui, tr("稍后重试", "Try later")).clicked();
+                    }
                     if state.error.is_some()
                         && ui_kit::secondary_button(ui, tr("重新检查更新源", "Check sources")).clicked()
                     {
@@ -1751,6 +1756,8 @@ pub(crate) fn update_dialog<H: DocIoHost>(host: &mut H, ctx: &egui::Context) {
         tabs::start_update_install(host, ctx);
     } else if do_restart {
         tabs::restart_for_update_now(host, ctx);
+    } else if do_retry_later {
+        host.io_mut().1.update_ui.retry_unreachable_source_later(std::time::Instant::now());
     } else if do_recheck {
         tabs::spawn_update_check(host, true, Some(ctx.clone()));
     } else if do_cancel_download || do_switch_source {

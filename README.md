@@ -94,7 +94,7 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\scripts\test-performan
 
 ## Download & Requirements
 
-Download the latest portable **`CELLAN.exe`** from [**GitHub Releases**](https://github.com/ChroniCat/CELLAN/releases/latest)—no installer required.
+On [**GitHub Releases**](https://github.com/ChroniCat/CELLAN/releases/latest), choose **`CELLAN-windows-x86_64-v3.exe`** for supported Windows 10/11 x64 PCs when available. This signed build can relay updates to other compatible PCs on your LAN. Older releases use `CELLAN.exe`. Run the file directly.
 
 - **System Requirements**: Windows 10 / 11 x64 (CPU with AVX2 support, ~2013 or newer). No Office, WebView2, .NET, or VC++ runtime needed.
 - **First-Launch SmartScreen Notice**: As an independent open-source build without a commercial EV code-signing certificate, Windows SmartScreen may prompt on first run. Verify the SHA-256 checksum published on the Release page, then click **More info → Run anyway**.
@@ -106,7 +106,7 @@ Download the latest portable **`CELLAN.exe`** from [**GitHub Releases**](https:/
 ### 1. Local-First Zero-Config LAN Collaboration & Tamper-Evident Audit
 - **One-Click LAN Share & Shared-Folder Auto-Discovery**: Share any open local workbook over LAN with a copyable invite link (teammates paste it on the Home page to join), or automatically discover collaborative sessions for workbooks opened from SMB/NAS shared directories. Real-time sync covers peer selection cursors, cell edits, cell-level edit leases, threaded comments, and structural changes.
 - **Decentralized Tamper-Evident Audit Log**: Optional hash-chained edit audit logging (off by default, enabled per workbook) records who did what, when, on which range, and the before/after values inside the workbook. The unified audit panel filters by member, time, sheet, and action, and expands each step to the cells it touched.
-- **Signed Intranet Self-Update & P2P Seeding**: ECDSA P-256 signature verification and self-contained `CLNUPD01` trailer packaging enable silent LAN updates and peer-to-peer relay seeding between collaborating clients.
+- **Signed updates** use an internal server, independent local network relays and platform-specific GitHub releases. Peers can share a signed build without opening a workbook or joining a room. If GitHub is unavailable, background checks skip it quietly. See [packaging](packaging/README.md).
 - **Crash Recovery & Local Version History**: Automatic background recovery drafts for both untitled and saved workbooks, plus local version history under **File → Info** with copy export.
 
 ### 2. High-Compatibility Native Spreadsheet Engine (`sheetcore`)

@@ -1519,6 +1519,7 @@ enum UpdateWorkerMsg {
 
 #[derive(Default)]
 pub(crate) struct UpdateUiState {
+    channels: update::channels::Channels,
     rx: Option<std::sync::mpsc::Receiver<UpdateWorkerMsg>>,
     download_attempt: Option<update::DownloadAttempt>,
     checking: bool,

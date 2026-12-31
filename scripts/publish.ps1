@@ -96,6 +96,32 @@ function Normalize-Notes([string]$Raw) {
     return $sb.ToString().Trim()
 }
 
+# The v1 signature authenticates the notes, not the attachment name. Reserve
+# the first token for the build target while retaining old-client verification.
+function Get-ChannelNotes([string]$Target, [string]$Body) {
+    $bodyText = Normalize-Notes $Body
+    $text = Normalize-Notes "[CELLAN:$Target] $bodyText"
+    if ($text.Substring(1).Contains('[CELLAN:')) {
+        throw 'Release notes must not contain a second CELLAN target marker.'
+    }
+    return $text
+}
+
+# Only aliases change. Never edit the signed manifest or repackage the EXE.
+function Export-ChannelAssets([string]$Package, [string]$Destination, [string]$Target) {
+    $null = New-Item -ItemType Directory -Path $Destination -Force
+    $stem = "CELLAN-$Target"
+    foreach ($name in 'CELLAN.exe', 'manifest.txt') {
+        $src = Join-Path $Package $name
+        $asset = if ($name -eq 'CELLAN.exe') { "$stem.exe" } else { "$stem.manifest.txt" }
+        $dst = Join-Path $Destination $asset
+        Copy-Item -LiteralPath $src -Destination $dst -Force
+        if ((Get-CellanFileSha256 $src) -cne (Get-CellanFileSha256 $dst)) {
+            throw "Release asset mismatch: $asset"
+        }
+    }
+}
+
 $repoRoot = Split-Path -Parent $PSScriptRoot
 Set-Location $repoRoot
 
@@ -553,7 +579,8 @@ if ($SkipAdmission -and -not $NoSkipLabel) {
     # Signed together with the notes, so colleagues see that this build did not pass admission.
     $Notes = "【未过准入：$SkipReason】`n$Notes"
 }
-$cleanNotes = Normalize-Notes $Notes
+$channelTarget = "windows-x86_64-v3"
+$cleanNotes = Get-ChannelNotes $channelTarget $Notes
 $canonical = "CELLAN-RELEASE-V1`nversion=$shortVer`nsize=$size`nsha256=$shaHex`nnotes=$cleanNotes`n"
 $canonicalBytes = $utf8NoBom.GetBytes($canonical)
 $sigBytes = $ec.SignData($canonicalBytes)
@@ -604,6 +631,9 @@ if (Test-Path $manualPath) {
     Copy-Item $manualPath (Join-Path $distDir (Split-Path -Leaf $manualPath)) -Force
 }
 
+$githubDir = Join-Path $repoRoot "dist\github\v$shortVer"
+Export-ChannelAssets $distDir $githubDir $channelTarget
+Write-Host "[assets] Signed GitHub pair staged at $githubDir (local files only)."
 Write-Host "[sign] Signed CELLAN.exe ($('{0:N1}' -f ($size / 1MB)) MB, SHA256=$($shaHex.Substring(0, 12))...)" -ForegroundColor Green
 
 # 6. Publish to local silent HTTP server & auto-start on login

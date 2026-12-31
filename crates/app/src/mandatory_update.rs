@@ -27,20 +27,36 @@ impl UpdateUiState {
         {
             return false;
         }
+        if !update::channels::valid_for_source(&offer) {
+            return false;
+        }
+        let version = &offer.manifest.version;
+        if let Some(floor) = &self.channels.durable
+            && update::is_newer(&floor.version, version)
+        {
+            return false;
+        }
+        // Keep the signed corporate requirement separate from the displayed
+        // download. A higher peer version must not raise the persisted floor,
+        // even when the two announcements arrive in the opposite order.
+        if !update::channels::temporary(&offer.source)
+            && self.channels.durable.as_ref().is_none_or(|old| update::is_newer(version, &old.version))
+        {
+            update::remember_required_manifest(&offer.manifest);
+            self.channels.durable = Some(offer.manifest.clone());
+        }
         if let Some(current) = &self.available {
-            let same = current.manifest.version == offer.manifest.version;
-            let prefer_server = (doc.is_none() && self.peer_doc_uid.is_some())
+            let same = current.manifest.version == *version;
+            let prefer_server = update::channels::preferable(&offer, current)
+                || (doc.is_none() && self.peer_doc_uid.is_some())
                 || matches!(current.source, update::UpdateSource::PendingSource);
-            if !update::is_newer(&offer.manifest.version, &current.manifest.version)
+            if !update::is_newer(version, &current.manifest.version)
                 && !(same && (prefer_server || self.error.is_some()))
             {
                 return false;
             }
         }
-        if !update::verify_manifest_sig(&offer.manifest) {
-            return false;
-        }
-        update::remember_required_manifest(&offer.manifest);
+        self.channels.download_failed = false;
         self.available = Some(offer);
         self.peer_doc_uid = doc;
         self.installing = false;
@@ -53,11 +69,30 @@ impl UpdateUiState {
         if !self.required()
             && let Some(manifest) = update::required_manifest()
         {
+            self.channels.durable = Some(manifest.clone());
             self.available = Some(update::AvailableUpdate {
                 manifest,
                 source: update::UpdateSource::PendingSource,
             });
             self.dialog_open = true;
+        }
+    }
+
+    pub(crate) fn can_retry_later(&self) -> bool {
+        self.channels.durable.is_none() && self.channels.download_failed
+            && self.error.is_some() && !self.downloading && !self.installing
+            && !self.checking && self.installed_ready_version.is_none()
+            && self.available.as_ref().is_some_and(|a| update::channels::temporary(&a.source))
+    }
+
+    pub(crate) fn retry_unreachable_source_later(&mut self, now: Instant) {
+        if self.can_retry_later() {
+            self.channels.mute_until_retry(now);
+            self.next_check = Some(now + Duration::from_secs(300));
+            self.available = None;
+            self.dialog_open = false;
+            self.error = None;
+            self.peer_doc_uid = None;
         }
     }
 
@@ -95,7 +130,7 @@ impl UpdateUiState {
             && self.download_attempt.as_ref().is_none_or(update::DownloadAttempt::pending)
     }
 
-    /// Cancels an active download (either P2P or HTTP/SharedDir) so the user is never trapped
+    /// Cancels a room transfer or an independent download so the user is never trapped
     /// waiting for a 60s timeout (H18). Returns `(cancelled_peer_attempt, was_http_or_shared)`.
     pub(crate) fn cancel_download(
         &mut self,
@@ -118,6 +153,10 @@ impl UpdateUiState {
         self.progress = None;
         self.rx = None;
         self.checking = false;
+        self.channels.download_failed = false;
+        if switch_source {
+            self.restore_durable_source();
+        }
         self.error = Some(if switch_source {
             "已取消当前下载，正在检查其他更新源…".into()
         } else {
@@ -127,6 +166,23 @@ impl UpdateUiState {
         (cancelled_peer, was_http_or_shared)
     }
 
+    fn restore_durable_source(&mut self) {
+        if let Some(current) = &self.available
+            && update::channels::temporary(&current.source)
+        {
+            let now = Instant::now();
+            self.channels.last_failed = Some((current.source.clone(), now));
+            if let Some(floor) = &self.channels.durable {
+                self.available = Some(update::AvailableUpdate {
+                    manifest: floor.clone(),
+                    source: update::UpdateSource::PendingSource,
+                });
+                self.peer_doc_uid = None;
+                self.next_check = Some(now);
+            }
+        }
+    }
+
     pub(crate) fn fail_download(&mut self, error: String) {
         self.download_attempt = None;
         self.downloading = false;
@@ -134,6 +190,8 @@ impl UpdateUiState {
         self.peer_transfer = None;
         self.peer_transfer_started = None;
         self.progress = None;
+        self.channels.download_failed = true;
+        self.restore_durable_source();
         self.error = Some(error);
         self.dialog_open = self.required();
     }
