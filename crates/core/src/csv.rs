@@ -2,7 +2,7 @@
 //!
 //! 支持：逗号/制表符/分号自动判别、双引号包裹、字段内换行、`""` 转义。
 
-/// 自动识别会尝试的分隔符。导出的字段含其中任何一个都加引号，否则自己导出的文件会被认错。
+/// 自动识别会尝试的分隔符。用其中之一导出时，含任何一个的字段都加引号，否则自己导出的文件会被认错。
 const SNIFF_DELIMS: [char; 3] = [',', '\t', ';'];
 
 /// 按引号外的分隔符统计逻辑记录。限制样本大小，避免预览时扫描整份文件。
@@ -1533,8 +1533,12 @@ fn write_encoded_csv(
     let newline = encode_chunk("\n", encoding, &mut scratch).into_owned();
     let empty_field = encode_chunk("\"\"", encoding, &mut scratch).into_owned();
     let single_column = max_c == 0;
+    // 竖线等分隔符本来就要手动选，多加引号帮不上识别，只会让简单切分的接收方读到引号。
+    // 单列文件里没有分隔符，读取时总是自动识别。
+    let sniffed = single_column || SNIFF_DELIMS.contains(&delim);
+    let candidates = SNIFF_DELIMS.into_iter().filter(|_| sniffed);
     let mut quoted_ascii = [false; 256];
-    for ch in ['"', '\r', '\n', delim].into_iter().chain(SNIFF_DELIMS).filter(char::is_ascii) {
+    for ch in ['"', '\r', '\n', delim].into_iter().chain(candidates).filter(char::is_ascii) {
         quoted_ascii[ch as usize] = true;
     }
     let mut delim_utf8 = [0; 4];

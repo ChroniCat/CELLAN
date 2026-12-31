@@ -57,15 +57,17 @@ fn exported_text_files_reimport_with_the_same_rows_columns_and_text() {
             (Encoding::Utf16Be, false),
             (Encoding::Gb18030, false),
         ] {
-            for delim in [',', ';', '\t'] {
+            for delim in [',', ';', '\t', '|'] {
                 let context = format!("{name} {encoding:?} bom={bom} delim={delim:?}");
                 let bytes = export(&wb, delim, encoding, bom);
 
                 // 导入向导：识别分隔符，扫描摘要，再写入工作表。
                 let (text, _, bad) = decode_cow(&bytes, Some(encoding));
                 assert!(!bad, "{context}");
-                let sniffed = sniff(&text);
                 let columns = rows[0].len();
+                // 自动识别不认竖线，多列文件由用户在向导里选。单列文件里没有分隔符，照样自动识别。
+                let manual = delim == '|' && columns > 1;
+                let sniffed = if manual { delim } else { sniff(&text) };
                 if columns > 1 {
                     assert_eq!(sniffed, delim, "{context}");
                 }
@@ -82,7 +84,7 @@ fn exported_text_files_reimport_with_the_same_rows_columns_and_text() {
                 assert_same(&target.sheets[0], rows, false, &context);
 
                 // 两表核对、批量转换和合并表格直接读文件，识别错了也没有预览可改。
-                for ext in ["csv", "tsv"].into_iter().filter(|ext| *ext == "csv" || delim == '\t') {
+                for ext in ["csv", "tsv"].into_iter().filter(|ext| !manual && (*ext == "csv" || delim == '\t')) {
                     let path = dir.path().join(format!("export.{ext}"));
                     std::fs::write(&path, &bytes).unwrap();
                     let loaded = crate::other_book::load(&path, &|| false, &|_, _| None).unwrap();
@@ -99,7 +101,14 @@ fn exports_quote_only_lone_blank_records_and_fields_holding_a_candidate_delimite
     assert_eq!(text(&[&["甲"], &[""], &[" "], &["乙"]], ','), "甲\n\"\"\n\" \"\n乙\n");
     // 多列的空行已由分隔符占位，普通字段保持不加引号。
     assert_eq!(text(&[&["甲", "a b"], &["", ""], &["", " "]], ','), "甲,a b\n,\n, \n");
-    assert_eq!(text(&[&["a;b", "c\td"], &["e,f", "g|h"]], '|'), "\"a;b\"|\"c\td\"\n\"e,f\"|\"g|h\"\n");
+    assert_eq!(text(&[&["a;b", "c\td"], &["e,f", "g|h"]], ','), "\"a;b\",\"c\td\"\n\"e,f\",g|h\n");
+    // 竖线不参与自动识别，只给确实需要的字段加引号，金额保持原样。
+    assert_eq!(
+        text(&[&["张三", "1,234.50"], &["a;b", "c\td"], &["g|h", "\"i\""], &["", "j\nk"]], '|'),
+        "张三|1,234.50\na;b|c\td\n\"g|h\"|\"\"\"i\"\"\"\n|\"j\nk\"\n"
+    );
+    // 单列文件与选了哪种分隔符无关，读取时都靠自动识别。
+    assert_eq!(text(&[&["甲;乙"], &[""], &["1,234.50"]], '|'), "\"甲;乙\"\n\"\"\n\"1,234.50\"\n");
 
     // 只有格式的单元格和完全没有内容的行一样，都要占住一行。
     let mut wb = Workbook::new_blank();
