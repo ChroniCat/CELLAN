@@ -16,7 +16,7 @@
     <a href="https://github.com/ChroniCat/CELLAN/releases/latest"><strong>⬇ Download Latest Windows Single-EXE (GitHub Releases)</strong></a>
   </p>
   <p>
-    <sub><strong>~9 MiB RSS</strong> for 1M numeric cells &nbsp;·&nbsp; <strong>29 ms</strong> 100k-formula recalc &nbsp;·&nbsp; <strong>9.1 ms</strong> P95 LAN sync</sub>
+    <sub><strong>~8.9 MiB RSS</strong> for 1M numeric cells &nbsp;·&nbsp; <strong>29 ms</strong> 100k-formula recalc &nbsp;·&nbsp; <strong>9.7 ms</strong> P95 LAN sync</sub>
   </p>
 </div>
 
@@ -55,14 +55,14 @@ All numbers below are reproducible from this repository on the same Windows mach
 
 ### Core Engine & Multi-Workbook LAN Sync
 
-From the automated release admission scorecard ([`scripts/test-performance.ps1`](scripts/test-performance.ps1), `lto=off/codegen-32`, `glow` backend):
+From the `v2.19` automated release admission scorecard ([`scripts/test-performance.ps1`](scripts/test-performance.ps1), `lto=off/codegen-32`, `glow` backend):
 
 | Workload | Result | Suite Entry |
 | --- | --- | --- |
-| 1,000,000 numeric cells (`100k × 10`) in columnar sparse store | **8.3 MiB** payload / **+9 MiB** RSS (**34 ms** fill) | `cell_memory_1m_num` |
-| 200,000 × 10 `.xlsx` (1.81M cells, 10k formulas) streaming I/O | **47 ms** load · **57 ms** fresh save | `xlsx_open_save_delta_200k_x10` |
+| 1,000,000 numeric cells (`100k × 10`) in columnar sparse store | **8.3 MiB** payload / **+8.9 MiB** RSS (**32 ms** fill) | `cell_memory_1m_num` |
+| 200,000 × 10 `.xlsx` (1.81M cells, 10k formulas) streaming I/O | **56 ms** load · **55 ms** fresh save | `xlsx_open_save_delta_200k_x10` |
 | 100,000 mixed formulas full dependency recalc | **12 ms** dep-graph + **29 ms** recalc | `recalc_full_100k_mixed` |
-| 2 peers × 3 shared 250k-row workbooks (750k rows, 60s live edit) | **1.5 ms** frame P95 · **9.1 ms** sync P95 · **97 MiB** peak RSS | `shared.*` |
+| 2 peers × 3 shared 250k-row workbooks (750k rows, 60s live edit) | **1.9 ms** frame P95 · **9.7 ms** sync P95 · **103 MiB** peak RSS | `shared.*` |
 
 <details>
 <summary>Reproduce locally</summary>
