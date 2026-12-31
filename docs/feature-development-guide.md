@@ -67,6 +67,7 @@
 |---|---|
 | 迷你图（插入 → 迷你图、编辑迷你图） | 「数据范围」可跨表，「位置范围」限原表且最多 4096 格。两个输入框共用地址拾取，完成仅回填所选字段，取消保留原输入。批量编辑时新拾取的位置行列数须与数据匹配，过期来源不得写入。确认沿用 `spark_commit` 与 `commit_peer_eq_meta`，见[整窗回归](../crates/app/src/command_target_tests/sheet_link_picker.rs) |
 | 跨表取数（数据 → 跨表取数） | 选定目标起点，点「拾取」后可切换工作表、点选单格或拖选一个连续区域。拾取最多 50 万格，沿用密集矩形的安全上限。Enter 或「完成拾取」回填含表名的地址，Esc 或「取消」保留手输草稿，两者都返回原表并恢复完整选区。点「确定」才经 `start_sheet_link` 建立可刷新来源。来源被替换、目标失效或写入被拒时不增加历史。见[整窗回归](../crates/app/src/command_target_tests/sheet_link_picker.rs) |
+| [对话框及图表设计的区域拾取](dialog-range-picking.md) | 拾取只改当前字段，取消保留草稿，结束时恢复原表与选区。图表设计的源区域由「应用」确认，单系列引用沿用即时编辑和撤销。切换工作簿须丢弃未完成的拾取和预览。见[整窗回归](../crates/app/src/command_target_tests/sheet_link_picker/fields.rs)与[图表回归](../crates/app/src/chart_ui/range_picker_tests.rs) |
 | 文本转为大写或小写 | 普通文本按 Unicode 转换。保留富文本、源字符数据、公式和数值。字符扩展超过 32,767 个 UTF-16 码元时整批拒绝 |
 | 选中数值乘以或除以 | 只处理数值常量。日期和百分比也是数值，按底层数值换算。除零、非有限参数或结果溢出时不提交任何格 |
 | 设置小数位和千分位 | 支持 0 到 15 位小数和可选千分位。设置普通数字显示格式会替换原日期、百分比等数字格式，原值和其他样式保持不变 |
@@ -265,7 +266,7 @@ powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File .\script
 | 确认、取消、删除 | `footer_ok_cancel`、`footer_split`、`primary_button`、`secondary_button`、`danger_button` | 模态框仅一个默认确认动作。删除、还原、工具栏操作不要接管默认回车。 |
 | 紧凑操作、选项、链接 | `compact_button`、`compact_primary_button`、`compact_toggle_button`、`small_action`、`action_chip`、`dialog_chip`、`selectable_item`、`link_button` | 用 `ui.add_enabled_ui` 表达禁用。关闭和清空按钮复用 `close_icon_button`，翻页使用 `nav_button`，状态标签使用 `StatusBadge`。 |
 | 输入、搜索、口令 | `text_input`、`password_input`、`singleline_edit_with_id`、`multiline_edit_with_id`、`EditField` | 定制尺寸或富文本仍走同一编辑器。保持焦点 ID 稳定。用 `text_edit_enter_submitted` 确认，查找方向用 `search_enter_backwards`。输入法或剪贴菜单占用键盘时，外层不能误提交或关闭。 |
-| 地址输入与确认拾取 | [`ui_kit::range_input`](../crates/app/src/ui_kit/range_input.rs)、[`begin_dialog_range_pick` / `update_dialog_range_pick`](../crates/app/src/cell_edit.rs) | 弹窗记住当前字段，拾取期间解除自身模态，并在 `DialogsState::picking_dialog_range` 登记。字段负责校验目标、生成地址预览或报错。[拾取状态](../crates/app/src/app_dialogs/range_picker.rs)跟随弹窗释放。仅在 `Accepted` 时改写该字段，提交仍由原命令负责。 |
+| 地址输入与确认拾取 | [`ui_kit::pick_input`、`pick_sheet_input`、`pick_button`](../crates/app/src/ui_kit/range_input.rs) | 按[字段表](dialog-range-picking.md)登记地址形状和工作表范围。已有专用草稿的跨表取数、迷你图使用 `range_input`。三者共用[拾取条、网格交互与选区恢复](../crates/app/src/cell_edit.rs)。业务窗口保留原提交入口和权限校验。 |
 | 预览与固定页脚 | `body_above_footer`、`body_height_above_footer`、`preview_column_width` | 按可用高度预留标准页脚。用滚动区内部的剩余宽度计算列宽，使纵向滚动条占用的宽度只扣一次。保留窄屏下必要的滚动。 |
 | 菜单、下拉、筛选 | `popup_frame`、`popup_item`、`combo_box`、`combo_box_custom`、`combo_option_row`、`filter_list_box` | 普通单选和复选沿用全局主题下的 egui 控件。定制行复用 `check_row`、`checklist_row` 或 `paint_tristate_check`。 |
 | 对话框多列列表 | `list_table`、`list_above`、`list_table_height` | 表头固定，表头与各行共用列宽，只绘制可见行。外层窗口设 `.scrollable(false)`，列表下方的表单和按钮放进 `list_above`。 |

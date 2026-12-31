@@ -78,6 +78,10 @@ impl SparkDlg {
         self.picking.is_some()
     }
 
+    pub(super) fn active_pick(&self) -> Option<(&SheetEditTarget, &DialogRangePick)> {
+        Some((self.origin.as_ref()?, self.picking.as_ref()?))
+    }
+
     fn location_rect(&self, own: &str) -> Result<crate::grid::CellRect, String> {
         let txt = self.location.trim();
         if txt.is_empty() {

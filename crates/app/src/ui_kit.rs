@@ -15,7 +15,11 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 
 mod range_input;
-pub(crate) use range_input::{RangePickAction, range_input, range_pick_bar};
+pub(crate) use range_input::{
+    RangePickAction, finish_pick_frame, pick_button, pick_input, pick_requested, pick_returning, picked_sheet,
+    pick_sheet_input, range_input, range_pick_bar, return_pick,
+};
+pub(crate) use crate::app_dialogs::range_picker::PickField;
 mod slider;
 pub(crate) use slider::{slider_edit_finished, vector_zoom_slider, VectorSlider};
 mod checkmark;
@@ -7850,22 +7854,18 @@ impl SidePanelCard {
                         }
                         card_resp.inner
                     };
-                    // 仅在打开瞬间的 120ms 入场动效期间对视觉子层施加轻微位移与透明淡入，
-                    // 外层 SidePanel 几何框保持严格锁定，确保零宽度漂移。
-                    if slide_x.abs() > 0.01 || panel_alpha < 0.999 {
-                        let slot = ui.available_rect_before_wrap();
-                        ui.advance_cursor_after_rect(slot);
-                        let mut anim_ui = ui.new_child(
-                            egui::UiBuilder::new()
-                                .max_rect(slot.translate(Vec2::new(slide_x, 0.0)))
-                                .layout(egui::Layout::top_down(egui::Align::Min)),
-                        );
-                        anim_ui.set_clip_rect(panel_clip);
-                        anim_ui.multiply_opacity(panel_alpha);
-                        paint_card(&mut anim_ui)
-                    } else {
-                        paint_card(ui)
-                    }
+                    // 入场结束时也保留同一层级，避免控件 ID 改变，丢失刚恢复的
+                    // 文本焦点或在动画期间按下、动画结束后松开的点击。
+                    let slot = ui.available_rect_before_wrap();
+                    ui.advance_cursor_after_rect(slot);
+                    let mut card_ui = ui.new_child(
+                        egui::UiBuilder::new()
+                            .max_rect(slot.translate(Vec2::new(slide_x, 0.0)))
+                            .layout(egui::Layout::top_down(egui::Align::Min)),
+                    );
+                    card_ui.set_clip_rect(panel_clip);
+                    card_ui.multiply_opacity(panel_alpha);
+                    paint_card(&mut card_ui)
                 } else {
                     let mut avail = ui.available_rect_before_wrap();
                     workspace_panels::switcher(ui, layout, &mut avail);

@@ -1187,15 +1187,15 @@ pub(crate) fn dv_dialog<H: CellSheetHost>(host: &mut H, egui_ctx: &egui::Context
                                     }
                                     DvKind::List => {
                                         ui.push_id("dv_list_src", |ui| {
-                                            dv_text(
-                                                ui,
-                                                tr("来源", "Source"),
-                                                &mut draft.f1,
-                                                tr(
-                                                    "甲,乙,丙 或 $A$1:$A$5",
-                                                    "Yes,No,Maybe or $A$1:$A$5",
-                                                ),
-                                            );
+                                            let label = tr("来源", "Source");
+                                            ui_kit::field(ui, label, |ui| {
+                                                let edit = ui_kit::pick_input(
+                                                    ui, &mut draft.f1, ui.available_width(),
+                                                    tr("甲,乙,丙 或 $A$1:$A$5", "Yes,No,Maybe or $A$1:$A$5"),
+                                                    ui_kit::PickField::ValidationList,
+                                                );
+                                                let _ = ui.ctx().accesskit_node_builder(edit.id, |node| node.set_label(label));
+                                            });
                                         });
                                         ui.horizontal_wrapped(|ui| {
                                             ui.checkbox(
@@ -3157,12 +3157,11 @@ pub(crate) fn hyperlink_dialog<H: CellSheetHost>(host: &mut H, egui_ctx: &egui::
                 let label_width = if en { 96.0 } else { 64.0 };
                 ui_kit::field_with_label_width(ui, tr("地址", "Address"), label_width, |ui| {
                     let w = ui.available_width();
-                    let r = ui_kit::singleline_edit(ui, &mut url, |te| {
-                        te.desired_width(w).hint_text(tr(
-                            "https://... 或 #Sheet2!A1 或 #A10",
-                            "https://... or #Sheet2!A1 or #A10",
-                        ))
-                    });
+                    let r = ui_kit::pick_input(
+                        ui, &mut url, w,
+                        tr("https://... 或 #Sheet2!A1", "https://... or #Sheet2!A1"),
+                        ui_kit::PickField::Hyperlink,
+                    );
                     if ui_kit::text_edit_enter_submitted(ui, &r) {
                         apply = true;
                     }

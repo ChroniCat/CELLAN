@@ -3,9 +3,17 @@
 use crate::*;
 use crate::selection_edit::SelectionEdit;
 use crate::sheet_edit_target::SheetEditTarget;
+use crate::ui_kit::PickField;
 
 fn dlg_field(ui: &mut egui::Ui, label: &str, add: impl FnOnce(&mut egui::Ui)) {
     ui_kit::field_with_label_width(ui, label, if crate::i18n::is_en() { 112.0 } else { 64.0 }, add);
+}
+
+fn append_consolidation_source(sources: &mut String, entry: &str) {
+    if !sources.trim().is_empty() && !sources.ends_with('\n') {
+        sources.push('\n');
+    }
+    sources.push_str(entry);
 }
 
 fn selection_edit_title(edit: SelectionEdit) -> &'static str {
@@ -597,13 +605,14 @@ impl SheetApp {
                     ui.spacing_mut().item_spacing.y = 6.0;
                     ui_kit::dialog_section_title(ui, tr("预测参数", "Forecast Settings"));
                     dlg_field(ui, tr("数据区域", "Data Range"), |ui| {
-                        let w = ui.available_width();
-                        let r = ui_kit::singleline_edit(ui, &mut d.range, |te| {
-                            te.desired_width(w).hint_text(tr(
+                        let r = ui_kit::pick_input(
+                            ui, &mut d.range, ui.available_width(),
+                            tr(
                                 "A1:B13（时间列+数值列）或 A1:A13",
                                 "A1:B13 (Timeline + Values) or A1:A13",
-                            ))
-                        });
+                            ),
+                            PickField::Forecast,
+                        );
                         ui_kit::autofocus(ui, &r);
                     });
                     dlg_field(ui, tr("预测期数", "Forecast Periods"), |ui| {
@@ -686,15 +695,15 @@ impl SheetApp {
                     ui.spacing_mut().item_spacing.y = 6.0;
                     ui_kit::dialog_section_title(ui, tr("汇总范围与字段", "Range & Fields"));
                     dlg_field(ui, tr("区域", "Range"), |ui| {
-                        let w = ui.available_width();
-                        let r = ui_kit::singleline_edit(ui, &mut d.range, |te| {
-                            te.desired_width(w)
-                                .hint_text(tr("A1:C20（含表头）", "A1:C20 (with headers)"))
-                        });
+                        let r = ui_kit::pick_input(
+                            ui, &mut d.range, ui.available_width(),
+                            tr("A1:C20（含表头）", "A1:C20 (with headers)"),
+                            PickField::SubtotalRange,
+                        );
                         ui_kit::autofocus(ui, &r);
                     });
                     dlg_field(ui, tr("分组列", "Group Column"), |ui| {
-                        let _ = ui_kit::singleline_input(ui, &mut d.key_col, 80.0, "A");
+                        let _ = ui_kit::pick_input(ui, &mut d.key_col, 132.0, "A", PickField::SubtotalGroup);
                     });
                     dlg_field(ui, tr("汇总方式", "Use Function"), |ui| {
                         ui_kit::combo_box_custom(ui, "sub_fn", sub_fn_label(d.funcs), 132.0, |ui, close| {
@@ -713,7 +722,9 @@ impl SheetApp {
                         });
                     });
                     dlg_field(ui, tr("汇总列", "Subtotal Columns"), |ui| {
-                        let _ = ui_kit::singleline_input(ui, &mut d.value_cols, 160.0, "B,C");
+                        let _ = ui_kit::pick_input(
+                            ui, &mut d.value_cols, ui.available_width(), "B,C", PickField::SubtotalColumns,
+                        );
                     });
                 });
                 ui_kit::dialog_card_frame(pal).show(ui, |ui| {
@@ -822,47 +833,22 @@ impl SheetApp {
                     ui.spacing_mut().item_spacing.y = 6.0;
                     ui_kit::dialog_section_title(ui, tr("填充区域与列", "Range & Columns"));
                     dlg_field(ui, tr("区域", "Range"), |ui| {
-                        let r = ui_kit::singleline_input(ui, &mut d.range, ui.available_width(), "A1:C20");
+                        let r = ui_kit::pick_input(
+                            ui, &mut d.range, ui.available_width(), "A1:C20", PickField::FlashRange,
+                        );
                         ok |= ui_kit::text_edit_enter_submitted(ui, &r);
                         ui_kit::autofocus(ui, &r);
                     });
-                    let avail_w = ui.available_width();
-                    let gap = ui.spacing().item_spacing.x;
-                    let lead_w = if en { 112.0_f32 } else { 64.0_f32 };
-                    let mid_lbl_w = if en { 128.0_f32 } else { 88.0_f32 };
-                    let col_input_w = ((avail_w - lead_w - mid_lbl_w - gap * 5.0 - 16.0) / 3.0)
-                        .clamp(40.0, 62.0);
-                    ui.horizontal(|ui| {
-                        ui.allocate_ui_with_layout(
-                            egui::vec2(lead_w, 22.0),
-                            egui::Layout::right_to_left(egui::Align::Center),
-                            |ui| {
-                                ui.label(
-                                    egui::RichText::new(tr("源列", "Source Col"))
-                                        .size(12.0)
-                                        .color(pal.text_weak),
-                                );
-                            },
-                        );
-                        let response = ui_kit::singleline_input(ui, &mut d.src_col, col_input_w, "");
-                        ok |= ui_kit::text_edit_enter_submitted(ui, &response);
-                        ui.add_space(4.0);
-                        ui.label(
-                            egui::RichText::new(tr("目标列", "Target Col"))
-                                .size(12.0)
-                                .color(pal.text_weak),
-                        );
-                        let response = ui_kit::singleline_input(ui, &mut d.dst_col, col_input_w, "");
-                        ok |= ui_kit::text_edit_enter_submitted(ui, &response);
-                        ui.add_space(4.0);
-                        ui.label(
-                            egui::RichText::new(tr("辅助列", "Aux Col"))
-                                .size(12.0)
-                                .color(pal.text_weak),
-                        );
-                        let response = ui_kit::singleline_input(ui, &mut d.aux_col, col_input_w, tr("可空", "Optional"));
-                        ok |= ui_kit::text_edit_enter_submitted(ui, &response);
-                    });
+                    for (label, text, hint, field) in [
+                        (tr("源列", "Source Col"), &mut d.src_col, "", PickField::FlashSource),
+                        (tr("目标列", "Target Col"), &mut d.dst_col, "", PickField::FlashTarget),
+                        (tr("辅助列", "Aux Col"), &mut d.aux_col, tr("可空", "Optional"), PickField::FlashHelper),
+                    ] {
+                        dlg_field(ui, label, |ui| {
+                            let r = ui_kit::pick_input(ui, text, ui.available_width(), hint, field);
+                            ok |= ui_kit::text_edit_enter_submitted(ui, &r);
+                        });
+                    }
                 });
                 if !d.msg.is_empty() {
                     ui_kit::state_banner(ui, ui_kit::StateKind::Error, &d.msg, "");
@@ -942,10 +928,7 @@ impl SheetApp {
         if let Some((_, rx)) = &d.ext_load {
             match rx.try_recv() {
                 Ok(Ok(entry)) => {
-                    if !d.sources.trim().is_empty() && !d.sources.ends_with('\n') {
-                        d.sources.push('\n');
-                    }
-                    d.sources.push_str(&entry);
+                    append_consolidation_source(&mut d.sources, &entry);
                     d.msg.clear();
                     d.ext_load = None;
                 }
@@ -1000,8 +983,8 @@ impl SheetApp {
                     ui.horizontal(|ui| {
                         ui.label(
                             egui::RichText::new(tr(
-                                "引用位置（每行一个，支持外部工作簿）",
-                                "References (one per line; external workbooks supported)",
+                                "引用位置（每行一个）",
+                                "References (one per line)",
                             ))
                             .size(ui_kit::T_SMALL)
                             .color(pal.text_weak),
@@ -1022,6 +1005,13 @@ impl SheetApp {
                                         &["xlsx", "xlsm", "xls", "xlsb"],
                                     )
                                     .pick_file();
+                            }
+                            let picked = ui.add_enabled_ui(!busy, |ui| {
+                                ui_kit::pick_button(ui, PickField::Consolidate)
+                            });
+                            if let Some(entry) = picked.inner {
+                                append_consolidation_source(&mut d.sources, &entry);
+                                d.msg.clear();
                             }
                         });
                     });
@@ -1195,29 +1185,26 @@ impl SheetApp {
                     ui_kit::dialog_section_title(ui, tr("区域设置", "Ranges"));
                     if searching { ui.disable(); }
                     dlg_field(ui, tr("列表区域", "List Range"), |ui| {
-                        let w = ui.available_width();
-                        let r = ui_kit::singleline_edit(ui, &mut d.list_range, |te| {
-                            te.desired_width(w)
-                                .hint_text(tr("如 A1:D20（含表头）", "e.g. A1:D20 (with headers)"))
-                        });
+                        let r = ui_kit::pick_input(
+                            ui, &mut d.list_range, ui.available_width(),
+                            tr("如 A1:D20（含表头）", "e.g. A1:D20 (with headers)"),
+                            PickField::AdvancedList,
+                        );
                         ui_kit::autofocus(ui, &r);
                     });
                     dlg_field(ui, tr("条件区域", "Criteria Range"), |ui| {
-                        let w = ui.available_width();
-                        let _ = ui_kit::singleline_edit(ui, &mut d.criteria_range, |te| {
-                            te.desired_width(w).hint_text(tr(
-                                "可留空（仅去重）或填如 F1:G3（同行AND，多行OR）",
-                                "Optional (unique only) or e.g. F1:G3 (same row = AND, rows = OR)",
-                            ))
-                        });
+                        let _ = ui_kit::pick_input(
+                            ui, &mut d.criteria_range, ui.available_width(),
+                            tr("如 F1:G3，仅去重时可留空", "e.g. F1:G3, blank for unique records only"),
+                            PickField::AdvancedCriteria,
+                        );
                     });
                     if !d.in_place {
                         dlg_field(ui, tr("复制到", "Copy To"), |ui| {
-                            let _ = ui_kit::singleline_input(
-                                ui,
-                                &mut d.copy_to,
-                                140.0,
+                            let _ = ui_kit::pick_input(
+                                ui, &mut d.copy_to, ui.available_width(),
                                 tr("目标起点，如 I1", "Top-left cell, e.g. I1"),
+                                PickField::AdvancedCopy,
                             );
                         });
                     }
@@ -4713,6 +4700,99 @@ mod selection_edit_ui_tests {
                 && g.wb.styles.get(sh.style_of(1, 8)).bold
         });
     }
+}
+
+#[cfg(test)]
+#[test]
+fn data_dialog_pick_replies_only_update_the_requested_draft_field() {
+    let _env = crate::test_env::TestEnv::new("data_dialog_pick_replies");
+    let ctx = egui::Context::default();
+    let mut app = SheetApp::new_with_context(&ctx, None);
+    app.workspace.show_start = false;
+    app.workspace.has_open_workbook = true;
+    app.sel = (4, 2);
+    app.sel_end = (1, 2);
+    let snapshot = |app: &SheetApp| {
+        (app.undo.depth(), app.wb.dirty, app.wb.sheets.len(), app.sheet_idx, app.sel, app.sel_end, app.sel_rects())
+    };
+    let before = snapshot(&app);
+    let reply = |app: &mut SheetApp, show: fn(&mut SheetApp, &egui::Context), field: PickField, text: Option<&str>| {
+        let _ = ctx.run(Default::default(), |ctx| show(app, ctx));
+        let value = text.map(|v| (v.to_owned(), SheetEditTarget::current(app, app.sel)));
+        ui_kit::return_pick(&ctx, field, value);
+        let _ = ctx.run(Default::default(), |ctx| show(app, ctx));
+        assert!(ui_kit::finish_pick_frame(&ctx).is_none());
+        assert_eq!(snapshot(app), before, "{field:?}");
+    };
+
+    app.open_adv_filter_dialog();
+    app.dialogs.data.adv_filter_dlg.as_mut().unwrap().in_place = false;
+    reply(&mut app, SheetApp::adv_filter_dialog, PickField::AdvancedList, Some("A1:C7"));
+    reply(&mut app, SheetApp::adv_filter_dialog, PickField::AdvancedCriteria, Some("F1:G2"));
+    reply(&mut app, SheetApp::adv_filter_dialog, PickField::AdvancedCopy, Some("J1"));
+    reply(&mut app, SheetApp::adv_filter_dialog, PickField::AdvancedCriteria, None);
+    let d = app.dialogs.data.adv_filter_dlg.take().unwrap();
+    assert_eq!((d.list_range.as_str(), d.criteria_range.as_str(), d.copy_to.as_str()), ("A1:C7", "F1:G2", "J1"));
+    assert!(app.dialogs.data.adv_filter_job.is_none());
+
+    app.ribbon_action("Consolidate", &ctx);
+    app.dialogs.data.cs_dlg.as_mut().unwrap().sources = "Jan!A1:C7".into();
+    reply(&mut app, SheetApp::consolidate_dialog, PickField::Consolidate, Some("Feb!A1:C7"));
+    reply(&mut app, SheetApp::consolidate_dialog, PickField::Consolidate, None);
+    assert_eq!(app.dialogs.data.cs_dlg.take().unwrap().sources, "Jan!A1:C7\nFeb!A1:C7");
+
+    app.open_data_dlg(1);
+    reply(&mut app, SheetApp::data_dialog, PickField::SplitDestination, Some("H4"));
+    assert_eq!(app.dialogs.data.data_dlg.take().unwrap().destination, "H4");
+    app.ribbon_action("ForecastSheet", &ctx);
+    reply(&mut app, SheetApp::forecast_dialog, PickField::Forecast, Some("C3:D9"));
+    assert_eq!(app.dialogs.data.fc_dlg.take().unwrap().range, "C3:D9");
+
+    app.ribbon_action("Subtotal", &ctx);
+    reply(&mut app, SheetApp::subtotal_dialog, PickField::SubtotalRange, Some("D1:F8"));
+    reply(&mut app, SheetApp::subtotal_dialog, PickField::SubtotalGroup, Some("D"));
+    reply(&mut app, SheetApp::subtotal_dialog, PickField::SubtotalColumns, Some("E,F"));
+    let d = app.dialogs.data.st_dlg.take().unwrap();
+    assert_eq!((d.range.as_str(), d.key_col.as_str(), d.value_cols.as_str()), ("D1:F8", "D", "E,F"));
+
+    app.dialogs.data.ff_dlg = Some(FlashDlg {
+        target: SheetEditTarget::current(&app, app.sel),
+        selection: app.sel_rects(),
+        range: "A1:B5".into(),
+        src_col: "A".into(),
+        dst_col: "B".into(),
+        aux_col: String::new(),
+        msg: String::new(),
+    });
+    reply(&mut app, SheetApp::flashfill_dialog, PickField::FlashRange, Some("C2:E9"));
+    reply(&mut app, SheetApp::flashfill_dialog, PickField::FlashSource, Some("C"));
+    reply(&mut app, SheetApp::flashfill_dialog, PickField::FlashTarget, Some("E"));
+    reply(&mut app, SheetApp::flashfill_dialog, PickField::FlashHelper, Some("D"));
+    let d = app.dialogs.data.ff_dlg.take().unwrap();
+    assert_eq!(
+        (d.range.as_str(), d.src_col.as_str(), d.dst_col.as_str(), d.aux_col.as_str()),
+        ("C2:E9", "C", "E", "D"),
+    );
+}
+
+#[cfg(test)]
+#[test]
+fn consolidate_range_pick_appends_one_line_without_replacing_external_sources() {
+    let _env = crate::test_env::TestEnv::new("consolidate_range_pick");
+    let external = r"'C:\samples\[before.xlsx]Jan'!A1:B3";
+    let picked = "'O''Brien 明细'!C1:D4";
+    for ending in ["", "\n", "\r\n"] {
+        let mut sources = format!("{external}{ending}");
+        append_consolidation_source(&mut sources, picked);
+        assert_eq!(sources.lines().collect::<Vec<_>>(), [external, picked]);
+        let local = sheetcore::consolidate::parse_source_ref(sources.lines().nth(1).unwrap()).unwrap();
+        assert!(local.file.is_none());
+        assert_eq!(local.sheet.as_deref(), Some("O'Brien 明细"));
+        assert_eq!(local.range, "C1:D4");
+    }
+    let mut empty = String::new();
+    append_consolidation_source(&mut empty, picked);
+    assert_eq!(empty, picked);
 }
 
 #[cfg(test)]

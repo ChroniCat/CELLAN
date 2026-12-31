@@ -35,6 +35,7 @@ struct Window {
     app: Box<SheetApp>,
     ctx: egui::Context,
     time: f64,
+    viewport: egui::Vec2,
 }
 
 impl Window {
@@ -51,7 +52,7 @@ impl Window {
         app.app.prefs.backup_enabled = false;
         app.app.prefs.local_history = false;
         app.app.prefs.name_onboarded = true;
-        Self { app, ctx, time: 0.0 }
+        Self { app, ctx, time: 0.0, viewport: egui::vec2(1900.0, 980.0) }
     }
 
     fn frame(&mut self, events: Vec<Event>) -> egui::FullOutput {
@@ -66,7 +67,7 @@ impl Window {
         self.time += 0.04;
         let input = egui::RawInput {
             events, modifiers, dropped_files, time: Some(self.time),
-            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, egui::vec2(1900.0, 980.0))),
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, self.viewport)),
             ..Default::default()
         };
         let mut frame = eframe::Frame::_new_kittest();

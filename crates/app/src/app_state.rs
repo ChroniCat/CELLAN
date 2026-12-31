@@ -1281,8 +1281,8 @@ pub(crate) struct ChromeState {
     pub(crate) keytips: bool,
     pub(crate) keytip_tab: Option<usize>,
     pub(crate) keytip_prefix: String,
-    /// Keep auto-repeat with the original KeyTip until that key is released.
-    pub(crate) held_keytips: Vec<egui::Key>,
+    /// Keep repeats with the KeyTip or picker that consumed the key.
+    pub(crate) held_command_keys: Vec<egui::Key>,
     pub(crate) alt_down: bool,
     pub(crate) alt_chord_used: bool,
     pub(crate) file_menu_open: bool,
@@ -1652,6 +1652,7 @@ pub(crate) struct CollabChartAppDialogsState {
 
 /// 8. 全部对话框状态集合（10 子域，合计 157 字段）。
 pub(crate) struct DialogsState {
+    pub(crate) field_pick: Option<Box<crate::app_dialogs::range_picker::FieldPick>>,
     pub(crate) format: FormatDialogState,
     pub(crate) page_setup: PageSetupDialogState,
     pub(crate) note: NoteDialogState,
@@ -1668,13 +1669,14 @@ impl DialogsState {
     /// Keep the input guards independent of which address field owns the pick.
     /// The owning dialog also controls its own modal flag and document lifetime.
     pub(crate) fn picking_dialog_range(&self) -> bool {
-        self.formula.picking_sheet_link()
+        self.field_pick.is_some() || self.formula.picking_sheet_link()
             || self.cell_sheet.spark_dlg.as_deref().is_some_and(SparkDlg::picking)
     }
 
     /// 切换文档标签时关闭全部单文档绑定对话框，杜绝跨标签静默误写。
     /// `preserve_edit == true`（跨工作簿公式/函数向导拾取）时保留 `formula.fn_wizard`。
     pub(crate) fn close_doc_bound_on_switch(&mut self, preserve_edit: bool) {
+        self.field_pick = None;
         self.note.note_edit = None;
         self.note.note_edit_sheet = 0;
         self.note.note_focus_requested = false;

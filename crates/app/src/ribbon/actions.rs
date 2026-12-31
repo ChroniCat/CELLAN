@@ -923,6 +923,9 @@ impl SheetApp {
                 | "CurrencyStyle" | "PercentStyle" | "CommaStyle" | "IncreaseDecimal"
                 | "DecreaseDecimal" | "FilterAdvanced" | "PrintAreaSet" | "PrintAreaClear"
                 | "SparkLine" | "SparkColumn" | "SparkWinLoss" | "SparkEdit"
+                | "GoalSeek" | "DataTable" | "ScenarioManager" | "NameManager"
+                | "Subtotal" | "ForecastSheet" | "Consolidate" | "TextToColumns"
+                | "CascadeDropdownWizard" | "DataValidation" | "Hyperlink"
                 | "PageBreakInsert" | "PageBreakRemove" | "PageBreakResetAll"))
             && !self.finish_edit_for_selection_command()
         {

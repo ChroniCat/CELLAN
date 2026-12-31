@@ -2,6 +2,8 @@ use super::*;
 use crate::i18n::pick as tr;
 use sheetcore::external::Kind;
 
+mod fields;
+
 const SALES: &str = "Q1 O'Brien";
 
 #[cfg(test)]
@@ -239,6 +241,7 @@ fn protection_and_document_change_never_retarget_a_pending_pick() {
     assert!(w.app.wb.sources.is_empty() && w.app.app.csv_job.is_none());
     w.app.switch_tab(0);
     assert_eq!(old, w.app.doc_uid);
+    assert_eq!((w.app.sheet_idx, w.app.sel), (0, (3, 4)));
     untouched(&w);
 }
 

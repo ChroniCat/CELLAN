@@ -291,7 +291,7 @@ pub(crate) fn compute_base_dialog_modal(
         || dialogs.data.image_viewer.is_some()
         || (dialogs.formula.fn_wizard.is_some() && editor.wiz_pick.is_none())
         || dialogs.cell_sheet.goto_dlg.is_some()
-        || dialogs.data.ff_dlg.is_some()
+        || (dialogs.data.ff_dlg.is_some() && dialogs.field_pick.is_none())
         || pivot_ui.field_settings.is_some()
         || pivot_ui.options_pivot_id.is_some()
         || pivot_ui.group_dialog.is_some()
@@ -751,9 +751,9 @@ pub(crate) fn run_frame(
         sanitize_dangling_accesskit_focus(ctx);
         return;
     }
-    if !host.ctx().chrome.held_keytips.is_empty() {
-        ctx.input_mut(|i| crate::key_dispatch::filter_keytip_repeats(
-            i, &mut host.ctx_mut().chrome.held_keytips, 0,
+    if !host.ctx().chrome.held_command_keys.is_empty() {
+        ctx.input_mut(|i| crate::key_dispatch::filter_command_repeats(
+            i, &mut host.ctx_mut().chrome.held_command_keys, 0,
         ));
     }
     let mut tail = prepare_edit_input(host, ctx);

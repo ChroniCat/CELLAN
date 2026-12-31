@@ -2,7 +2,7 @@
 
 use super::*;
 
-use crate::app_dialogs::range_picker::{DialogRangePick, RangePickOutcome};
+use crate::app_dialogs::range_picker::{DialogRangePick, FieldPick, Owner, PickField, PickStep, RangePickOutcome, Scope, Shape};
 use crate::sheet_edit_target::SheetEditTarget;
 use crate::workbook_views::{DraftSource, WindowReturn};
 
@@ -164,8 +164,197 @@ struct LinkRegistration {
 }
 
 impl SheetApp {
+    fn field_owner_open(&self, owner: Owner) -> bool {
+        match owner {
+            Owner::Wizard => self.chart_studio.wizard.is_some(),
+            Owner::Studio => true,
+            Owner::Dv => self.dialogs.data.dv_edit.is_some(),
+            Owner::Cascade => self.dialogs.data.cascade_dv_wizard.is_some(),
+            Owner::Advanced => self.dialogs.data.adv_filter_dlg.is_some(),
+            Owner::Consolidate => self.dialogs.data.cs_dlg.is_some(),
+            Owner::Split => self.dialogs.data.data_dlg.is_some(),
+            Owner::Forecast => self.dialogs.data.fc_dlg.is_some(),
+            Owner::Subtotal => self.dialogs.data.st_dlg.is_some(),
+            Owner::Flash => self.dialogs.data.ff_dlg.is_some(),
+            Owner::Goal => self.dialogs.what_if.goal_dlg,
+            Owner::Table => self.dialogs.what_if.dtable_dlg,
+            Owner::Scenario => self.dialogs.what_if.scen_dlg,
+            Owner::Solver => self.dialogs.what_if.solver.is_some(),
+            Owner::Names => self.dialogs.formula.name_mgr,
+            Owner::Hyperlink => self.dialogs.cell_sheet.hyper_dlg.is_some(),
+            Owner::Manage => self.dialogs.data.wps_data_dialog.is_some(),
+        }
+    }
+
+    // A parent which has lost its original coordinate system must never
+    // reappear over the temporary source sheet and submit to that sheet.
+    fn invalidate_field_pick(&mut self, owner: Owner) {
+        match owner {
+            Owner::Wizard => self.chart_studio.wizard = None,
+            Owner::Studio => {},
+            Owner::Dv => self.dialogs.data.dv_edit = None,
+            Owner::Cascade => self.dialogs.data.cascade_dv_wizard = None,
+            Owner::Advanced => self.dialogs.data.adv_filter_dlg = None,
+            Owner::Consolidate => self.dialogs.data.cs_dlg = None,
+            Owner::Split => self.dialogs.data.data_dlg = None,
+            Owner::Forecast => self.dialogs.data.fc_dlg = None,
+            Owner::Subtotal => self.dialogs.data.st_dlg = None,
+            Owner::Flash => self.dialogs.data.ff_dlg = None,
+            Owner::Goal => self.dialogs.what_if.goal_dlg = false,
+            Owner::Table => self.dialogs.what_if.dtable_dlg = false,
+            Owner::Scenario => self.dialogs.what_if.scen_dlg = false,
+            Owner::Solver => self.dialogs.what_if.solver = None,
+            Owner::Names => self.dialogs.formula.name_mgr = false,
+            Owner::Hyperlink => self.dialogs.cell_sheet.hyper_dlg = None,
+            Owner::Manage => self.dialogs.data.wps_data_dialog = None,
+        }
+        self.chrome.dialog_modal = true;
+        self.clear_grid_press();
+        self.set_status_warn(i18n::pick(
+            "原工作表已改变，请重新打开窗口", "The original sheet changed. Reopen the dialog.",
+        ));
+    }
+
+    pub(crate) fn start_field_pick(&mut self, ctx: &egui::Context, field: PickField) {
+        let owner = field.spec().0;
+        if self.dialogs.picking_dialog_range() || !self.field_owner_open(owner)
+            || !self.finish_edit_for_selection_command()
+        {
+            return;
+        }
+        let origin = SheetEditTarget::current(self, self.sel);
+        let chart = if owner == Owner::Studio {
+            let Some(state) = self.pause_chart_pick() else { return };
+            Some(state)
+        } else {
+            None
+        };
+        self.dialogs.field_pick = Some(Box::new(FieldPick {
+            field, origin, chart, step: PickStep::Selecting(self.begin_dialog_range_pick()),
+        }));
+        if owner == Owner::Cascade && let Some(draft) = &self.dialogs.data.cascade_dv_wizard {
+            let sheet = match field {
+                PickField::CascadeSource => draft.source_sheet,
+                PickField::CascadeGroup => draft.source_l23_sheet,
+                PickField::CascadeHelper => draft.helper_area_sheet,
+                _ => draft.target_sheet,
+            };
+            self.switch_sheet_view(sheet);
+        }
+        self.clear_grid_press();
+        ctx.request_repaint();
+    }
+
+    fn field_pick_preview(
+        &self, field: PickField, origin: &SheetEditTarget, chart: Option<&crate::chart_ui::ChartPickState>,
+    ) -> Result<String, &'static str> {
+        let tr = i18n::pick;
+        let (_, shape, scope, _) = field.spec();
+        if scope == Scope::Origin && self.sheet_idx != origin.sheet {
+            return Err(tr("请返回原工作表选择", "Select on the original sheet"));
+        }
+        let blocked = tr("工作表保护禁止选取该区域", "Selection blocked by sheet protection");
+        if shape == Shape::Areas {
+            let rects = self.sel_rects();
+            if rects.iter().any(|&(r,c,b,d)| self.rect_sel_blocked((r,c), (b,d))) {
+                return Err(blocked);
+            }
+            return field.format_areas(&rects);
+        }
+        if !self.doc.view.extra_sel.is_empty() {
+            return Err(tr("请选择一个连续区域", "Select one continuous range"));
+        }
+        let rect = self.expand_single_merge_rect(self.sel_rect());
+        if self.rect_sel_blocked((rect.0, rect.1), (rect.2, rect.3)) {
+            return Err(blocked);
+        }
+        if matches!(field, PickField::ChartWizard | PickField::ChartSource) {
+            self.chart_pick_valid(field, rect, chart)?;
+        }
+        let sheet = self.wb.sheet(self.sheet_idx);
+        let local = if field == PickField::ValidationList {
+            self.dialogs.data.dv_edit_meta.target.map_or(self.sheet_idx == origin.sheet,
+                |(id, _)| id == sheet.identity)
+        } else {
+            self.sheet_idx == origin.sheet
+        };
+        field.format_rect(rect, &sheet.name, local)
+    }
+
+    /// Leave one frame between consuming Enter/Esc and drawing the parent
+    /// so neither keystroke can also submit or close the parent.
+    pub(crate) fn update_field_pick(&mut self, ctx: &egui::Context) {
+        let Some(mut session) = self.dialogs.field_pick.take() else { return };
+        let field = session.field;
+        let owner = field.spec().0;
+        if !session.origin.valid(self) || self.wb.sheet(session.origin.sheet).hidden {
+            self.invalidate_field_pick(owner);
+            return;
+        }
+        let open = self.field_owner_open(owner);
+        match session.step {
+            PickStep::Selecting(pick) => {
+                let preview = self.field_pick_preview(field, &session.origin, session.chart.as_ref());
+                session.step = match self.update_dialog_range_pick(
+                    ctx, pick, &session.origin, field.title(), field.hint(), preview,
+                ) {
+                    RangePickOutcome::Pending(pick) if open => PickStep::Selecting(pick),
+                    RangePickOutcome::Accepted { address, source } => {
+                        let name = self.wb.sheet(source.sheet).name.clone();
+                        PickStep::Returning(Some((address, source, name)))
+                    }
+                    RangePickOutcome::Cancelled => PickStep::Returning(None),
+                    RangePickOutcome::Invalidated | RangePickOutcome::Pending(_) => {
+                        self.invalidate_field_pick(owner);
+                        return;
+                    }
+                };
+                self.dialogs.field_pick = Some(session);
+            }
+            PickStep::Returning(value) => {
+                if !session.origin.is_current(self) || !open {
+                    self.invalidate_field_pick(owner);
+                    return;
+                }
+                if let Some(chart) = session.chart && !self.resume_chart_pick(chart) {
+                    return;
+                }
+                let value = value.and_then(|(address, source, name)| {
+                    if source.valid(self) && !self.wb.sheet(source.sheet).hidden
+                        && self.wb.sheet(source.sheet).name == name
+                    {
+                        Some((address, source))
+                    } else {
+                        self.set_status_warn(i18n::pick("来源表已改变，请重新拾取", "Source changed. Pick again."));
+                        None
+                    }
+                });
+                ui_kit::return_pick(ctx, field, value);
+                ctx.request_repaint();
+            }
+        }
+    }
+
     pub(crate) fn begin_dialog_range_pick(&self) -> DialogRangePick {
         DialogRangePick::new(GridSelection::capture(self))
+    }
+
+    /// A tab switch can discard a pick before its next UI frame. Restore the
+    /// old view before it is parked, but never move a replacement workbook.
+    pub(crate) fn restore_pick_before_doc_switch(&mut self) {
+        let active = self.dialogs.field_pick.as_ref().and_then(|session| match &session.step {
+            PickStep::Selecting(pick) => Some((&session.origin, pick)),
+            PickStep::Returning(_) => None,
+        }).or_else(|| {
+            let (origin, draft) = self.dialogs.formula.link_dlg.as_ref()?;
+            Some((origin, draft.picking.as_ref()?))
+        }).or_else(|| self.dialogs.cell_sheet.spark_dlg.as_ref()?.active_pick());
+        if let Some((origin, pick)) = active && self.editing.is_none() && origin.valid(self) {
+            let original = pick.original.clone();
+            if self.switch_sheet_view(origin.sheet) {
+                self.restore_grid_selection(original);
+            }
+        }
     }
 
     /// Omit the sheet qualifier only on the field's own sheet. A link always needs it.
@@ -239,6 +428,16 @@ impl SheetApp {
             _ => return RangePickOutcome::Pending(pick),
         };
 
+        // Holding Enter/Esc through the return frame must not submit or close
+        // the parent. The same repeat filter also guards ribbon KeyTips.
+        let key = if matches!(outcome, RangePickOutcome::Cancelled) {
+            egui::Key::Escape
+        } else {
+            egui::Key::Enter
+        };
+        if ctx.input(|i| i.key_down(key)) && !self.chrome.held_command_keys.contains(&key) {
+            self.chrome.held_command_keys.push(key);
+        }
         self.chrome.dialog_modal = true;
         self.clear_grid_press();
         if !self.switch_sheet_view(origin.sheet) || !origin.is_current(self) {

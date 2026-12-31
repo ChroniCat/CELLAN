@@ -1279,12 +1279,8 @@ impl ManagePanel {
             }
             RenameKind::FromCell => {
                 ui_kit::field(ui, pick("单元格", "Cell Ref"), |ui| {
-                    let _ = ui_kit::text_input_sized(
-                        ui,
-                        Some(ui.make_persistent_id("manage_cell_ref")),
-                        &mut self.cell_ref,
-                        "A1",
-                        egui::vec2(96.0, 26.0),
+                    ui_kit::pick_input(
+                        ui, &mut self.cell_ref, 152.0, "A1", ui_kit::PickField::RenameCell,
                     );
                 });
                 ui.add(
