@@ -735,10 +735,10 @@ impl PayslipPanel {
         }
         let running = self.job.is_some();
         let mut event = PayslipEvent::None;
-        let chrome_h = 190.0_f32
+        let status_h = if running { 34.0_f32 } else { 26.0_f32 }
             + if self.finished.is_some() { 96.0_f32 } else { 0.0_f32 }
             + if !self.error.is_empty() { 84.0_f32 } else { 0.0_f32 };
-        let body_max_h = (ui.ctx().screen_rect().height() - chrome_h).clamp(160.0_f32, 560.0_f32);
+        let body_max_h = (ui_kit::body_height_above_footer(ui) - status_h).max(1.0);
 
         ui_kit::style_list_scrollbar(ui);
         egui::ScrollArea::vertical()

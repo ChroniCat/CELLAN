@@ -250,9 +250,8 @@ impl DiagonalHeaderPanel {
         .open(&mut open)
         .show(ctx, |ui| {
             ui.spacing_mut().item_spacing.y = 8.0_f32;
-            let chrome_h = 176.0_f32 + if self.error.is_empty() { 0.0_f32 } else { 72.0_f32 };
-            let body_max_h =
-                (ui.ctx().screen_rect().height() - chrome_h).clamp(150.0_f32, 540.0_f32);
+            let banner_h = if self.error.is_empty() { 0.0_f32 } else { 72.0_f32 };
+            let body_max_h = (ui_kit::body_height_above_footer(ui) - banner_h).max(1.0);
 
             ui_kit::style_list_scrollbar(ui);
             egui::ScrollArea::vertical()

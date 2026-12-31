@@ -35,6 +35,7 @@ struct Window {
     app: Box<SheetApp>,
     ctx: egui::Context,
     time: f64,
+    viewport: egui::Vec2,
 }
 
 impl Window {
@@ -51,18 +52,22 @@ impl Window {
         app.app.prefs.backup_enabled = false;
         app.app.prefs.local_history = false;
         app.app.prefs.name_onboarded = true;
-        Self { app, ctx, time: 0.0 }
+        Self { app, ctx, time: 0.0, viewport: egui::vec2(1900.0, 980.0) }
     }
 
     fn frame(&mut self, events: Vec<Event>) -> egui::FullOutput {
-        self.time += 0.04;
         let modifiers = events.iter().find_map(|event| match event {
-            Event::Key { modifiers, .. } => Some(*modifiers),
+            Event::Key { modifiers, .. } | Event::PointerButton { modifiers, .. } => Some(*modifiers),
             _ => None,
         }).unwrap_or_default();
+        self.frame_with_files(events, modifiers, vec![])
+    }
+
+    fn frame_with_files(&mut self, events: Vec<Event>, modifiers: Modifiers, dropped_files: Vec<egui::DroppedFile>) -> egui::FullOutput {
+        self.time += 0.04;
         let input = egui::RawInput {
-            events, modifiers, time: Some(self.time),
-            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, egui::vec2(1900.0, 980.0))),
+            events, modifiers, dropped_files, time: Some(self.time),
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, self.viewport)),
             ..Default::default()
         };
         let mut frame = eframe::Frame::_new_kittest();
@@ -101,6 +106,11 @@ impl Window {
     }
 
     fn click_label(&mut self, label: &str) {
+        let pos = self.label_position(label);
+        self.click(pos, PointerButton::Primary);
+    }
+
+    fn label_position(&mut self, label: &str) -> Pos2 {
         fn rendered(shape: &Shape, label: &str) -> Option<Pos2> {
             match shape {
                 Shape::Text(t) if t.galley.text() == label => {
@@ -112,7 +122,7 @@ impl Window {
         }
         self.settle();
         let out = self.frame(vec![]);
-        let pos = out.platform_output.accesskit_update.as_ref().and_then(|tree| {
+        out.platform_output.accesskit_update.as_ref().and_then(|tree| {
             tree.nodes.iter().find_map(|(_, node)| {
                 if node.label() != Some(label) {
                     return None;
@@ -121,8 +131,7 @@ impl Window {
                 Some(egui::pos2((b.x0 + b.x1) as f32 * 0.5, (b.y0 + b.y1) as f32 * 0.5))
             })
         }).or_else(|| out.shapes.iter().find_map(|s| rendered(&s.shape, label)))
-            .unwrap_or_else(|| panic!("missing control: {label}"));
-        self.click(pos, PointerButton::Primary);
+            .unwrap_or_else(|| panic!("missing control: {label}"))
     }
 
     fn ctrl_s_and_reopen(&mut self, path: &Path) -> Workbook {
@@ -142,6 +151,45 @@ impl Window {
         }
         xlsx::load(path).unwrap()
     }
+}
+
+#[test]
+fn dialog_layout_tracks_viewport_across_languages() {
+    use crate::i18n::{self, AppLang};
+    let env = TestEnv::new("dialog-layout-viewport");
+    let saved_lang = i18n::current_lang();
+    for lang in [AppLang::ZhCn, AppLang::EnUs] {
+        for (action, salt) in [
+            ("OpenOptions", "cellan_options_dialog"),
+            ("OpenBackupCenter", "cellan_backup_center_dialog"),
+            ("BatchInsertCellImages", "batch_cell_image_tools"),
+            ("ExportSelectionImage", "image_export_dialog"),
+            ("A11yChecker", "a11y_checker"),
+        ] {
+            let mut w = Window::new(&env);
+            crate::install_fonts(&w.ctx);
+            w.app.app.prefs.lang = lang as u8;
+            i18n::set_current_lang(lang);
+            w.app.wb.sheet_mut(0).set(0, 0, number(42.0));
+            w.frame(vec![]);
+            w.app.ribbon_action(action, &w.ctx);
+            let area = egui::Id::new(("dlgwin_id", salt)).with("area");
+            for (width, height) in [(1366.0, 768.0), (680.0, 480.0), (506.0, 280.0), (1600.0, 1000.0)] {
+                w.viewport = egui::vec2(width, height);
+                w.settle();
+                w.frame(vec![]);
+                let screen = Rect::from_min_size(Pos2::ZERO, w.viewport);
+                let r = w.ctx.memory(|m| m.area_rect(area))
+                    .unwrap_or_else(|| panic!("{action} {lang:?} did not open"));
+                assert!(screen.contains_rect(r), "{action} {lang:?} {screen:?} {r:?}");
+                if action != "A11yChecker" {
+                    assert!((r.center() - screen.center()).length() < 5.0,
+                        "{action} {lang:?} {screen:?} {r:?}");
+                }
+            }
+        }
+    }
+    i18n::set_current_lang(saved_lang);
 }
 
 fn validate(sheet: &mut Sheet, cell: (u32, u32), warning: bool) {
@@ -3764,3 +3812,6 @@ mod m5p2d_shape_drag;
 
 #[cfg(test)]
 mod m5p2d_trace_popup;
+
+#[cfg(test)]
+mod sheet_link_picker;

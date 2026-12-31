@@ -811,6 +811,63 @@ impl SheetApp {
         }
     }
 
+    pub(crate) fn link_dialog(&mut self, ctx: &egui::Context) {
+        use super::range_picker::RangePickOutcome;
+        use crate::small_dialogs::what_if_formula::{draw_link_dialog, LinkDialogOutcome};
+
+        let Some((target, mut draft)) = self.dialogs.formula.link_dlg.take() else { return };
+        if !target.valid(self) || self.wb.sheet(target.sheet).hidden {
+            self.chrome.dialog_modal = true;
+            self.clear_grid_press();
+            self.set_status_warn(i18n::pick("目标工作表已改变，请重新取数", "Destination changed. Start again."));
+            return;
+        }
+        if let Some(pick) = draft.picking.take() {
+            // The importer generates a formula even for empty cells.
+            let preview = self.dialog_range_preview(None, Some((
+                sheetcore::undo::MAX_DENSE_RECT_KEYS as u64,
+                i18n::pick("拾取区域最多 50 万格", "Select up to 500,000 cells"),
+            )));
+            match self.update_dialog_range_pick(
+                ctx, pick, &target,
+                i18n::pick("拾取来源区域", "Select Source Range"),
+                i18n::pick(
+                    "可切换工作表，拖选后按 Enter 确认，按 Esc 取消。",
+                    "Switch sheets and drag to select. Enter to accept, Esc to cancel.",
+                ),
+                preview,
+            ) {
+                RangePickOutcome::Pending(pick) => draft.picking = Some(pick),
+                RangePickOutcome::Accepted { address, source } => {
+                    draft.text = address;
+                    draft.picked_source = Some(source);
+                }
+                RangePickOutcome::Cancelled => {}
+                RangePickOutcome::Invalidated => return,
+            }
+        } else {
+            match draw_link_dialog(ctx, &mut draft) {
+                LinkDialogOutcome::Pick => {
+                    draft.picking = Some(self.begin_dialog_range_pick());
+                    ctx.request_repaint();
+                }
+                LinkDialogOutcome::Apply => {
+                    if let Some(source) = &draft.picked_source
+                        && !self.picked_range_valid(source, &draft.text)
+                    {
+                        self.set_status_warn(i18n::pick("来源表已改变，请重新拾取", "Source changed. Select the range again."));
+                    } else {
+                        self.start_sheet_link(&draft.text, target);
+                        return;
+                    }
+                }
+                LinkDialogOutcome::Close => return,
+                LinkDialogOutcome::KeepOpen => {}
+            }
+        }
+        self.dialogs.formula.link_dlg = Some((target, draft));
+    }
+
     /// 外部链接：看看有哪些、缓存多少格、需不需要更新、打开源工作簿或断开链接
     pub(crate) fn xlink_dialog(&mut self, ctx: &egui::Context) {
         if !self.dialogs.formula.xlink_dlg {

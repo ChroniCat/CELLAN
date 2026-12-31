@@ -5,8 +5,9 @@
 //! - 公式求值入口、跨表追踪弹窗、名称管理器、监视窗口 (`open_evaluate_formula`, `draw_cross_trace_popup`, `name_manager_window`, `watch_window`)
 //! - 跨表取数弹窗与 VBA 宏运行/只读查看弹窗 (`link_dialog`, `macro_run_dialog`, `open_macro_view`, `macro_window`)
 
-use crate::app_state::{FormulaDialogsState, WhatIfDialogsState};
+use crate::app_state::{FormulaDialogsState, SheetLinkDraft, WhatIfDialogsState};
 use crate::doc_session::{DocAnalysisState, DocCalcState, DocViewState};
+use crate::ui_kit::PickField;
 use crate::{parse_a1_ref, theme, ui_kit, EvalFormulaDlg};
 use eframe::egui;
 use sheetcore::model::{cell_name, Cell, Value, Workbook};
@@ -415,9 +416,9 @@ pub(crate) fn goal_window<H: WhatIfFormulaHost>(host: &mut H, egui_ctx: &egui::C
                         [lbl_w, 20.0_f32],
                         egui::Label::new(tr("目标单元格:", "Set cell:")),
                     );
-                    let r = ui_kit::singleline_edit(ui, &mut ctx.what_if.goal_target, |te| {
-                        te.desired_width(160.0)
-                    });
+                    let r = ui_kit::pick_input(
+                        ui, &mut ctx.what_if.goal_target, ui.available_width(), "A1", PickField::GoalTarget,
+                    );
                     ui_kit::autofocus(ui, &r);
                 });
                 ui.horizontal(|ui| {
@@ -434,9 +435,9 @@ pub(crate) fn goal_window<H: WhatIfFormulaHost>(host: &mut H, egui_ctx: &egui::C
                         [lbl_w, 20.0_f32],
                         egui::Label::new(tr("可变单元格:", "By changing cell:")),
                     );
-                    ui_kit::singleline_edit(ui, &mut ctx.what_if.goal_input, |te| {
-                        te.desired_width(160.0)
-                    });
+                    ui_kit::pick_input(
+                        ui, &mut ctx.what_if.goal_input, ui.available_width(), "B1", PickField::GoalInput,
+                    );
                 });
             });
             if !ctx.what_if.goal_msg.is_empty() {
@@ -802,9 +803,9 @@ pub(crate) fn scenario_window<H: WhatIfFormulaHost>(host: &mut H, egui_ctx: &egu
                         [lbl_w, 20.0_f32],
                         egui::Label::new(tr("可变单元格:", "Changing cells:")),
                     );
-                    ui_kit::singleline_edit(ui, &mut ctx.what_if.scen_range, |te| {
-                        te.desired_width(120.0)
-                    });
+                    ui_kit::pick_input(
+                        ui, &mut ctx.what_if.scen_range, 184.0, "A1:C3", PickField::ScenarioVariables,
+                    );
                     let existing_name = scenario_name(list, &ctx.what_if.scen_name);
                     if list.iter().any(|s| s.name == existing_name) {
                         if ui_kit::secondary_button(ui, tr("用此区域的当前值覆盖方案", "Replace values from this range")).clicked() {
@@ -820,17 +821,17 @@ pub(crate) fn scenario_window<H: WhatIfFormulaHost>(host: &mut H, egui_ctx: &egu
                         [lbl_w, 20.0_f32],
                         egui::Label::new(tr("结果单元格:", "Result cells:")),
                     );
-                    ui_kit::singleline_edit(ui, &mut ctx.what_if.scen_result, |te| {
-                        te.desired_width(120.0)
-                    });
-                    ui.label(
+                    ui_kit::pick_input(
+                        ui, &mut ctx.what_if.scen_result, 184.0, "D1:D3 F1", PickField::ScenarioResults,
+                    );
+                    ui.add(egui::Label::new(
                         egui::RichText::new(tr(
-                            "可选，在方案摘要中一并列出这些单元格的结果",
-                            "Optional: include these cells' values for each scenario in Summary",
+                            "可选，在方案摘要中列出这些结果",
+                            "Optional. Include these results in the summary.",
                         ))
                         .size(11.0)
                         .color(pal.text_weak),
-                    );
+                    ).wrap());
                 });
             });
             if !ctx.what_if.scen_msg.is_empty() {
@@ -1789,9 +1790,9 @@ pub(crate) fn dtable_window<H: WhatIfFormulaHost>(host: &mut H, egui_ctx: &egui:
                         [lbl_w, 20.0_f32],
                         egui::Label::new(tr("行输入单元格:", "Row input cell:")),
                     );
-                    let r = ui_kit::singleline_edit(ui, &mut ctx.what_if.dtable_row, |te| {
-                        te.desired_width(140.0)
-                    });
+                    let r = ui_kit::pick_input(
+                        ui, &mut ctx.what_if.dtable_row, ui.available_width(), "A1", PickField::TableRow,
+                    );
                     ui_kit::autofocus(ui, &r);
                 });
                 ui.horizontal(|ui| {
@@ -1799,9 +1800,9 @@ pub(crate) fn dtable_window<H: WhatIfFormulaHost>(host: &mut H, egui_ctx: &egui:
                         [lbl_w, 20.0_f32],
                         egui::Label::new(tr("列输入单元格:", "Column input cell:")),
                     );
-                    ui_kit::singleline_edit(ui, &mut ctx.what_if.dtable_col, |te| {
-                        te.desired_width(140.0)
-                    });
+                    ui_kit::pick_input(
+                        ui, &mut ctx.what_if.dtable_col, ui.available_width(), "B1", PickField::TableColumn,
+                    );
                 });
             });
             if !ctx.what_if.dtable_msg.is_empty() {
@@ -1958,7 +1959,7 @@ pub(crate) fn draw_cross_trace_popup<H: WhatIfFormulaHost>(
                 egui::ScrollArea::vertical()
                     .id_salt("cross_trace_scroll")
                     .max_height(220.0)
-                    .auto_shrink([false, false])
+                    .auto_shrink([false, true])
                     .show(ui, |ui| {
                         ui.visuals_mut().widgets = base_widgets;
                         for &(si, r1, c1, r2, c2) in &targets {
@@ -2145,7 +2146,7 @@ pub(crate) fn name_manager_window<H: WhatIfFormulaHost>(host: &mut H, egui_ctx: 
                     );
                 });
             };
-            ui_kit::list_above(ui, "name_mgr", 96.0, &mut draw_list, |ui| {
+            ui_kit::list_above(ui, "name_mgr", ROW_H, &mut draw_list, |ui| {
             ui.add_space(8.0);
             ui_kit::dialog_card_frame(pal).show(ui, |ui| {
                 ui.set_width(ui.available_width());
@@ -2159,10 +2160,7 @@ pub(crate) fn name_manager_window<H: WhatIfFormulaHost>(host: &mut H, egui_ctx: 
                     },
                 );
                 let avail_w = ui.available_width();
-                let gap = ui.spacing().item_spacing.x;
                 let name_w = (avail_w * 0.30_f32).clamp(96.0_f32, 150.0_f32);
-                let label_overhead = if en { 104.0_f32 } else { 68.0_f32 };
-                let ref_w = (avail_w - name_w - label_overhead - gap * 3.0_f32).max(110.0_f32);
                 ui.horizontal(|ui| {
                     ui.label(tr("名称", "Name"));
                     let name_resp =
@@ -2171,9 +2169,13 @@ pub(crate) fn name_manager_window<H: WhatIfFormulaHost>(host: &mut H, egui_ctx: 
                         });
                     ui_kit::autofocus(ui, &name_resp);
                     ui.label(tr("引用", "Refers to"));
-                    ui_kit::singleline_edit(ui, &mut ctx.formula_dlg.name_refers, |te| {
-                        te.desired_width(ref_w)
-                    });
+                    ui_kit::pick_input(
+                        ui,
+                        &mut ctx.formula_dlg.name_refers,
+                        ui.available_width(),
+                        "Sheet1!$A$1:$B$3",
+                        PickField::NameRefers,
+                    );
                 });
                 ui.horizontal(|ui| {
                     let local_label = ctx.formula_dlg.name_edit_idx
@@ -2518,7 +2520,7 @@ pub(crate) fn watch_window<H: WhatIfFormulaHost>(host: &mut H, egui_ctx: &egui::
                         }
                     });
                 };
-                ui_kit::list_above(ui, "watch_window", 96.0, list, |ui| {
+                ui_kit::list_above(ui, "watch_window", 24.0, list, |ui| {
                     if truncated {
                         ui.add_space(8.0);
                         note(ui, tr(
@@ -2580,17 +2582,19 @@ mod watch_window_perf_tests {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum LinkDialogOutcome {
     KeepOpen,
+    Pick,
     Apply,
     Close,
 }
 
 /// 从另一张表取数弹窗纯 UI 渲染（调用方负责预检 `target.valid(...)` 与执行 `start_sheet_link`）。
-pub(crate) fn draw_link_dialog(ctx: &egui::Context, text: &mut String) -> LinkDialogOutcome {
+pub(crate) fn draw_link_dialog(ctx: &egui::Context, draft: &mut SheetLinkDraft) -> LinkDialogOutcome {
     let en = crate::i18n::is_en();
     let tr = crate::i18n::pick;
     let mut open = true;
     let mut apply = false;
     let mut cancel = false;
+    let mut pick = false;
     let w = if en { 380.0_f32 } else { 360.0_f32 };
     ui_kit::window(ctx, tr("从另一张表取数", "Link from Another Sheet"), w)
         .collapsible(false)
@@ -2609,11 +2613,21 @@ pub(crate) fn draw_link_dialog(ctx: &egui::Context, text: &mut String) -> LinkDi
                         .color(pal.text_weak),
                 );
                 ui.add_space(6.0);
-                let r = ui_kit::text_input(ui, text, tr("销售!A1:C100", "Sales!A1:C100"));
-                ui_kit::autofocus(ui, &r);
+                let (response, clicked) = ui_kit::range_input(
+                    ui, &mut draft.text, tr("销售!A1:C100", "Sales!A1:C100"),
+                    tr("切换工作表并拖选来源区域", "Switch sheets and select the source range"),
+                );
+                if !clicked {
+                    ui_kit::autofocus(ui, &response);
+                }
+                if response.changed() {
+                    draft.picked_source = None;
+                }
+                pick = clicked;
             });
-            let (ok_c, cancel_c) =
-                ui_kit::footer_ok_cancel(ui, tr("确定", "OK"), true, tr("取消", "Cancel"));
+            let (ok_c, cancel_c) = ui_kit::footer_ok_cancel(
+                ui, tr("确定", "OK"), !draft.text.trim().is_empty() && !pick, tr("取消", "Cancel"),
+            );
             if ok_c {
                 apply = true;
             }
@@ -2621,7 +2635,9 @@ pub(crate) fn draw_link_dialog(ctx: &egui::Context, text: &mut String) -> LinkDi
                 cancel = true;
             }
         });
-    if apply {
+    if pick {
+        LinkDialogOutcome::Pick
+    } else if apply {
         LinkDialogOutcome::Apply
     } else if open && !cancel {
         LinkDialogOutcome::KeepOpen
@@ -2842,9 +2858,10 @@ pub(crate) fn macro_window(
     let en = crate::i18n::is_en();
     let tr = crate::i18n::pick;
     let mut open = true;
-    ui_kit::window(ctx, tr("宏代码（只读）", "Macro Code (Read-Only)"), 420.0)
+    ui_kit::window(ctx, tr("宏代码（只读）", "Macro Code (Read-Only)"), 780.0)
         .open(&mut open)
-        .default_size([720.0, 480.0])
+        .resizable(true)
+        .default_size([780.0, 560.0])
         .show(ctx, |ui| {
             let pal = theme::palette();
             ui_kit::dialog_card_frame(pal).show(ui, |ui| {
@@ -2892,6 +2909,7 @@ pub(crate) fn macro_window(
                 };
                 ui_kit::dialog_section_title(ui, &format!("{} · {}", m.name, kind_disp));
                 ui.add_space(4.0);
+                let code_height = (ui_kit::body_height_above_footer(ui) - 12.0).max(64.0);
                 ui_kit::dialog_list_frame(pal).show(ui, |ui| {
                     ui.set_width(ui.available_width());
                     let base_widgets = ui.visuals().widgets.clone();
@@ -2899,7 +2917,8 @@ pub(crate) fn macro_window(
                     egui::ScrollArea::both()
                         .id_salt("macro_code_scroll")
                         .auto_shrink([false, false])
-                        .max_height(360.0)
+                        .min_scrolled_height(0.0)
+                        .max_height(code_height)
                         .show(ui, |ui: &mut egui::Ui| {
                             ui.visuals_mut().widgets = base_widgets;
                             let mut text = m.source.clone();
@@ -3264,6 +3283,69 @@ mod tests {
     }
 
     #[test]
+    fn analysis_pick_replies_only_update_the_requested_draft_fields() {
+        let _env = crate::test_env::TestEnv::new("what-if-pick-fields");
+        let ctx = egui::Context::default();
+        let mut app = crate::SheetApp::new_with_context(&ctx, None);
+        app.wb.sheet_mut(0).name = "Q1 O'Brien".into();
+        let render = |app: &mut crate::SheetApp, window: fn(&mut crate::SheetApp, &egui::Context),
+                      replies: &[(PickField, Option<&str>)]| {
+            let _ = ctx.run(Default::default(), |ctx| window(app, ctx));
+            for &(field, text) in replies {
+                let source = crate::sheet_edit_target::SheetEditTarget::current(app, app.sel);
+                ui_kit::return_pick(&ctx, field, text.map(|s| (s.to_string(), source)));
+                let _ = ctx.run(Default::default(), |ctx| window(app, ctx));
+                assert!(ui_kit::finish_pick_frame(&ctx).is_none());
+            }
+        };
+        app.ribbon_action("GoalSeek", &ctx);
+        app.dialogs.what_if.goal_goal = "125".into();
+        render(&mut app, goal_window, &[
+            (PickField::GoalTarget, Some("C3")), (PickField::GoalInput, Some("A1")),
+            (PickField::GoalInput, None),
+        ]);
+        assert!(app.dialogs.what_if.goal_dlg && app.doc.calc.bg_goal_seek_rx.is_none());
+        assert_eq!(app.dialogs.what_if.goal_target, "C3");
+        assert_eq!(app.dialogs.what_if.goal_input, "A1");
+        assert_eq!(app.dialogs.what_if.goal_goal, "125");
+        app.dialogs.what_if.goal_dlg = false;
+
+        app.sel_end = (4, 5);
+        app.ribbon_action("DataTable", &ctx);
+        render(&mut app, dtable_window, &[
+            (PickField::TableRow, Some("H3")), (PickField::TableColumn, Some("H4")),
+        ]);
+        assert!(app.dialogs.what_if.dtable_dlg && app.doc.calc.bg_data_table_rx.is_none());
+        assert_eq!(app.dialogs.what_if.dtable_row, "H3");
+        assert_eq!(app.dialogs.what_if.dtable_col, "H4");
+        assert_eq!(app.sel_end, (4, 5));
+        app.dialogs.what_if.dtable_dlg = false;
+
+        app.ribbon_action("ScenarioManager", &ctx);
+        app.dialogs.what_if.scen_name = "Budget".into();
+        render(&mut app, scenario_window, &[
+            (PickField::ScenarioVariables, Some("A1:B2")),
+            (PickField::ScenarioResults, Some("C2 D4:D6")),
+        ]);
+        assert!(app.dialogs.what_if.scen_dlg && app.wb.sheet(0).scenarios.is_empty());
+        assert_eq!(app.dialogs.what_if.scen_name, "Budget");
+        assert_eq!(app.dialogs.what_if.scen_range, "A1:B2");
+        assert_eq!(app.dialogs.what_if.scen_result, "C2 D4:D6");
+        app.dialogs.what_if.scen_dlg = false;
+
+        app.ribbon_action("NameManager", &ctx);
+        app.dialogs.formula.name_new = "Revenue".into();
+        app.dialogs.formula.name_scope_local = true;
+        let reference = "'Q1 O''Brien'!$A$1:$B$2";
+        render(&mut app, name_manager_window, &[(PickField::NameRefers, Some(reference))]);
+        assert!(app.dialogs.formula.name_mgr && app.dialogs.formula.name_scope_local);
+        assert_eq!(app.dialogs.formula.name_new, "Revenue");
+        assert_eq!(app.dialogs.formula.name_refers, reference);
+        assert!(app.wb.names.is_empty());
+        assert_eq!(app.undo.depth(), (0, 0));
+    }
+
+    #[test]
     fn headless_render_what_if_and_macro_dialogs() {
         let mut host = MockWhatIfHost::new();
         host.what_if.goal_dlg = true;
@@ -3271,7 +3353,7 @@ mod tests {
         host.what_if.dtable_dlg = true;
         host.formula_dlg.name_mgr = true;
         host.formula_dlg.watch_open = true;
-        let mut link_text = "Sheet1!A1:B2".to_string();
+        let mut link_text = SheetLinkDraft { text: "Sheet1!A1:B2".into(), ..Default::default() };
         let mut macro_run = Some("Module1.Test".to_string());
         let mut macro_win = Some((Vec::new(), 0usize));
         let mut status = String::new();

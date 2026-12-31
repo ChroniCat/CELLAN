@@ -322,16 +322,12 @@ impl WbSlimmerDialog {
         // in this frame must retire the operation before accepting a result.
         // 绘制统一 `ui_kit` 模态弹窗
         let en = is_en();
-        let screen = ctx.screen_rect();
-        let dlg_w = ui_kit::dialog_width(680.0, screen);
-        let max_h = (screen.height() - 56.0).max(360.0);
         let mut open = true;
         let title = pick(en, "工作簿瘦身", "Workbook Slimmer");
 
-        ui_kit::window(ctx, title, dlg_w)
+        ui_kit::window(ctx, title, 680.0)
             .id_salt("cellan_wb_slimmer_dialog")
             .min_width(560.0)
-            .max_height(max_h)
             .open(&mut open)
             .resizable(true)
             .show(ctx, |ui| {
@@ -686,9 +682,8 @@ impl WbSlimmerDialog {
                     est.estimated_after_bytes,
                     false,
                 );
-                ui.add_space(tokens::space::L);
 
-                // 四个诊断优化分类卡片
+                // 诊断卡片之间沿用对话框行距，不再叠加额外空白。
                 draw_ghost_card(
                     ui,
                     pal,
@@ -698,7 +693,6 @@ impl WbSlimmerDialog {
                     &mut self.ghost_sheets_expanded,
                     est.estimated_ghost_bytes,
                 );
-                ui.add_space(tokens::space::M);
 
                 draw_names_card(
                     ui,
@@ -710,7 +704,6 @@ impl WbSlimmerDialog {
                     &mut self.ref_broken_names_expanded,
                     est.estimated_name_bytes,
                 );
-                ui.add_space(tokens::space::M);
 
                 draw_styles_card(
                     ui,
@@ -720,7 +713,6 @@ impl WbSlimmerDialog {
                     &mut self.opts,
                     est.estimated_style_bytes,
                 );
-                ui.add_space(tokens::space::M);
 
                 draw_media_card(
                     ui,
@@ -732,7 +724,6 @@ impl WbSlimmerDialog {
                     est.estimated_dedup_bytes,
                     est.estimated_orphan_media_bytes,
                 );
-                ui.add_space(tokens::space::L);
 
                 // 安全保障区：瘦身前自动备份（默认开启）
                 ui_kit::dialog_card_frame(pal).inner_margin(10.0).show(ui, |ui| {
@@ -746,8 +737,6 @@ impl WbSlimmerDialog {
                         ),
                     );
                 });
-                ui.add_space(tokens::space::XL);
-
                 let has_selected_work = has_actionable_selection(&self.opts, analysis_ref);
                 let can_apply = !view.is_collab
                     && !view.load_incomplete
@@ -1108,7 +1097,7 @@ fn draw_size_summary_strip(
     } else {
         0.0
     };
-    let col_w = ((ui.available_width() - tokens::space::L * 2.0) / 3.0).max(120.0);
+    let col_w = ((ui.available_width() - ui.spacing().item_spacing.x * 2.0) / 3.0).floor().max(120.0);
 
     ui.horizontal(|ui| {
         ui_kit::dialog_card_frame(pal).inner_margin(10.0).show(ui, |ui| {
@@ -1125,8 +1114,6 @@ fn draw_size_summary_strip(
                     .color(pal.text),
             );
         });
-        ui.add_space(tokens::space::L);
-
         ui_kit::dialog_card_frame(pal).inner_margin(10.0).show(ui, |ui| {
             ui.set_min_width(col_w - 22.0);
             let lbl = if is_final {
@@ -1150,8 +1137,6 @@ fn draw_size_summary_strip(
                     }),
             );
         });
-        ui.add_space(tokens::space::L);
-
         ui_kit::dialog_card_frame(pal).inner_margin(10.0).show(ui, |ui| {
             ui.set_min_width(col_w - 22.0);
             let lbl = if is_final {

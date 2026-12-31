@@ -1166,6 +1166,9 @@ impl SheetApp {
             self.interaction.fill_drag = None;
             self.interaction.header_move = None;
         }
+        // Keep the native selection drag, but no brushes, fill handles or object edits.
+        let range_pick = !readonly && self.dialogs.picking_dialog_range();
+        let readonly = readonly || range_pick;
         let active_brush = self.clipboard.border_brush.filter(|_| !readonly);
         let readonly = readonly || active_brush.is_some();
         let pane_sense = if self.chrome.dialog_modal {
@@ -3228,7 +3231,7 @@ impl SheetApp {
                 .intersect(painter.clip_rect())
         };
         let handle_painter = painter.with_clip_rect(handle_clip);
-        let hit_zones = SelectionHitZones::new(sel_box, sel_clip);
+        let hit_zones = SelectionHitZones::new(sel_box, if range_pick { Rect::NOTHING } else { sel_clip });
         let handle_corner_visible =
             handle_clip.width() >= 1.0
                 && handle_clip.height() >= 1.0
@@ -4053,7 +4056,7 @@ impl SheetApp {
             ui,
             ctx,
             &surface,
-            grid_input_enabled,
+            grid_input_enabled || (range_pick && self.interaction.grid_press.is_some()),
             grid_content_rect,
             &hit_zones,
             (er1, ec1, er2, ec2),
@@ -4061,14 +4064,14 @@ impl SheetApp {
             editor_hit_rect,
             &filter_headers,
         ) else { return; };
-        if self.handle_grid_headers(ui, ctx, &surface, grid_input_enabled, header_ref_done,
+        if !range_pick && self.handle_grid_headers(ui, ctx, &surface, grid_input_enabled, header_ref_done,
             secondary_in_head, (&base_cols, &base_rows), &hidden_gaps, paste_badge_rects) { return; }
         let format_painter_was_active = self.clipboard.format_painter.is_some();
         self.handle_cell_pointer(
             ui,
             ctx,
             &surface,
-            grid_input_enabled,
+            grid_input_enabled || range_pick,
             chart_ui_consumed,
             &tb_rects,
             (sx, sy, sw, sh),
@@ -4339,7 +4342,9 @@ impl SheetApp {
         painter: &egui::Painter,
         role: GridLayer,
     ) {
-        if self.chrome.dialog_modal || self.workspace.show_start || self.app.backstage {
+        if self.chrome.dialog_modal || self.dialogs.picking_dialog_range()
+            || self.workspace.show_start || self.app.backstage
+        {
             return;
         }
         let hovered_img_count = Self::hovered_image_count(ctx);

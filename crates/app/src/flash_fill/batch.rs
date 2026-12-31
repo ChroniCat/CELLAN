@@ -391,8 +391,8 @@ impl Pending {
                             "Several patterns match. Check the results or cancel and enter another example.",
                         ));
                         egui::ScrollArea::vertical()
-                            .auto_shrink([false, false])
-                            .max_height(278.)
+                            .auto_shrink([false, true])
+                            .max_height(crate::ui_kit::body_height_above_footer(ui).clamp(80.0, 278.0))
                             .show(ui, |ui| {
                                 for (i, selected) in choices.iter_mut() {
                                     let p = &self.plans[*i];

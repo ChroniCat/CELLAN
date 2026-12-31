@@ -99,6 +99,94 @@ fn assert_matches_model(app: &SheetApp) {
 }
 
 #[test]
+fn calculation_dialogs_fit_lists_and_actions_on_wide_and_narrow_screens() {
+    use crate::i18n::pick;
+    let _env = TestEnv::new("pivot-calc-dialog-layout");
+    let mut app = app_with_data(12);
+    let pid = add_report(&mut app, 12, &[0, 1], &[2]);
+    let options = &mut app.wb.pivots[0].options;
+    options.calc_fields.push(("Margin".into(), "Sales-Qty".into()));
+    options.calc_items = vec![
+        ("South".into(), "East+West".into()),
+        ("All".into(), "North+".repeat(40) + "South"),
+    ];
+    let before = (app.undo.depth(), app.wb.dirty);
+    for mode in 0..3 {
+        let ctx = egui::Context::default();
+        crate::install_fonts(&ctx);
+        let draw: fn(&mut SheetApp, &egui::Context) = match mode {
+            0 => {
+                app.open_pivot_calc_field_dialog(pid);
+                app.pivot_ui.calc_field_dialog.as_mut().unwrap().selected_field_idx = 2;
+                SheetApp::draw_pivot_calc_field_dialog
+            }
+            1 => {
+                app.open_pivot_calc_item_dialog(pid);
+                SheetApp::draw_pivot_calc_item_dialog
+            }
+            _ => {
+                app.open_pivot_solve_order_dialog(pid);
+                SheetApp::draw_pivot_solve_order_dialog
+            }
+        };
+        for (w, h) in [(1366.0, 768.0), (400.0, 720.0), (320.0, 850.0)] {
+            let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(w, h));
+            let frame = |app: &mut SheetApp, events| {
+                ctx.run(egui::RawInput {
+                    screen_rect: Some(screen), events, ..Default::default()
+                }, |ctx| draw(app, ctx))
+            };
+            for _ in 0..3 { frame(&mut app, vec![]); }
+            let out = frame(&mut app, vec![]);
+            let visible = |label: &str| {
+                let (r, clip) = out.shapes.iter().find_map(|s| match &s.shape {
+                    egui::Shape::Text(t) if t.galley.text() == label =>
+                        Some((Rect::from_min_size(t.pos, t.galley.size()), s.clip_rect)),
+                    _ => None,
+                }).unwrap_or_else(|| panic!("{w}x{h} missing {label}"));
+                assert!(screen.contains_rect(r) && clip.expand(1.0).contains_rect(r),
+                    "{w}x{h} {label} {r:?} outside {clip:?}");
+                r
+            };
+            visible(pick("关闭", "Close"));
+            visible(pick("删除(L)", "Delete"));
+            if mode == 2 {
+                visible(pick("上移(U)", "Move Up"));
+                visible(pick("下移(D)", "Move Down"));
+                continue;
+            }
+            visible(pick("添加(A)", "Add"));
+            let fields = visible("Region");
+            let insert = if mode == 0 {
+                visible(pick("已有字段", "Existing"));
+                visible(pick("插入字段(I)", "Insert Field"))
+            } else {
+                visible(pick("已有项", "Existing"));
+                let items = visible("East");
+                assert!(fields.right() < items.left() || fields.bottom() < items.top());
+                visible(pick("插入项(I)", "Insert Item"))
+            };
+            assert!(fields.right() < insert.left() || fields.bottom() < insert.top());
+            if w == 320.0 {
+                let pos = insert.center();
+                frame(&mut app, vec![egui::Event::PointerMoved(pos)]);
+                for pressed in [true, false] {
+                    frame(&mut app, vec![egui::Event::PointerButton {
+                        pos, pressed, button: egui::PointerButton::Primary, modifiers: egui::Modifiers::NONE,
+                    }]);
+                }
+                if mode == 0 {
+                    assert!(app.pivot_ui.calc_field_dialog.as_ref().unwrap().formula.contains("Sales"));
+                } else {
+                    assert_ne!(app.pivot_ui.calc_item_dialog.as_ref().unwrap().formula, "= 0");
+                }
+            }
+        }
+    }
+    assert_eq!((app.undo.depth(), app.wb.dirty), before);
+}
+
+#[test]
 fn calculated_field_add_then_ok_does_not_insert_the_zero_template() {
     let _env = TestEnv::new("pivot-calculated-field-ok");
     let mut app = app_with_data(12);

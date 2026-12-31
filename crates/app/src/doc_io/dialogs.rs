@@ -905,7 +905,13 @@ pub(crate) fn tab_close_confirm_dialog<H: DocIoHost>(host: &mut H, ctx: &egui::C
             "Choose where to save this workbook, or click Don't Save to close without saving.",
         )
     };
-    ui_kit::window(ctx, tr("保存更改", "Save Changes"), 460.0)
+    // A detached workbook may offer five actions, including the longer copy option.
+    let width = if missing_media_detached {
+        if en { 660.0 } else { 560.0 }
+    } else {
+        460.0
+    };
+    ui_kit::window(ctx, tr("保存更改", "Save Changes"), width)
         .open(&mut open_win)
         .resizable(false)
         .show(ctx, |ui| {
@@ -932,24 +938,25 @@ pub(crate) fn tab_close_confirm_dialog<H: DocIoHost>(host: &mut H, ctx: &egui::C
                 if ui_kit::secondary_button(ui, tr("不保存", "Don't Save")).clicked() {
                     action = 2;
                 }
-                if missing_media_detached
-                    && ui_kit::secondary_button(
-                        ui,
-                        tr("不含缺失图片另存", "Save without missing pictures"),
-                    )
-                    .clicked()
+                if missing_media_detached {
+                    let label = tr("不含缺失图片另存", "Save without missing pictures");
+                    let short = en && ui.available_width() < 240.0;
+                    if ui_kit::secondary_button(ui, if short { "Save (skip missing)" } else { label })
+                        .on_hover_text(label)
+                        .clicked()
+                    {
+                        action = 5;
+                    }
+                }
+                if (retry || has_saveable_path)
+                    && ui_kit::footer_button_scope(ui, !checking_pictures, |ui| {
+                        ui_kit::secondary_button(ui, tr("另存为", "Save As")).clicked()
+                    })
                 {
-                    action = 5;
+                    action = 4;
                 }
-                if retry || has_saveable_path {
-                    ui.add_enabled_ui(!checking_pictures, |ui| {
-                        if ui_kit::secondary_button(ui, tr("另存为", "Save As")).clicked() {
-                            action = 4;
-                        }
-                    });
-                }
-                ui.add_enabled_ui(!(checking_pictures && save_picks_path), |ui| {
-                    if ui_kit::primary_button(
+                if ui_kit::footer_button_scope(ui, !(checking_pictures && save_picks_path), |ui| {
+                    ui_kit::primary_button(
                         ui,
                         if retry {
                             tr("重试", "Retry")
@@ -958,10 +965,9 @@ pub(crate) fn tab_close_confirm_dialog<H: DocIoHost>(host: &mut H, ctx: &egui::C
                         },
                     )
                     .clicked()
-                    {
-                        action = 1;
-                    }
-                });
+                }) {
+                    action = 1;
+                }
             });
         });
     if !open_win {
@@ -1173,14 +1179,14 @@ pub(crate) fn csv_dlg_ui(host: &mut impl DocIoHost, ctx: &egui::Context) {
     let en = crate::i18n::is_en();
     let tr = crate::i18n::pick;
     let pal = theme::palette();
-    ui_kit::window(ctx, tr("导入 CSV 文本向导", "Import CSV Text Wizard"), 620.0)
+    let window = ui_kit::window(ctx, tr("导入 CSV 文本向导", "Import CSV Text Wizard"), 760.0)
         .open(&mut win_open)
         .collapsible(false)
         .resizable(true)
-        .default_width(620.0)
-        .show(ctx, |ui| {
-            ui.spacing_mut().item_spacing.y = 8.0;
-
+        .scrollable(false);
+    window.show(ctx, |ui| {
+        ui.spacing_mut().item_spacing.y = 8.0;
+        ui_kit::body_above_footer(ui, |ui| {
             // 顶部文件信息卡（单行中间省略 + 悬停完整路径 + 右侧预览统计/加载态）
             let full_path = dlg.path.display().to_string();
             let short_path = crate::small_dialogs::elide_middle(&full_path, 56);
@@ -1352,20 +1358,14 @@ pub(crate) fn csv_dlg_ui(host: &mut impl DocIoHost, ctx: &egui::Context) {
             ui_kit::dialog_list_frame(pal)
                 .inner_margin(egui::Margin::same(6))
                 .show(ui, |ui| {
-                    let table_avail = ui.available_width().max(240.0);
-                    ui.set_width(table_avail);
+                    ui.set_width(ui.available_width());
                     ui_kit::style_list_scrollbar(ui);
-                    let col_min_w = if cols > 0 {
-                        ((table_avail - 42.0 - (cols as f32) * 12.0) / cols as f32).clamp(108.0, 260.0)
-                    } else {
-                        120.0
-                    };
                     egui::ScrollArea::both()
                         .id_salt("csv_preview_scroll")
-                        .max_height(250.0)
-                        .auto_shrink([false, false])
+                        .max_height(420.0)
+                        .min_scrolled_height(96.0)
+                        .auto_shrink([false, true])
                         .show(ui, |ui| {
-                            ui.set_min_width(table_avail - 4.0);
                             if cols == 0 {
                                 ui.label(
                                     egui::RichText::new(tr(
@@ -1376,10 +1376,15 @@ pub(crate) fn csv_dlg_ui(host: &mut impl DocIoHost, ctx: &egui::Context) {
                                     .color(pal.text_muted),
                                 );
                             } else {
+                                // 每列表头的两侧各含 6pt 内边距和 1pt 描边。
+                                let gap = 10.0;
+                                let col_min_w = ui_kit::preview_column_width(
+                                    ui, cols, 24.0, gap + 14.0, 86.0, 260.0,
+                                );
                                 egui::Grid::new("csv_preview")
                                     .striped(true)
                                     .min_col_width(24.0)
-                                    .spacing([10.0, 5.0])
+                                    .spacing([gap, 5.0])
                                     .show(ui, |ui| {
                                         // 表头行：行号列 + 每列「按文本导入」勾选头
                                         ui.label(
@@ -1404,8 +1409,9 @@ pub(crate) fn csv_dlg_ui(host: &mut impl DocIoHost, ctx: &egui::Context) {
                                                 .corner_radius(4.0)
                                                 .inner_margin(egui::Margin::symmetric(6, 3))
                                                 .show(ui, |ui| {
-                                                    ui.set_min_width(col_min_w);
+                                                    ui.set_width(col_min_w);
                                                     ui.horizontal(|ui| {
+                                                        ui.spacing_mut().item_spacing.x = 4.0;
                                                         if ui.checkbox(&mut on, col_lbl).changed() {
                                                             if on {
                                                                 dlg.text_cols.insert(c as u32);
@@ -1446,7 +1452,7 @@ pub(crate) fn csv_dlg_ui(host: &mut impl DocIoHost, ctx: &egui::Context) {
                                                     egui::RichText::new(val).color(pal.text)
                                                 };
                                                 ui.horizontal(|ui| {
-                                                    ui.set_min_width(col_min_w);
+                                                    ui.set_width(col_min_w + 14.0);
                                                     ui.add(egui::Label::new(rt).truncate())
                                                         .on_hover_text(val);
                                                 });
@@ -1460,20 +1466,21 @@ pub(crate) fn csv_dlg_ui(host: &mut impl DocIoHost, ctx: &egui::Context) {
             if let Some(e) = &dlg.err {
                 ui_kit::state_banner(ui, ui_kit::StateKind::Error, e, "");
             }
-            let can_import = !loading && !changed && dlg.err.is_none();
-            let (ok, cancel) = ui_kit::footer_ok_cancel(
-                ui,
-                tr("导入", "Import"),
-                can_import,
-                tr("取消", "Cancel"),
-            );
-            if ok {
-                import = true;
-            }
-            if cancel {
-                close = true;
-            }
         });
+        let can_import = !loading && !changed && dlg.err.is_none();
+        let (ok, cancel) = ui_kit::footer_ok_cancel(
+            ui,
+            tr("导入", "Import"),
+            can_import,
+            tr("取消", "Cancel"),
+        );
+        if ok {
+            import = true;
+        }
+        if cancel {
+            close = true;
+        }
+    });
     if close || !win_open {
         return;
     }
@@ -1799,6 +1806,86 @@ pub(crate) fn update_dialog<H: DocIoHost>(host: &mut H, ctx: &egui::Context) {
         if do_switch_source {
             tabs::spawn_update_check(host, true, Some(ctx.clone()));
         }
+    }
+}
+
+#[cfg(test)]
+mod close_dialog_tests {
+    use super::*;
+    use crate::i18n::{self, AppLang, pick};
+    use crate::{SheetApp, test_env::TestEnv};
+
+    #[test]
+    fn save_changes_actions_fit_wide_and_narrow_windows() {
+        let _env = TestEnv::new("save-actions-layout");
+        let original_lang = i18n::current_lang();
+        for lang in [AppLang::ZhCn, AppLang::EnUs] {
+            let ctx = egui::Context::default();
+            let mut app = SheetApp::new_with_context(&ctx, None);
+            ctx.enable_accesskit();
+            i18n::set_current_lang(lang);
+            app.wb.dirty = true;
+            app.wb.sheets[0].pictures.push(sheetcore::pic::Picture {
+                part: "xl/media/missing.png".into(),
+                ..Default::default()
+            });
+            let title = pick("保存更改", "Save Changes");
+            let area = egui::Id::new(("dlgwin", title)).with("area");
+            for (width, height) in [(760.0, 420.0), (460.0, 420.0), (260.0, 580.0)] {
+                let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(width, height));
+                app.workspace.tab_close_confirm = Some(app.doc_uid);
+                app.workspace.close_save_error = Some("Missing picture".into());
+                let draw = |app: &mut SheetApp, events| {
+                    ctx.run(
+                        egui::RawInput { screen_rect: Some(screen), events, ..Default::default() },
+                        |ctx| tab_close_confirm_dialog(app, ctx),
+                    )
+                };
+                for _ in 0..5 {
+                    let _ = draw(&mut app, vec![]);
+                }
+                let out = draw(&mut app, vec![]);
+                let dialog = ctx.memory(|m| m.area_rect(area)).unwrap();
+                assert!(screen.expand(1.0).contains_rect(dialog), "{lang:?} {width} {dialog:?}");
+                let tree = out.platform_output.accesskit_update.unwrap();
+                let labels = [
+                    pick("取消", "Cancel"),
+                    pick("不保存", "Don't Save"),
+                    pick("不含缺失图片另存", if width < 300.0 { "Save (skip missing)" } else { "Save without missing pictures" }),
+                    pick("另存为", "Save As"),
+                    pick("重试", "Retry"),
+                ];
+                let buttons = labels.map(|label| {
+                    let b = tree.nodes.iter().find_map(|(_, n)| {
+                        (n.role() == egui::accesskit::Role::Button && n.label() == Some(label))
+                            .then(|| n.bounds()).flatten()
+                    }).unwrap_or_else(|| panic!("missing {label} at {width}"));
+                    let rect = egui::Rect::from_min_max(
+                        egui::pos2(b.x0 as f32, b.y0 as f32),
+                        egui::pos2(b.x1 as f32, b.y1 as f32),
+                    );
+                    assert!(dialog.shrink(16.0).contains_rect(rect), "{label} {rect:?} in {dialog:?}");
+                    rect
+                });
+                for (i, button) in buttons.iter().enumerate() {
+                    assert!(buttons[..i].iter().all(|b| !b.intersects(*button)));
+                }
+                let one_row = buttons.iter().all(|b| (b.top() - buttons[0].top()).abs() < 1.0);
+                assert_eq!(one_row, width >= 760.0, "{lang:?} {width} {buttons:?}");
+                let pos = buttons[0].center();
+                for pressed in [true, false] {
+                    let _ = draw(&mut app, vec![
+                        egui::Event::PointerMoved(pos),
+                        egui::Event::PointerButton {
+                            pos, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE,
+                        },
+                    ]);
+                }
+                assert!(app.workspace.tab_close_confirm.is_none());
+                assert!(app.wb.dirty && app.tasks.saving.is_none());
+            }
+        }
+        i18n::set_current_lang(original_lang);
     }
 }
 

@@ -1032,7 +1032,7 @@ impl ImageTablePanel {
         }
         self.ensure_thumbnail_texture(ctx);
 
-        let win_w = (ctx.screen_rect().width() - 32.0_f32).clamp(480.0_f32, 740.0_f32);
+        let win_w = (ctx.screen_rect().width() - 32.0_f32).clamp(480.0_f32, 780.0_f32);
         let mut open = true;
         let mut event = ImageTableEvent::None;
         ui_kit::window(
@@ -1066,21 +1066,21 @@ impl ImageTablePanel {
         let mut event = ImageTableEvent::None;
         let endpoint_check = self.endpoint_ready(ai_config);
 
-        let screen_h = ui.ctx().screen_rect().height();
-        let has_bottom_banner = !self.error.is_empty() || running;
-        let chrome_reserve = if !self.error.is_empty() && self.vision_unsupported_hint {
-            256.0_f32
-        } else if has_bottom_banner {
-            228.0_f32
+        let banner_h = if self.error.is_empty() {
+            0.0
+        } else if self.vision_unsupported_hint {
+            112.0
         } else {
-            172.0_f32
+            80.0
         };
-        let body_max_h = (screen_h - chrome_reserve).clamp(150.0_f32, 560.0_f32);
+        let progress_h = if running { 58.0 } else { 0.0 };
+        let body_max_h = (ui_kit::body_height_above_footer(ui) - banner_h - progress_h).max(1.0);
 
         ui_kit::style_list_scrollbar(ui);
         egui::ScrollArea::vertical()
             .id_salt("image_table_body_scroll")
             .max_height(body_max_h)
+            .min_scrolled_height(0.0)
             .auto_shrink([false, true])
             .show(ui, |ui| {
                 ui.spacing_mut().item_spacing.y = 8.0_f32;
@@ -1536,7 +1536,7 @@ impl ImageTablePanel {
 
             let show_rows = total_rows.min(MAX_PREVIEW_EDIT_ROWS);
             let show_cols = total_cols.min(MAX_PREVIEW_EDIT_COLS);
-            let grid_h = (ui.ctx().screen_rect().height() * 0.28_f32).clamp(110.0_f32, 230.0_f32);
+            let grid_h = (ui.ctx().screen_rect().height() * 0.35).clamp(120.0, 320.0);
             let mut del_row: Option<usize> = None;
             let mut del_col: Option<usize> = None;
 
@@ -1544,11 +1544,16 @@ impl ImageTablePanel {
             egui::ScrollArea::both()
                 .id_salt("vision_editable_preview_grid")
                 .max_height(grid_h)
-                .auto_shrink([false, false])
+                .min_scrolled_height(116.0)
+                .auto_shrink([false, true])
                 .show(ui, |ui| {
                     ui.add_enabled_ui(!running, |ui| {
-                        let col_w = 112.0_f32;
-                        let row_num_w = 48.0_f32;
+                        let gap = 4.0;
+                        let row_num_w = 56.0;
+                        ui.spacing_mut().item_spacing = egui::Vec2::splat(gap);
+                        let col_w = ui_kit::preview_column_width(
+                            ui, show_cols, row_num_w, gap, 80.0, 180.0,
+                        );
 
                         // Column headers + per-column delete button
                         ui.horizontal(|ui| {
@@ -1628,12 +1633,19 @@ impl ImageTablePanel {
                                         );
                                     } else {
                                         let cell_buf = &mut table.rows[r][c];
-                                        ui_kit::text_input_sized(
-                                            ui,
-                                            Some(egui::Id::new(("vision_cell_edit", r, c))),
-                                            cell_buf,
-                                            "",
-                                            egui::vec2(col_w, 24.0_f32),
+                                        // 编辑框的内边距也计入列宽，与表头和合并格对齐。
+                                        ui.allocate_ui_with_layout(
+                                            egui::vec2(col_w, 26.0),
+                                            egui::Layout::left_to_right(egui::Align::Center),
+                                            |ui| {
+                                                ui_kit::text_input_sized(
+                                                    ui,
+                                                    Some(egui::Id::new(("vision_cell_edit", r, c))),
+                                                    cell_buf,
+                                                    "",
+                                                    egui::vec2(col_w, 24.0),
+                                                );
+                                            },
                                         );
                                     }
                                 }

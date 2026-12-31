@@ -22,6 +22,7 @@ app-bin ui_kit::workspace_panels::tests::narrow_panel_switch_and_collapse_keep_d
 app-bin ui_kit::workspace_panels::tests::hidden_panel_commands_reveal_before_closing_and_ignore_mixed_drops
 app-bin ui_kit::workspace_panels::tests::short_window_ai_confirmation_preserves_draft_and_can_cancel
 app-bin ui_kit::state_tests::dialog_long_title_keeps_close_target_and_footer_in_bounds
+app-bin ui_kit::state_tests::dialog_restores_preferred_width_after_a_temporary_small_viewport
 app-bin ui_kit::state_tests::keyboard_combo_focuses_current_option_and_returns_focus_on_enter
 app-bin ui_kit::slider::tests::slider_preserves_imported_values_until_a_primary_edit
 app-bin arch_guard_tests::ui_components::standard_controls_and_enter_must_use_ui_kit

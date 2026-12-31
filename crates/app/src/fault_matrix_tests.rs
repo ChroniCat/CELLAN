@@ -395,6 +395,67 @@ fn host_save_during_guest_edit_advances_only_after_covering_receipt() {
     peers[0].leave_session();
 }
 
+/// 主持人在别人的修改落盘前掉线，之后没有人再编辑。接任者要自己把这笔修改存进文件，
+/// 不能等到下一次输入。
+#[test]
+fn successor_autosaves_a_replicated_edit_without_any_further_input() {
+    let env = crate::test_env::TestEnv::new("shared-idle-successor");
+    env.sc("SC_HOST_ADDR", "127.0.0.1");
+    let path = env.path("room/idle.xlsx");
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    sheetcore::xlsx::save_atomic(&path, &book(10.)).unwrap();
+    session_lock::set_dir_marked_shared(&path, true).unwrap();
+    let ctx = egui::Context::default();
+    let mut peers: Vec<_> = (0..3).map(|i| open(&path, i)).collect();
+    let room = peers[0].net.as_ref().unwrap().session_id.clone();
+    wait(&mut peers, &ctx, "join", |ps| joined(ps, &room));
+
+    write(&mut peers[1], 0, 0, 23);
+    wait(&mut peers, &ctx, "replicated", |ps| {
+        ps.iter().all(|p| {
+            cell(&p.wb, 0, 0, 23)
+                && (host(p) || !p.net.as_ref().unwrap().has_unconfirmed_guest_edits())
+        })
+    });
+    assert!(cell(&sheetcore::xlsx::load(&path).unwrap(), 0, 0, 10));
+    let mut failed = peers.remove(0);
+    crash(&mut failed, &path);
+    wait(&mut peers, &ctx, "takeover", |ps| {
+        let Some(n) = ps.iter().find(|p| host(p)).and_then(|p| p.net.as_ref()) else {
+            return false;
+        };
+        n.session_id != room && joined(ps, &n.session_id)
+    });
+
+    // Nobody types from here on. Only the successor's own timer may write the file.
+    for p in peers.iter_mut() {
+        p.app.autosave = true;
+    }
+    let mut started = false;
+    wait(&mut peers, &ctx, "idle_autosave", |ps| {
+        for p in ps.iter_mut() {
+            p.tick_autosave(None);
+            assert!(host(p) || p.tasks.saving.is_none(), "a guest wrote the shared file");
+        }
+        started |= ps.iter().any(|p| p.tasks.saving.is_some());
+        started && ps.iter().all(|p| !p.wb.dirty && p.tasks.saving.is_none())
+    });
+    drain_backups(&mut peers, &ctx);
+    let disk = sheetcore::xlsx::load(&path).unwrap();
+    assert!(cell(&disk, 0, 0, 23));
+    for p in &peers {
+        assert!(cell(&p.wb, 0, 0, 23));
+        assert_eq!(
+            p.wb.package_digest_for_current_path(),
+            disk.package_digest_for_current_path()
+        );
+    }
+    for p in peers.iter_mut().filter(|p| !host(p)) {
+        p.leave_session();
+    }
+    peers.iter_mut().find(|p| host(p)).unwrap().leave_session();
+}
+
 #[test]
 fn faults_07() {
     scenario(7);

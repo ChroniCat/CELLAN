@@ -385,14 +385,15 @@ fn editing_a_defined_name_keeps_the_other_sheets_scope_and_rejects_stale_rows() 
     let _ = h.click(first_row_button(&out, "编辑"));
     h.app.dialogs.formula.name_refers = "Other!$B$3".into();
     let out = h.settle();
-    let _ = h.click(button(&out, "保存"));
+    // 快速访问工具栏也有“保存”。只点名称管理器表头右下方的按钮。
+    let _ = h.click(first_row_button(&out, "保存"));
     assert_eq!(h.app.wb.names[0], ("LocalTax".into(), Some(1), "Other!$B$3".into()));
     let out = h.settle();
     let _ = h.click(first_row_button(&out, "编辑"));
     h.app.wb.names.remove(0);
     let survivors = h.app.wb.names.clone();
     let out = h.settle();
-    let _ = h.click(button(&out, "保存"));
+    let _ = h.click(first_row_button(&out, "保存"));
     assert_eq!(h.app.wb.names, survivors);
 }
 
@@ -606,7 +607,8 @@ fn name_dialog_rejects_incomplete_syntax_without_losing_user_input() {
             h.app.dialogs.formula.name_new = "TotalPrice".into();
             h.app.dialogs.formula.name_refers = raw.into();
             let out = h.settle();
-            let _ = h.click(button(&out, if prior { "保存" } else { "新建" }));
+            let submit = if prior { first_row_button(&out, "保存") } else { button(&out, "新建") };
+            let _ = h.click(submit);
             assert_eq!(std::fs::read(&path).unwrap(), original);
             let draft = &h.app.dialogs.formula;
             if !ok {

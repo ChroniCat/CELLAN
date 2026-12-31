@@ -567,10 +567,9 @@ impl ReshapePanel {
 
     fn body(&mut self, ui: &mut egui::Ui, view: &SplitView<'_>) -> ReshapeEvent {
         let running = self.job.is_some();
-        let chrome_h = 172.0
-            + if !self.error.is_empty() { 84.0 } else { 0.0 }
-            + if running { 28.0 } else { 0.0 };
-        let body_max_h = (ui.ctx().screen_rect().height() - chrome_h).clamp(160.0, 620.0);
+        let status_h = if running { 34.0 } else { 26.0 }
+            + if !self.error.is_empty() { 84.0 } else { 0.0 };
+        let body_max_h = (ui_kit::body_height_above_footer(ui) - status_h).max(1.0);
         ui_kit::style_list_scrollbar(ui);
         egui::ScrollArea::vertical()
             .id_salt("reshape_body_scroll")

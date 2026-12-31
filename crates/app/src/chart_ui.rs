@@ -6,6 +6,8 @@
 //! - 图表双击标题快速重命名弹窗与全内存可撤销图表管理器
 
 use crate::i18n::{is_en, pick};
+use crate::sheet_edit_target::SheetEditTarget;
+use crate::ui_kit::PickField;
 use crate::{cell_name, chart_view, ui_kit, SheetApp};
 use eframe::egui::{self, Color32, FontId, Pos2, Rect, Sense, Stroke, Vec2};
 use sheetcore::chart_engine::{
@@ -130,6 +132,20 @@ struct ChartSourceKey {
     chart_uid: u64,
     // 即使对象未切换，撤销、重做或重命名也可能改变引用。
     range: String,
+}
+
+/// A grid click normally clears Chart Studio. Keep the editor binding and
+/// draft until the picker returns to the original sheet.
+pub(crate) struct ChartPickState {
+    key: ChartSourceKey,
+    revision: u64,
+    chart: usize,
+    series: usize,
+    chart_tab: bool,
+    transposed: bool,
+    draft: String,
+    dirty: bool,
+    picked: Option<SheetEditTarget>,
 }
 
 fn studio_hidden_categories(chart: &Chart) -> usize {
@@ -362,6 +378,7 @@ pub(crate) struct ChartStudioState {
     pub selected_series: usize,
     pub source_edit_buf: String,
     source_edit_key: Option<ChartSourceKey>,
+    picked_source: Option<SheetEditTarget>,
     source_edit_revision: u64,
     pub source_edit_dirty: bool,
     pub axis_bounds_warn: bool,
@@ -400,6 +417,7 @@ pub(crate) struct ChartStudioState {
 impl ChartStudioState {
     pub(crate) fn clear_source_editor(&mut self) {
         self.source_edit_key = None;
+        self.picked_source = None;
         self.source_edit_buf.clear();
         self.source_edit_dirty = false;
     }
@@ -415,6 +433,7 @@ impl Default for ChartStudioState {
             selected_series: 0,
             source_edit_buf: String::new(),
             source_edit_key: None,
+            picked_source: None,
             source_edit_revision: 0,
             source_edit_dirty: false,
             axis_bounds_warn: false,
@@ -1072,6 +1091,26 @@ fn inferred_editor_range(chart: &Chart, sheets: &[sheetcore::Sheet], active: usi
     } else {
         format!("'{}'!{area}", sheets[si].name.replace('\'', "''"))
     })
+}
+
+// A picker always supplies an absolute, sheet-qualified address. Imported
+// series often yield an unqualified bounding box with the same coordinates.
+fn same_chart_source(original: &str, proposed: &str, sheets: &[sheetcore::Sheet], own: usize) -> bool {
+    if original.is_empty() {
+        return false;
+    }
+    if original == proposed {
+        return true;
+    }
+    let resolve = |address: &str| {
+        let (name, rect) = sheetcore::charts::parse_ref_rect(address)?;
+        let sheet = match name {
+            Some(name) => sheets.iter().find(|s| s.name.eq_ignore_ascii_case(&name)),
+            None => sheets.get(own),
+        }?;
+        Some((sheet.identity, rect))
+    };
+    resolve(original).is_some_and(|source| resolve(proposed) == Some(source))
 }
 
 fn set_chart_kind(chart: &mut sheetcore::charts::Chart, kind: ChartKind) {
@@ -3722,8 +3761,10 @@ impl SheetApp {
         let mut needs_rebuild = false;
         let mut reanalyze_range = false;
         let en = is_en();
-        let wiz_w = if en { 940.0_f32 } else { 880.0_f32 };
-        let wiz_h = if en { 616.0_f32 } else { 568.0_f32 };
+        // Logical points. Leave room for both rows of themes and the sizing
+        // presets, including the longer English checkboxes and chips.
+        let wiz_w = if en { 1040.0_f32 } else { 960.0_f32 };
+        let wiz_h = if en { 672.0_f32 } else { 640.0_f32 };
 
         ui_kit::window(ctx, pick("新建智能图表", "Smart Chart Studio"), wiz_w)
             .collapsible(false)
@@ -3744,12 +3785,16 @@ impl SheetApp {
                                     .font(ui_kit::medium_in(ui.ctx(), 12.0))
                                     .color(pal.text),
                             );
-                            let resp = ui_kit::singleline_input(
+                            let resp = ui_kit::pick_input(
                                 ui,
                                 &mut w.source_text,
-                                170.0,
+                                178.0,
                                 pick("例如 A1:D12", "e.g. A1:D12"),
+                                PickField::ChartWizard,
                             );
+                            // Picking the original range keeps a PivotChart linked.
+                            reanalyze_range = ui_kit::picked_sheet(ui.ctx(), PickField::ChartWizard).is_some()
+                                && sheetcore::table::parse_a1(&w.source_text) != Some(w.source_rect);
                             if ui_kit::secondary_button(ui, pick("重新分析", "Analyze")).clicked()
                                 || ui_kit::text_edit_enter_submitted(ui, &resp)
                             {
@@ -3832,30 +3877,22 @@ impl SheetApp {
                         });
                     });
 
-                // 固定底栏留空（ui_kit::footer 占 10 + 12 留白 + 32 按钮高度 + 2pt 缓冲），
-                // 确保「插入图表 / 取消」在任意屏高或缩放下始终直接可见，无需先向下滚动。
-                const FOOTER_RESERVE: f32 = 56.0;
-                let body_w = ui.available_width().max(180.0);
-                let body_h =
-                    (ui.available_height() - ui.spacing().item_spacing.y - FOOTER_RESERVE).max(80.0);
-                let right_controls_est = if en { 256.0_f32 } else { 216.0_f32 };
-                let preview_h = (body_h - right_controls_est).clamp(180.0, 260.0);
-                let left_scroll_h = (body_h - 34.0).clamp(120.0, 560.0);
+                let body_h = (ui_kit::body_height_above_footer(ui) - 2.0).max(80.0);
                 let min_columns_w = if en { 700.0_f32 } else { 660.0_f32 };
 
                 ui.scope(|ui| {
                     let body_widgets = ui.visuals().widgets.clone();
                     ui_kit::style_list_scrollbar(ui);
-                    egui::ScrollArea::both()
+                    let _body = egui::ScrollArea::both()
                         .id_salt("chart_wiz_body")
-                        .max_width(body_w)
                         .max_height(body_h)
                         .min_scrolled_height(0.0)
                         .auto_shrink([false, true])
                         .show(ui, |ui| {
                             ui.visuals_mut().widgets = body_widgets;
-                            // 极窄窗口下保留双栏可读宽度并在主体内横向滚动，防止撑破屏幕宽度
-                            ui.set_width(body_w.max(min_columns_w));
+                            // Use the viewport *after* the scrollbar gutter is deducted.
+                            // A genuinely narrow viewport still scrolls across both columns.
+                            ui.set_width((ui.available_width() - 1.0).max(min_columns_w));
                             ui.columns(2, |cols| {
                                 // 左侧：智能推荐 + 22 种分类图型库
                                 cols[0].vertical(|ui| {
@@ -3867,10 +3904,11 @@ impl SheetApp {
                                     ui.scope(|ui| {
                                         let base_widgets = ui.visuals().widgets.clone();
                                         ui_kit::style_list_scrollbar(ui);
+                                        let left_scroll_h = (ui.available_height() - 2.0).max(80.0);
                                         egui::ScrollArea::vertical()
                                             .id_salt("chart_wiz_left")
                                             .max_height(left_scroll_h)
-                                            .auto_shrink([false, false])
+                                            .auto_shrink([false, true])
                                             .show(ui, |ui| {
                                                 ui.visuals_mut().widgets = base_widgets;
                                                 for rec in &w.recs {
@@ -3966,8 +4004,15 @@ impl SheetApp {
 
                                 // 右侧：大尺寸实时交互预览 + 4×2 主题色板 + 标题/增强选项
                                 cols[1].vertical(|ui| {
-                                    ui.spacing_mut().item_spacing.y = 6.0;
+                                    let compact = ui.available_height() < 460.0;
+                                    let section_gap = if compact { 0.0 } else { 4.0 };
+                                    ui.spacing_mut().item_spacing.y = if compact { 3.0 } else { 6.0 };
                                     let avail_w = ui.available_width().max(180.0);
+                                    // Keep axis labels legible on short screens. Prefer
+                                    // tighter gaps, then scroll if the controls must wrap.
+                                    let controls_h = if compact { 222.0 } else { 254.0 };
+                                    let wrap_h = if en && avail_w < 480.0 { 48.0 } else { 0.0 };
+                                    let preview_h = (ui.available_height() - controls_h - wrap_h).clamp(184.0, 280.0);
                                     let (prev_outer, prev_resp) = ui.allocate_exact_size(
                                         Vec2::new(avail_w, preview_h),
                                         Sense::hover(),
@@ -3998,9 +4043,9 @@ impl SheetApp {
                                         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
                                     }
 
-                                    ui.add_space(4.0);
+                                    ui.add_space(section_gap);
                                     ui_kit::dialog_section_title(ui, pick("出版配色主题", "Chart Themes"));
-                                    let swatch_gap = 6.0_f32;
+                                    let swatch_gap = if compact { 4.0_f32 } else { 6.0 };
                                     let swatch_cols: usize = if avail_w >= if en { 420.0 } else { 360.0 } {
                                         4
                                     } else if avail_w >= 260.0 {
@@ -4073,9 +4118,9 @@ impl SheetApp {
                                         }
                                     });
 
-                                    ui.add_space(4.0);
+                                    ui.add_space(section_gap);
                                     ui_kit::dialog_card_frame(pal)
-                                        .inner_margin(egui::Margin::symmetric(10, 7))
+                                        .inner_margin(egui::Margin::symmetric(10, if compact { 4 } else { 7 }))
                                         .show(ui, |ui| {
                                             ui.set_width(ui.available_width());
                                             let input_w = (ui.available_width()
@@ -4110,7 +4155,7 @@ impl SheetApp {
                                                     }
                                                     ui.end_row();
                                                 });
-                                            ui.add_space(4.0);
+                                            ui.add_space(section_gap);
                                             ui.horizontal_wrapped(|ui| {
                                                 ui.spacing_mut().item_spacing = Vec2::new(10.0, 5.0);
                                                 if ui_kit::checkbox(
@@ -4150,7 +4195,7 @@ impl SheetApp {
                                                     needs_rebuild = true;
                                                 }
                                             });
-                                            ui.add_space(4.0);
+                                            ui.add_space(section_gap);
                                             ui.horizontal_wrapped(|ui| {
                                                 ui.label(
                                                     egui::RichText::new(pick("尺寸模式：", "Sizing:"))
@@ -4186,6 +4231,11 @@ impl SheetApp {
                             });
                             ui_kit::scroll_to_focused_control(ui);
                         });
+                    #[cfg(test)]
+                    ctx.data_mut(|d| d.insert_temp(
+                        egui::Id::new("chart_wizard_extents"),
+                        (_body.content_size, _body.inner_rect.size()),
+                    ));
                 });
 
                 let summary_text = if en {
@@ -4208,7 +4258,7 @@ impl SheetApp {
                     if ui_kit::primary_button(ui, pick("插入图表", "Insert Chart")).clicked() {
                         commit = true;
                     }
-                    let rem_w = ui.available_width();
+                    let rem_w = ui.available_size_before_wrap().x;
                     if rem_w > 48.0 {
                         ui.allocate_ui_with_layout(
                             Vec2::new(rem_w, 32.0),
@@ -4352,6 +4402,7 @@ impl SheetApp {
             self.chart_studio.source_edit_revision = self.doc_gen;
             if changed || self.chart_studio.source_edit_key.as_ref().is_none_or(|key| key.range != range) {
                 self.chart_studio.source_edit_buf.clone_from(&range);
+                self.chart_studio.picked_source = None;
                 self.chart_studio.source_edit_key = Some(ChartSourceKey {
                     doc_uid: self.doc_uid,
                     sheet_id,
@@ -4623,10 +4674,21 @@ impl SheetApp {
         if trigger_switch_rc {
             self.switch_selected_chart_row_col();
         }
+        if trigger_apply_source && self.chart_studio.picked_source.as_ref().is_some_and(|source| {
+            !self.picked_range_valid(source, &self.chart_studio.source_edit_buf)
+        }) {
+            self.set_status_warn(pick(
+                "所选图表数据区域已失效，请重新拾取",
+                "The selected chart source changed. Pick the range again.",
+            ));
+            return;
+        }
         // Imported charts often have only per-series references. Their inferred
         // bounding box cannot reconstruct a custom series order or omitted ranges.
         if trigger_apply_source && self.chart_studio.source_edit_key.as_ref().is_some_and(|key| {
-            !key.range.is_empty() && key.range == self.chart_studio.source_edit_buf.trim()
+            same_chart_source(
+                &key.range, self.chart_studio.source_edit_buf.trim(), &self.wb.sheets, self.sheet_idx,
+            )
         }) {
             trigger_apply_source = false;
             trigger_refresh_refs = true;
@@ -5440,6 +5502,135 @@ impl SheetApp {
         });
     }
 
+    pub(crate) fn pause_chart_pick(&mut self) -> Option<ChartPickState> {
+        self.flush_chart_pending_undo();
+        let chart = self.interaction.selected_chart()?;
+        let sheet = self.wb.sheet(self.sheet_idx);
+        let current = sheet.charts.get(chart)?;
+        let key = self.chart_studio.source_edit_key.as_ref()?;
+        if key.doc_uid != self.doc_uid
+            || key.sheet_id != sheet.identity
+            || key.chart_uid != current.uid.raw()
+        {
+            return None;
+        }
+        let transposed = current.style.switch_row_col;
+        let state = ChartPickState {
+            key: self.chart_studio.source_edit_key.take()?,
+            revision: self.doc_gen,
+            chart,
+            series: self.chart_studio.selected_series,
+            chart_tab: self.chrome.ribbon_tab == 101,
+            transposed,
+            draft: std::mem::take(&mut self.chart_studio.source_edit_buf),
+            dirty: self.chart_studio.source_edit_dirty,
+            picked: self.chart_studio.picked_source.take(),
+        };
+        self.clear_canvas_focus();
+        Some(state)
+    }
+
+    pub(crate) fn resume_chart_pick(&mut self, state: ChartPickState) -> bool {
+        // Individual series have no stable ID. Reject an intervening edit
+        // rather than applying the result to another series at the same index.
+        let sheet = self.wb.sheet(self.sheet_idx);
+        if self.doc_uid != state.key.doc_uid
+            || self.doc_gen != state.revision
+            || sheet.identity != state.key.sheet_id
+            || sheet.charts.get(state.chart).is_none_or(|c| c.uid.raw() != state.key.chart_uid)
+        {
+            self.set_status_warn(pick(
+                "图表或数据已变更，请重新拾取",
+                "Chart or data changed. Pick the range again.",
+            ));
+            return false;
+        }
+        self.set_canvas_focus(crate::app_state::CanvasFocus::Chart(state.chart));
+        self.open_chart_studio_for_selected();
+        if state.chart_tab {
+            self.chrome.ribbon_tab = 101;
+        }
+        let studio = &mut self.chart_studio;
+        studio.active_tab = ChartStudioTab::Data;
+        studio.selected_series = state.series;
+        studio.source_edit_key = Some(state.key);
+        studio.source_edit_revision = state.revision;
+        studio.source_edit_buf = state.draft;
+        studio.source_edit_dirty = state.dirty;
+        studio.picked_source = state.picked;
+        true
+    }
+
+    pub(crate) fn chart_pick_valid(
+        &self,
+        field: PickField,
+        rect: (u32, u32, u32, u32),
+        chart: Option<&ChartPickState>,
+    ) -> Result<(), &'static str> {
+        let transposed = match field {
+            PickField::ChartWizard => {
+                if rect.0 == rect.2 && rect.1 == rect.3 {
+                    return Err(pick("请选择至少两个单元格", "Select at least two cells"));
+                }
+                self.chart_studio.wizard.as_ref().map(|w| w.switch_row_col)
+            }
+            PickField::ChartSource => chart.map(|state| state.transposed),
+            _ => None,
+        }.ok_or_else(|| pick("图表已关闭", "Chart closed"))?;
+        if !sheetcore::chart_engine::chart_selection_supported(rect, transposed) {
+            return Err(pick(
+                "图表源区域过大，请选择不超过 2,097,152 个单元格且不超过 4,096 个系列的区域",
+                "Chart range too large. Select up to 2,097,152 cells and 4,096 series.",
+            ));
+        }
+        Ok(())
+    }
+
+    fn draw_chart_reference_fields(
+        &mut self,
+        ui: &mut egui::Ui,
+        ci: usize,
+        si: usize,
+        snap: &Chart,
+    ) {
+        let label_w = if is_en() { 78.0 } else { 54.0 };
+        let mut row = |field: PickField, label: &str, original: &str, assign: fn(&mut Series, String)| {
+            let action = if field == PickField::ChartBubble { "修改气泡引用" } else { "修改系列引用" };
+            ui.horizontal(|ui| {
+                studio_field_label(ui, label, label_w);
+                let mut value = original.to_owned();
+                let edit = ui.push_id((snap.uid.raw(), si, field), |ui| {
+                    ui_kit::pick_input(ui, &mut value, ui.available_width(), "", field)
+                }).inner;
+                if edit.changed() {
+                    if ui_kit::picked_sheet(ui.ctx(), field).is_some() {
+                        self.mutate_chart_at(ci, action, |chart| {
+                            let Some(series) = chart.series.get_mut(si) else { return false };
+                            assign(series, value);
+                            true
+                        });
+                    } else {
+                        self.live_edit_chart(ci, action, |chart| {
+                            if let Some(series) = chart.series.get_mut(si) {
+                                assign(series, value);
+                            }
+                        });
+                    }
+                }
+                if edit.lost_focus() {
+                    self.flush_chart_pending_undo();
+                }
+            });
+        };
+        let s = &snap.series[si];
+        row(PickField::ChartName, pick("名称引用", "Name Ref"), &s.name_ref, |s, v| s.name_ref = v);
+        row(PickField::ChartCategory, pick("分类引用", "Category Ref"), &s.cat_ref, |s, v| s.cat_ref = v);
+        row(PickField::ChartValues, pick("数值引用", "Values Ref"), &s.val_ref, |s, v| s.val_ref = v);
+        if snap.kind == ChartKind::Bubble {
+            row(PickField::ChartBubble, pick("气泡大小", "Bubble Size"), &s.size_ref, |s, v| s.size_ref = v);
+        }
+    }
+
     fn draw_studio_tab_data(
         &mut self,
         ui: &mut egui::Ui,
@@ -5458,23 +5649,33 @@ impl SheetApp {
             let avail = ui.available_width();
             let apply_w = if en { 52.0_f32 } else { 46.0_f32 };
             let refresh_w = if en { 60.0_f32 } else { 46.0_f32 };
-            let src_w = (avail - apply_w - refresh_w - 12.0).max(88.0);
             ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 4.0;
+                let src_w = avail - apply_w - refresh_w - 2.0 * ui.spacing().item_spacing.x;
                 // egui 的光标、输入法与文本撤销状态也要跟随数据源切换。
                 let editor_id = ui.make_persistent_id(("chart_source", &self.chart_studio.source_edit_key));
                 let r_src = ui.push_id(editor_id, |ui| {
-                    ui_kit::singleline_input(
+                    ui_kit::pick_input(
                         ui,
                         &mut self.chart_studio.source_edit_buf,
                         src_w,
                         pick("例如 A1:D12", "e.g. A1:D12"),
+                        PickField::ChartSource,
                     )
                 }).inner;
-                if r_src.changed() {
+                if let Some(source) = ui_kit::picked_sheet(ui.ctx(), PickField::ChartSource) {
+                    // The picker fills a draft. Only Apply or a subsequent edit
+                    // should replace the existing chart's data and series.
+                    self.chart_studio.picked_source = Some(source);
+                    self.chart_studio.source_edit_dirty = false;
+                } else if r_src.changed() {
+                    self.chart_studio.picked_source = None;
                     self.chart_studio.source_edit_dirty = true;
                 }
                 let submitted = ui_kit::text_edit_enter_submitted(ui, &r_src);
-                if r_src.lost_focus() || submitted {
+                if (r_src.lost_focus() || submitted)
+                    && !ui_kit::pick_requested(ui.ctx(), PickField::ChartSource)
+                {
                     self.flush_chart_pending_undo();
                     if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
                         self.chart_studio.clear_source_editor();
@@ -5865,70 +6066,7 @@ impl SheetApp {
             }
 
             ui.separator();
-            let mut nref = s.name_ref.clone();
-            let mut cref = s.cat_ref.clone();
-            let mut vref = s.val_ref.clone();
-            let mut zref = s.size_ref.clone();
-            let ref_lbl_w = if en { 78.0_f32 } else { 54.0_f32 };
-            let ref_w = (avail - ref_lbl_w - 6.0).max(100.0);
-            ui.horizontal(|ui| {
-                studio_field_label(ui, pick("名称引用", "Name Ref"), ref_lbl_w);
-                let r1 = ui_kit::singleline_edit(ui, &mut nref, |te| te.desired_width(ref_w));
-                if r1.changed() {
-                    self.live_edit_chart(ci, "修改系列引用", |ch| {
-                        if let Some(t) = ch.series.get_mut(si) {
-                            t.name_ref = nref;
-                        }
-                    });
-                }
-                if r1.lost_focus() {
-                    self.flush_chart_pending_undo();
-                }
-            });
-            ui.horizontal(|ui| {
-                studio_field_label(ui, pick("分类引用", "Category Ref"), ref_lbl_w);
-                let r2 = ui_kit::singleline_edit(ui, &mut cref, |te| te.desired_width(ref_w));
-                if r2.changed() {
-                    self.live_edit_chart(ci, "修改系列引用", |ch| {
-                        if let Some(t) = ch.series.get_mut(si) {
-                            t.cat_ref = cref;
-                        }
-                    });
-                }
-                if r2.lost_focus() {
-                    self.flush_chart_pending_undo();
-                }
-            });
-            ui.horizontal(|ui| {
-                studio_field_label(ui, pick("数值引用", "Values Ref"), ref_lbl_w);
-                let r3 = ui_kit::singleline_edit(ui, &mut vref, |te| te.desired_width(ref_w));
-                if r3.changed() {
-                    self.live_edit_chart(ci, "修改系列引用", |ch| {
-                        if let Some(t) = ch.series.get_mut(si) {
-                            t.val_ref = vref;
-                        }
-                    });
-                }
-                if r3.lost_focus() {
-                    self.flush_chart_pending_undo();
-                }
-            });
-            if snap.kind == ChartKind::Bubble {
-                ui.horizontal(|ui| {
-                    studio_field_label(ui, pick("气泡大小", "Bubble Size"), ref_lbl_w);
-                    let r4 = ui_kit::singleline_edit(ui, &mut zref, |te| te.desired_width(ref_w));
-                    if r4.changed() {
-                        self.live_edit_chart(ci, "修改气泡引用", |ch| {
-                            if let Some(t) = ch.series.get_mut(si) {
-                                t.size_ref = zref;
-                            }
-                        });
-                    }
-                    if r4.lost_focus() {
-                        self.flush_chart_pending_undo();
-                    }
-                });
-            }
+            self.draw_chart_reference_fields(ui, ci, si, snap);
             if ui_kit::compact_button_sized(
                 ui,
                 pick("按引用立即重读数据", "Reload Data from References"),
@@ -7658,10 +7796,10 @@ impl SheetApp {
         let mgr_w = if en { 640.0_f32 } else { 560.0_f32 };
         ui_kit::window(ctx, pick("图表管理", "Chart Manager"), mgr_w)
             .collapsible(false)
-            .default_width(mgr_w)
+            .resizable(true)
             .open(&mut open)
             .show(ctx, |ui| {
-                ui.horizontal(|ui| {
+                ui.horizontal_wrapped(|ui| {
                     ui.label(if en {
                         format!("{} chart(s) on this worksheet", charts.len())
                     } else {
@@ -7704,17 +7842,15 @@ impl SheetApp {
                             ui.visuals_mut().widgets = base_widgets;
                             ui.spacing_mut().item_spacing.y = 4.0;
                             for (i, ch) in charts.iter().enumerate() {
+                                if i > 0 {
+                                    ui.separator();
+                                }
                                 ui.horizontal(|ui| {
                                     let title = if ch.title.is_empty() {
                                         chart_kind_label(ch.kind)
                                     } else {
                                         ch.title.as_str()
                                     };
-                                    ui.label(
-                                        egui::RichText::new(format!("{}. {title}", i + 1))
-                                            .font(ui_kit::medium_in(ui.ctx(), ui_kit::T_BODY))
-                                            .color(pal.text),
-                                    );
                                     let loc_desc = match ch.placement {
                                         ChartPlacement::FreeSize {
                                             width_emu,
@@ -7740,17 +7876,33 @@ impl SheetApp {
                                             cell_name(ch.anchor.2, ch.anchor.3)
                                         ),
                                     };
-                                    ui.label(
-                                        egui::RichText::new(if en {
-                                            format!("{} series · {loc_desc}", ch.series_len)
-                                        } else {
-                                            format!("{}系列 · {loc_desc}", ch.series_len)
-                                        })
-                                        .size(11.0)
-                                        .color(pal.text_weak),
+                                    let details = if en {
+                                        format!("{} series · {loc_desc}", ch.series_len)
+                                    } else {
+                                        format!("{}系列 · {loc_desc}", ch.series_len)
+                                    };
+                                    // 工作簿中的长标题可悬停查看全文，始终给位置和操作留出空间。
+                                    let width = ui.available_width() - ui.spacing().item_spacing.x;
+                                    let details_w = (width * 0.45).min(190.0);
+                                    ui.allocate_ui_with_layout(
+                                        Vec2::new(width - details_w, 22.0),
+                                        egui::Layout::left_to_right(egui::Align::Center),
+                                        |ui| {
+                                            ui.add(egui::Label::new(
+                                                egui::RichText::new(format!("{}. {title}", i + 1))
+                                                    .font(ui_kit::medium_in(ui.ctx(), ui_kit::T_BODY))
+                                                    .color(pal.text),
+                                            ).truncate());
+                                        },
                                     );
+                                    ui.add(egui::Label::new(
+                                        egui::RichText::new(details).size(11.0).color(pal.text_weak),
+                                    ).truncate());
+                                });
+                                ui.scope(|ui| {
+                                    ui.spacing_mut().item_spacing.x = 6.0;
                                     ui.with_layout(
-                                        egui::Layout::right_to_left(egui::Align::Center),
+                                        egui::Layout::right_to_left(egui::Align::Center).with_main_wrap(true),
                                         |ui| {
                                             if ui_kit::compact_danger_button(
                                                 ui,
@@ -8603,7 +8755,7 @@ mod tests {
         }
     }
 
-    fn seed_sales_sheet(app: &mut SheetApp) {
+    pub(super) fn seed_sales_sheet(app: &mut SheetApp) {
         let sh = app.wb.sheet_mut(0);
         let headers = ["月份", "营收", "利润率"];
         for (c, h) in headers.iter().enumerate() {
@@ -9782,6 +9934,8 @@ mod tests {
                 (1920.0_f32, 1080.0_f32, 1.0_f32, true),
                 (1280.0, 800.0, 1.0, true),
                 (1280.0, 720.0, 1.25, true),
+                (1280.0, 720.0, 1.5, true),
+                (1092.0, 614.0, 1.0, true),
                 (1024.0, 600.0, 1.0, false),
                 (760.0, 420.0, 1.5, false),
                 (560.0, 480.0, 1.0, false),
@@ -9835,6 +9989,16 @@ mod tests {
                 );
 
                 if expect_full_unscrolled {
+                    let (content, viewport) = ctx.data(|d| {
+                        d.get_temp::<(Vec2, Vec2)>(egui::Id::new("chart_wizard_extents")).unwrap()
+                    });
+                    assert!(
+                        content.x <= viewport.x && content.y <= viewport.y,
+                        "{lang:?} {width}x{height}@{scale}: wizard body {content:?} exceeds {viewport:?}"
+                    );
+                    let last = crate::i18n::pick("贴合单元格", "Fit to Cells");
+                    let preset = find_visible_text(&out, last).expect("last sizing preset must be visible");
+                    assert!(dlg_rect.contains_rect(preset) && preset.bottom() < ok_rect.top());
                     // 常规屏下一屏直接可见全部 8 套配色（4×2 两行）以及底部选项复选框
                     let mut theme_ys: Vec<f32> = Vec::new();
                     for &tid in ChartThemeId::all() {
@@ -10055,6 +10219,43 @@ mod tests {
     }
 
     #[test]
+    fn chart_manager_keeps_long_titles_clear_of_actions() {
+        let _env = TestEnv::new("chart-manager-long-title");
+        let ctx = egui::Context::default();
+        crate::install_fonts(&ctx);
+        let mut app = SheetApp::new_with_context(&ctx, None);
+        seed_sales_sheet(&mut app);
+        app.sel = (0, 0);
+        app.sel_end = (4, 2);
+        app.open_chart_create_wizard(None);
+        let mut chart = app.chart_studio.wizard.take().unwrap().preview_chart;
+        chart.title = "Quarterly revenue and net profit by department ".repeat(12);
+        app.insert_chart_in_memory(chart);
+        app.dialogs.collab_chart_app.chart_mgr = true;
+        for width in [1280.0, 506.0] {
+            let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(width, 480.0));
+            let mut texts = Vec::new();
+            for _ in 0..5 {
+                let out = ctx.run(egui::RawInput { screen_rect: Some(screen), ..Default::default() },
+                    |ctx| app.draw_modern_chart_manager(ctx));
+                texts.clear();
+                for shape in &out.shapes {
+                    collect_text_rects(std::slice::from_ref(&shape.shape), &mut texts);
+                }
+            }
+            let title = texts.iter().find(|(t, _)| t.starts_with("1. Quarterly")).unwrap().1;
+            let mut prev = title;
+            for label in [crate::i18n::pick("设计器", "Design"), "SVG", crate::i18n::pick("复制", "Duplicate"),
+                crate::i18n::pick("删除", "Delete")] {
+                let rect = texts.iter().find(|(t, _)| t == label).unwrap_or_else(|| panic!("{label}")).1;
+                assert!(screen.contains_rect(rect) && !prev.intersects(rect) && rect.top() > title.bottom(),
+                    "{label} {rect:?} {prev:?} {title:?}");
+                prev = rect;
+            }
+        }
+    }
+
+    #[test]
     fn chart_manager_empty_state_omits_ghost_frame_and_opens_wizard() {
         fn collect_shapes(
             shapes: &[egui::epaint::Shape],
@@ -10254,7 +10455,7 @@ mod tests {
         assert!(app.status.contains("数据"), "status should guide user to select data: {}", app.status);
     }
 
-    fn collect_text_rects(shapes: &[egui::epaint::Shape], out: &mut Vec<(String, Rect)>) {
+    pub(super) fn collect_text_rects(shapes: &[egui::epaint::Shape], out: &mut Vec<(String, Rect)>) {
         for s in shapes {
             match s {
                 egui::epaint::Shape::Text(t) => {
@@ -11855,6 +12056,9 @@ mod tests {
 
 #[cfg(test)]
 mod m4x18;
+
+#[cfg(test)]
+mod range_picker_tests;
 
 #[cfg(test)]
 mod m5p2c_q;

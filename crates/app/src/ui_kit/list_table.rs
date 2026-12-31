@@ -103,6 +103,7 @@ pub(crate) fn list_table(
     egui::ScrollArea::vertical()
         .id_salt("rows")
         .max_height(inner.height() - HEADER_H)
+        .min_scrolled_height(0.0)
         .auto_shrink([false, false])
         .show_rows(&mut body, row_h, rows, |ui, range| {
             ui.visuals_mut().widgets = base_widgets;
@@ -141,22 +142,28 @@ pub(crate) fn list_link(ui: &mut egui::Ui, text: String) -> egui::Response {
     ui.link(egui::RichText::new(text).size(12.0).color(color))
 }
 
-/// 列表占满剩余高度，其下的表单、提示和按钮始终可见。`rest` 的高度按实际内容测量，
-/// 出现错误提示时由列表让出空间。外层 `Dlg` 须设 `.scrollable(false)`，避免两条滚动条并排。
+/// 列表占满剩余高度，出现错误提示时让出空间。若保留一行列表后仍放不下表单，
+/// 表单自己滚动，避免按钮出界。外层 `Dlg` 须设 `.scrollable(false)`，避免两条滚动条并排。
 pub(crate) fn list_above(
     ui: &mut egui::Ui,
     id: &str,
-    min_list_h: f32,
+    row_h: f32,
     list: impl FnOnce(&mut egui::Ui, f32),
     rest: impl FnOnce(&mut egui::Ui),
 ) {
     let key = egui::Id::new(("list_above_rest", id));
     let known = ui.data(|d| d.get_temp::<f32>(key));
-    let height = (ui.available_height() - known.unwrap_or(66.0)).max(min_list_h).floor();
-    list(ui, height);
-    let list_bottom = ui.min_rect().bottom();
-    rest(ui);
-    let used = (ui.min_rect().bottom() - list_bottom).max(0.0).ceil();
+    let minimum = list_table_height(1, row_h);
+    let height = (ui.available_height() - known.unwrap_or(66.0)).floor();
+    list(ui, height.max(minimum));
+    // 只有确实放不下表单时才创建第二个滚动区，普通窗口保留原来的焦点和点击路径。
+    let used = if height < minimum {
+        super::scroll_dialog_body(ui, ui.available_height(), rest).y.ceil()
+    } else {
+        let list_bottom = ui.min_rect().bottom();
+        rest(ui);
+        (ui.min_rect().bottom() - list_bottom).max(0.0).ceil()
+    };
     if known.is_none_or(|k| (k - used).abs() > 0.5) {
         ui.data_mut(|d| d.insert_temp(key, used));
         ui.ctx().request_discard("list_above_height");
@@ -166,6 +173,43 @@ pub(crate) fn list_above(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn one_visible_row_can_scroll_to_the_last_action() {
+        let _env = crate::test_env::TestEnv::new("dialog-list-one-row");
+        let ctx = egui::Context::default();
+        let mut pointer = egui::Pos2::ZERO;
+        let mut visible = [false; 2];
+        for frame in 0..20 {
+            let mut input = egui::RawInput::default();
+            if frame >= 2 {
+                input.events.push(egui::Event::PointerMoved(pointer));
+                input.events.push(egui::Event::MouseWheel {
+                    unit: egui::MouseWheelUnit::Point, delta: Vec2::new(0.0, -120.0),
+                    modifiers: egui::Modifiers::NONE,
+                });
+            }
+            let _ = ctx.run(input, |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    ui.set_height(120.0);
+                    ui.spacing_mut().item_spacing.y = 0.0;
+                    list_above(ui, "short", 34.0, |ui, height| {
+                        list_table(ui, "short_rows", &[ListCol::Flex("Action", 1.0)], 2, 34.0, height,
+                            |ui, row, _| {
+                                let button = super::super::compact_button(ui, "Edit");
+                                if frame == 1 && row == 0 {
+                                    pointer = button.rect.center();
+                                }
+                                if frame >= 1 && ui.clip_rect().contains_rect(button.rect) {
+                                    visible[row] = true;
+                                }
+                            });
+                    }, |ui| { ui.allocate_space(Vec2::new(100.0, 190.0)); });
+                });
+            });
+        }
+        assert_eq!(visible, [true, true]);
+    }
 
     #[test]
     fn columns_fill_the_row_without_overlap() {

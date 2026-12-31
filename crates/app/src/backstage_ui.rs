@@ -904,7 +904,7 @@ pub(crate) fn show_options_dialog(
                 pick("更新与协作", "Updates & Collab"),
                 pick("错误检查", "Error Checking"),
             ];
-            let body_h = (ctx.screen_rect().height() - 164.0).clamp(240.0, 640.0);
+            let body_h = ui_kit::body_height_above_footer(ui).min(640.0);
             let mut body = ui_kit::dialog_side_tabs(ui, opts.tab, &tab_labels, body_h);
             egui::ScrollArea::vertical()
                 .id_salt(("options_tab_body", *opts.tab))

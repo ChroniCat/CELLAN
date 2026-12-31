@@ -2,13 +2,15 @@
 //!
 //! 支持：逗号/制表符/分号自动判别、双引号包裹、字段内换行、`""` 转义。
 
+/// 自动识别会尝试的分隔符。用其中之一导出时，含任何一个的字段都加引号，否则自己导出的文件会被认错。
+const SNIFF_DELIMS: [char; 3] = [',', '\t', ';'];
+
 /// 按引号外的分隔符统计逻辑记录。限制样本大小，避免预览时扫描整份文件。
 pub fn sniff(text: &str) -> char {
     sniff_with_quote(text, '"')
 }
 
 pub fn sniff_with_quote(text: &str, quote: char) -> char {
-    const DELIMS: [char; 3] = [',', '\t', ';'];
     const SAMPLE_BYTES: usize = 256 * 1024;
     const SAMPLE_ROWS: usize = 32;
     let text = text.strip_prefix('\u{feff}').unwrap_or(text);
@@ -42,7 +44,7 @@ pub fn sniff_with_quote(text: &str, quote: char) -> char {
             row = [0; 3];
             preceding_delim = None;
             at_start = true;
-        } else if let Some(i) = DELIMS.iter().position(|&delim| b == delim) {
+        } else if let Some(i) = SNIFF_DELIMS.iter().position(|&delim| b == delim) {
             row[i] += 1;
             // 行首或候选分隔符后开启的引号字段，闭引号后只能接同一分隔符或换行。
             // 不能让小数逗号的列数更稳定这一点压过严格解析器的语法约束。
@@ -74,7 +76,7 @@ pub fn sniff_with_quote(text: &str, quote: char) -> char {
     // 同分时优先覆盖更多行、紧邻引号和列数较多的分隔符，最后沿用逗号、制表符、分号的顺序。
     let mut best = (false, 0, 0, 0, 0);
     let mut delimiter = ',';
-    for (i, candidate) in DELIMS.into_iter().enumerate() {
+    for (i, candidate) in SNIFF_DELIMS.into_iter().enumerate() {
         let widths = records.iter().map(|r| r[i]).filter(|&count| count > 0);
         let coverage = widths.clone().count();
         let (agree, width) = widths
@@ -1451,6 +1453,11 @@ pub fn write_csv_escaped_bytes(out: &mut Vec<u8>, s: &str, delim: char) {
         out.extend_from_slice(bytes);
         return;
     }
+    write_csv_quoted_bytes(out, s);
+}
+
+fn write_csv_quoted_bytes(out: &mut Vec<u8>, s: &str) {
+    let bytes = s.as_bytes();
     out.push(b'"');
     let mut pos = 0usize;
     while pos < bytes.len() {
@@ -1499,6 +1506,9 @@ fn encode_chunk<'a>(text: &'a str, encoding: Encoding, scratch: &'a mut Vec<u8>)
 
 /// Stream the approved encoding directly. Only one field, a bounded run of
 /// delimiters and the file buffer are retained, independent of the row count.
+///
+/// 只有一列时，空行和纯空白行写成带引号的字段。读取端会跳过没有引号的单字段空行，
+/// 直接写空行会让后面的数据上移。
 fn write_encoded_csv(
     sheet: &crate::model::Sheet,
     styles: &crate::style::StyleTable,
@@ -1521,6 +1531,16 @@ fn write_encoded_csv(
     };
     let mut scratch = Vec::new();
     let newline = encode_chunk("\n", encoding, &mut scratch).into_owned();
+    let empty_field = encode_chunk("\"\"", encoding, &mut scratch).into_owned();
+    let single_column = max_c == 0;
+    // 竖线等分隔符本来就要手动选，多加引号帮不上识别，只会让简单切分的接收方读到引号。
+    // 单列文件里没有分隔符，读取时总是自动识别。
+    let sniffed = single_column || SNIFF_DELIMS.contains(&delim);
+    let candidates = SNIFF_DELIMS.into_iter().filter(|_| sniffed);
+    let mut quoted_ascii = [false; 256];
+    for ch in ['"', '\r', '\n', delim].into_iter().chain(candidates).filter(char::is_ascii) {
+        quoted_ascii[ch as usize] = true;
+    }
     let mut delim_utf8 = [0; 4];
     let delim_bytes = encode_chunk(delim.encode_utf8(&mut delim_utf8), encoding, &mut scratch);
     let width = delim_bytes.len();
@@ -1540,11 +1560,13 @@ fn write_encoded_csv(
 
     for r in 0..=max_r {
         let mut last_col = 0u32;
+        let mut row_has_field = false;
         while let Some(&(pos, view)) = it.peek() {
             if pos.row != r {
                 break;
             }
             let _ = it.next();
+            row_has_field = true;
             write_gap(&mut writer, pos.col - last_col)?;
             last_col = pos.col;
             buf.clear();
@@ -1577,9 +1599,12 @@ fn write_encoded_csv(
                 owned => buf.extend_from_slice(crate::style::format_value_in(date_system, owned, fmt).as_bytes()),
             }
             let raw = std::str::from_utf8(&buf).map_err(std::io::Error::other)?;
-            let buf = if raw.contains([delim, '"', '\r', '\n']) {
+            let quoted = raw.bytes().any(|b| quoted_ascii[b as usize])
+                || (!delim.is_ascii() && raw.contains(delim))
+                || (single_column && raw.trim().is_empty());
+            let buf = if quoted {
                 escaped.clear();
-                write_csv_escaped_bytes(&mut escaped, raw, delim);
+                write_csv_quoted_bytes(&mut escaped, raw);
                 &escaped
             } else {
                 &buf
@@ -1590,6 +1615,9 @@ fn write_encoded_csv(
                 let text = std::str::from_utf8(&buf).map_err(std::io::Error::other)?;
                 writer.write_all(&encode_chunk(text, encoding, &mut scratch))?;
             }
+        }
+        if single_column && !row_has_field {
+            writer.write_all(&empty_field)?;
         }
         write_gap(&mut writer, max_c - last_col)?;
         writer.write_all(&newline)?;
@@ -1781,3 +1809,6 @@ mod bounded_summary_cases {
         }
     }
 }
+
+#[cfg(test)]
+mod export_roundtrip_cases;

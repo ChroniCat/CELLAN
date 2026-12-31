@@ -245,6 +245,8 @@ pub(crate) struct PrintStudioState {
     pub facing_pages: bool,
     /// 左侧缩略图导航条
     pub show_thumbnails: bool,
+    /// 用户调过滑杆或明确点选 100% 后，改变窗口大小也保留该预览倍率。
+    manual_preview_zoom: bool,
     /// 纸面可拖拽页边距参考线
     pub show_margin_guides: bool,
     /// 高清 PNG 导出 DPI（150 或 300）
@@ -291,6 +293,7 @@ impl Default for PrintStudioState {
             collate: true,
             facing_pages: false,
             show_thumbnails: true,
+            manual_preview_zoom: false,
             show_margin_guides: true,
             png_dpi: 300,
             watermark_open: false,
@@ -1132,7 +1135,71 @@ pub(crate) fn sheet_print_objects_fingerprint(sheet: &sheetcore::Sheet) -> u64 {
     h.finish()
 }
 
+/// 保证预览工具条有足够宽度容纳翻页与缩放，短屏也能操作两栏各自的滚动区。
+/// 只有屏幕或用户调整后的窗口放不下两栏时才让整个工作区滚动，关闭按钮留在外面。
+fn studio_panels(
+    ui: &mut egui::Ui,
+    left_w: f32,
+    add: impl FnOnce(&mut egui::Ui, f32, f32),
+) {
+    let min_w = left_w + 372.0; // 分隔线及间距 + 双行工具条
+    let available_h = ui_kit::body_height_above_footer(ui);
+    let body_h = (available_h - 10.0).max(224.0);
+    let draw = |ui: &mut egui::Ui| {
+        ui.set_min_size(Vec2::new(min_w, body_h));
+        let top = ui.cursor().top();
+        ui.horizontal_top(|ui| add(ui, top, body_h));
+    };
+    if ui.available_width() < min_w || available_h < body_h {
+        ui_kit::body_above_footer(ui, draw);
+    } else {
+        draw(ui);
+    }
+}
+
 impl PrintStudioState {
+    /// 在预览台完成布局后绘制工具条的缩放区，自动适应只影响本帧的纸张显示。
+    fn preview_zoom_controls(
+        &mut self,
+        ui: &mut egui::Ui,
+        requested: &mut f32,
+        desk: Vec2,
+        paper: Vec2,
+        facing: bool,
+    ) -> f32 {
+        let tr = crate::i18n::pick;
+        let mut zoom = if self.manual_preview_zoom || *requested != 1.0 {
+            requested.clamp(0.1, 2.2)
+        } else {
+            // 留出两侧阴影和像素取整余量，双页间距与下方画布一致。
+            let available = desk - Vec2::splat(24.0);
+            let page_w = if facing { (available.x - 16.0) * 0.5 } else { available.x };
+            let fit = (page_w / paper.x).min(available.y / paper.y);
+            ((fit * 100.0).floor() / 100.0).clamp(0.1, 1.0)
+        };
+        let reset = ui_kit::pill(
+            ui,
+            &format!("{:.0}%", zoom * 100.0),
+            tr("重置预览缩放为 100%", "Reset preview zoom to 100%"),
+        )
+        .clicked();
+        if reset {
+            zoom = 1.0;
+        }
+        if ui_kit::vector_zoom_slider(
+            ui,
+            "print_preview_zoom",
+            &mut zoom,
+            96.0,
+            tr("打印预览缩放", "Print preview zoom"),
+        ) || reset {
+            zoom = zoom.clamp(0.1, 2.2);
+            *requested = zoom;
+            self.manual_preview_zoom = true;
+        }
+        zoom
+    }
+
     pub(crate) fn clear_sheet_drafts(&mut self) {
         self.drag_margins = None;
         self.watermark_draft = None;
@@ -2268,7 +2335,8 @@ impl SheetApp {
         let studio = ui_kit::window(ctx, tr("打印与出版工作室", "Print & Publish Studio"), studio_w)
             .open(&mut open)
             .dismissible(!child_modal_open)
-            .default_size([studio_w, 680.0_f32])
+            .default_size([studio_w, 700.0_f32])
+            .min_width(if en { 736.0 } else { 708.0 })
             .resizable(true)
             .collapsible(false);
         // Do not paginate, read a cached page or dispatch a print job until adoption.
@@ -2340,10 +2408,7 @@ impl SheetApp {
             .scrollable(false)
             .show(ctx, |ui| {
                 let pal = crate::theme::palette();
-                // Keep the footer and its separator inside the dialog, even on short screens.
-                let body_h = (ui.available_height() - 72.0).max(140.0);
-                let panel_top = ui.cursor().top();
-                ui.horizontal_top(|ui| {
+                studio_panels(ui, left_panel_w, |ui, panel_top, body_h| {
                     // The vertical separator takes the entire row height, even
                     // when the two scroll areas are already shorter.
                     ui.set_max_height(body_h);
@@ -3495,6 +3560,7 @@ impl SheetApp {
                                             }
                                         });
                                     });
+                                    ui_kit::scroll_to_focused_control(ui);
                                 });
                             // 左侧设置区仍有下方内容时绘制底部轻柔渐隐提示，避免底卡看似生硬拦腰截断
                             if pal.theme != crate::theme::AppTheme::HighContrast
@@ -3544,39 +3610,30 @@ impl SheetApp {
                             })
                         });
                     ui.vertical(|ui| {
-                        let avail_w = ui.available_width().max(360.0);
+                        let avail_w = ui.available_width().max(332.0);
                         ui.set_width(avail_w);
 
-                        // 顶部画布工具条（左右分区防撞布局，窄至 920px 弹窗亦零重叠）
-                        let (bar_rect, _) = ui.allocate_exact_size(Vec2::new(avail_w, 28.0), Sense::hover());
+                        // 窄窗口将翻页和缩放移到第二行，保留向前、向后两个按钮。
+                        let compact = avail_w < if en { 660.0 } else { 590.0 };
+                        let (bar_rect, _) = ui.allocate_exact_size(
+                            Vec2::new(avail_w, if compact { 60.0 } else { 28.0 }),
+                            Sense::hover(),
+                        );
+                        let mut nav_rect = bar_rect;
+                        nav_rect.set_top(bar_rect.bottom() - 28.0);
                         let mut right_ui = ui.new_child(
                             egui::UiBuilder::new()
-                                .max_rect(bar_rect)
+                                .max_rect(nav_rect)
                                 .layout(egui::Layout::right_to_left(egui::Align::Center)),
                         );
                         right_ui.spacing_mut().item_spacing.x = 5.0;
-                        let zoom_pct_text = format!("{:.0}%", self.dialogs.page_setup.preview_zoom.clamp(0.45, 2.2) * 100.0);
-                        if ui_kit::pill(
-                            &mut right_ui,
-                            &zoom_pct_text,
-                            tr("重置预览缩放为 100%", "Reset preview zoom to 100%"),
-                        )
-                        .clicked()
-                        {
-                            self.dialogs.page_setup.preview_zoom = 1.0;
-                        }
-                        let mut z = self.dialogs.page_setup.preview_zoom.clamp(0.45, 2.2);
-                        if ui_kit::vector_zoom_slider(
-                            &mut right_ui,
-                            "print_preview_zoom",
-                            &mut z,
-                            96.0,
-                            tr("打印预览缩放", "Print preview zoom"),
-                        ) {
-                            self.dialogs.page_setup.preview_zoom = z.clamp(0.45, 2.2);
-                        }
-                        let left_limit = (right_ui.min_rect().left() - 8.0).max(bar_rect.left() + 120.0);
-                        let left_rect = Rect::from_min_max(bar_rect.min, Pos2::new(left_limit, bar_rect.bottom()));
+                        // 预留 96pt 滑杆、三位百分比和两侧间距。
+                        nav_rect.set_right(bar_rect.right() - 160.0);
+                        let left_rect = if compact {
+                            Rect::from_min_size(bar_rect.min, Vec2::new(avail_w, 28.0))
+                        } else {
+                            nav_rect
+                        };
                         let mut left_ui = ui.new_child(
                             egui::UiBuilder::new()
                                 .max_rect(left_rect)
@@ -3584,7 +3641,8 @@ impl SheetApp {
                         );
                         left_ui.set_clip_rect(left_rect.intersect(ui.clip_rect()));
                         left_ui.spacing_mut().item_spacing.x = 5.0;
-                        let thumb_enabled = total > 1;
+                        // 缩略栏连同边距会占去约 130pt。窄屏临时收起，不改用户偏好。
+                        let thumb_enabled = total > 1 && avail_w >= 430.0;
                         let thumb_resp = left_ui
                             .add_enabled_ui(thumb_enabled, |ui| {
                                 ui_kit::dialog_chip(
@@ -3600,8 +3658,13 @@ impl SheetApp {
                         if thumb_enabled && thumb_resp.clicked() {
                             self.print_studio.show_thumbnails = !self.print_studio.show_thumbnails;
                         }
-                        if !thumb_enabled {
+                        if total == 1 {
                             thumb_resp.on_disabled_hover_text(tr("仅 1 页", "Only 1 page"));
+                        } else if !thumb_enabled {
+                            thumb_resp.on_disabled_hover_text(tr(
+                                "加宽窗口以显示缩略图",
+                                "Widen the window to show thumbnails",
+                            ));
                         } else {
                             thumb_resp.on_hover_text(tr(
                                 "显示/隐藏左侧页面缩略图",
@@ -3631,7 +3694,17 @@ impl SheetApp {
                             self.print_studio.show_margin_guides =
                                 !self.print_studio.show_margin_guides;
                         }
-                        left_ui.separator();
+                        if compact {
+                            left_ui = ui.new_child(
+                                egui::UiBuilder::new()
+                                    .max_rect(nav_rect)
+                                    .layout(egui::Layout::left_to_right(egui::Align::Center)),
+                            );
+                            left_ui.set_clip_rect(nav_rect.intersect(ui.clip_rect()));
+                            left_ui.spacing_mut().item_spacing.x = 5.0;
+                        } else {
+                            left_ui.separator();
+                        }
                         if ui_kit::nav_button(
                             &mut left_ui, None,
                             true,
@@ -3649,15 +3722,18 @@ impl SheetApp {
                         } else {
                             format!("第 {} / {} 页", page_no + 1, total)
                         });
-                        if ui_kit::nav_button(
+                        let next_page = ui_kit::nav_button(
                             &mut left_ui, None,
                             false,
                             page_no + 1 < total,
                             tr("下一页", "Next page"),
-                        )
-                        .clicked()
-                            && page_no + 1 < total
-                        {
+                        );
+                        #[cfg(test)]
+                        ctx.data_mut(|d| d.insert_temp(
+                            egui::Id::new("studio_nav_test_bounds"),
+                            (next_page.rect, left_ui.clip_rect(), bar_rect),
+                        ));
+                        if next_page.clicked() && page_no + 1 < total {
                             let step = if self.print_studio.facing_pages { 2 } else { 1 };
                             goto_page = Some((page_no + step).min(total - 1));
                         }
@@ -3693,10 +3769,10 @@ impl SheetApp {
 
                         let canvas_h = (panel_top + body_h - ui.cursor().top() - 4.0).max(112.0);
                         let thumb_inner_h = canvas_h - 14.0;
-                        let desk_inner_h = canvas_h - 28.0;
+                        let desk_inner_h = canvas_h - 30.0;
                         ui.horizontal_top(|ui| {
                             // 可选左侧缩略图导航栏（严格纵向虚拟化堆叠，圆角卡片 + 激活态 accent 高亮环）
-                            if self.print_studio.show_thumbnails && total > 1 {
+                            if self.print_studio.show_thumbnails && thumb_enabled {
                                 egui::Frame::NONE
                                     .fill(pal.surface_subtle())
                                     .stroke(Stroke::new(1.0f32, pal.card_border))
@@ -3879,33 +3955,33 @@ impl SheetApp {
                                 .inner_margin(egui::Margin::same(14))
                                 .show(ui, |ui| {
                                     ui.vertical(|ui| {
-                                        let desk_inner_w = ui.available_width().max(240.0);
-                                        ui.set_min_size(Vec2::new(desk_inner_w, desk_inner_h));
+                                        let desk_inner_w = ui.available_width().max(1.0);
+                                        let desk_size = Vec2::new(desk_inner_w, desk_inner_h);
+                                        ui.set_min_size(desk_size);
                                         ui.set_max_height(desk_inner_h);
+                                        let base_h = if ops_next.is_some() { 410.0 } else { 510.0 };
+                                        let paper = Vec2::new(base_h * pw / ph.max(1.0), base_h);
+                                        let zoom = self.print_studio.preview_zoom_controls(
+                                            &mut right_ui,
+                                            &mut self.dialogs.page_setup.preview_zoom,
+                                            desk_size,
+                                            paper,
+                                            ops_next.is_some(),
+                                        );
                                         ui.scope(|ui| {
                                             let orig_widgets = ui.visuals().widgets.clone();
                                             ui_kit::style_list_scrollbar(ui);
-                                            egui::ScrollArea::both()
+                                            let _desk = egui::ScrollArea::both()
                                                 .id_salt("studio_paper_desk")
                                                 .max_width(desk_inner_w)
                                                 .max_height(desk_inner_h)
                                                 .auto_shrink([false, false])
                                                 .show(ui, |ui| {
                                                     ui.visuals_mut().widgets = orig_widgets;
-                                                    let base_h = if self.print_studio.facing_pages
-                                                        && ops_next.is_some()
-                                                    {
-                                                        410.0
-                                                    } else {
-                                                        510.0
-                                                    };
-                                                    let page_h = base_h
-                                                        * self
-                                                            .dialogs
-                                                            .page_setup
-                                                            .preview_zoom
-                                                            .clamp(0.45, 2.2);
-                                                    let page_w = page_h * pw / ph.max(1.0);
+                                                    // 纸张之间和四周均显式留白，避免额外的控件间距撑出滚动条。
+                                                    ui.spacing_mut().item_spacing = Vec2::ZERO;
+                                                    let page_h = paper.y * zoom;
+                                                    let page_w = paper.x * zoom;
                                                     let show_guides =
                                                         self.print_studio.show_margin_guides;
                                                     let content_w = if ops_next.is_some() {
@@ -4242,6 +4318,11 @@ impl SheetApp {
                                                     });
                                                     ui.add_space(min_pad + 4.0);
                                                 });
+                                            #[cfg(test)]
+                                            ctx.data_mut(|d| d.insert_temp(
+                                                egui::Id::new("studio_desk_test_bounds"),
+                                                (_desk.inner_rect, _desk.content_size),
+                                            ));
                                         });
                                     });
                                 });
@@ -4387,13 +4468,13 @@ impl SheetApp {
         ui_kit::window(
             ctx,
             tr("页眉和页脚设计器", "Header & Footer"),
-            if en { 660.0_f32 } else { 620.0_f32 },
+            660.0,
         )
             .open(&mut open)
             .resizable(false)
             .show(ctx, |ui| {
                 let pal = crate::theme::palette();
-                ui.spacing_mut().item_spacing = Vec2::new(6.0, 8.0);
+                ui.spacing_mut().item_spacing = Vec2::splat(6.0);
 
                 ui_kit::dialog_card_frame(pal).show(ui, |ui| {
                     ui.set_width(ui.available_width());
@@ -5136,6 +5217,144 @@ mod tests {
         assert!(cache.page_ops.contains_key(&0), "newly loaded page 0 must be cached");
         assert!(!cache.page_ops.contains_key(&7), "now-oldest page 7 must be evicted");
         assert_eq!(app.caches.normal_page_breaks.print_preview_renderer_builds, 1);
+    }
+
+    #[test]
+    fn print_preview_scaled_window_keeps_navigation_reachable() {
+        let _env = TestEnv::new("print-preview-scaled-window");
+        for size in [Vec2::new(506.0, 280.0), Vec2::new(608.0, 336.0)] {
+            let ctx = egui::Context::default();
+            crate::install_fonts(&ctx);
+            let mut app = SheetApp::new_with_context(&ctx, None);
+            for row in [0, 100] {
+                app.wb.sheets[0].set(row, 0, Cell { value: Value::Number(42.0), formula: None });
+            }
+            app.wb.sheets[0].page.row_breaks = vec![50];
+            app.dialogs.page_setup.print_preview = true;
+            app.print_studio.printers_requested = true;
+            let screen = Rect::from_min_size(Pos2::ZERO, size);
+            let draw = |app: &mut SheetApp, frame: u32, events| {
+                ctx.run(egui::RawInput {
+                    screen_rect: Some(screen),
+                    time: Some(frame as f64 * 0.1),
+                    events,
+                    ..Default::default()
+                }, |ctx| {
+                    ui_kit::reset_dialog_blocking(ctx);
+                    app.draw_print_studio(ctx);
+                })
+            };
+            for frame in 0..4 {
+                draw(&mut app, frame, vec![]);
+            }
+            let (setup, clip) = app.print_studio.last_page_setup_btn_rect.unwrap();
+            assert!(clip.contains_rect(setup) && screen.contains_rect(setup));
+            // 在左侧固定工具条上横向滚动，将右侧的整组翻页、缩放控件带入视口。
+            draw(&mut app, 4, vec![
+                egui::Event::PointerMoved(setup.center()),
+                egui::Event::MouseWheel {
+                    unit: egui::MouseWheelUnit::Point,
+                    delta: Vec2::new(-900.0, 0.0),
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ]);
+            for frame in 5..8 {
+                draw(&mut app, frame, vec![]);
+            }
+            let out = draw(&mut app, 8, vec![]);
+            let (next, clip, bar) = ctx.data(|d| {
+                d.get_temp::<(Rect, Rect, Rect)>(egui::Id::new("studio_nav_test_bounds"))
+            }).unwrap();
+            assert!(clip.contains_rect(next) && screen.contains_rect(bar),
+                "{size:?}: toolbar {bar:?}, next {next:?} clipped to {clip:?}");
+            assert!(out.shapes.iter().any(|s| match &s.shape {
+                egui::Shape::Text(t) if t.galley.text() == crate::i18n::pick("关闭", "Close") => {
+                    let pos = t.galley.rect.translate(t.pos.to_vec2()).center();
+                    s.clip_rect.contains(pos) && pos.y + 16.0 <= size.y
+                }
+                _ => false,
+            }), "close button at {size:?}");
+            let pos = next.center();
+            let click = |pressed| egui::Event::PointerButton {
+                pos, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE,
+            };
+            draw(&mut app, 9, vec![egui::Event::PointerMoved(pos), click(true)]);
+            draw(&mut app, 10, vec![click(false)]);
+            assert_eq!(app.dialogs.page_setup.preview_page, 1, "next page at {size:?}");
+        }
+    }
+
+    #[test]
+    fn print_preview_fits_initial_paper_and_honors_manual_zoom() {
+        let _env = TestEnv::new("print-preview-fit");
+        for (width, height, landscape, facing) in [
+            (1280.0, 820.0, false, false),
+            (1280.0, 720.0, true, false),
+            (910.0, 512.0, false, true),
+            (760.0, 420.0, true, true),
+        ] {
+            let ctx = egui::Context::default();
+            crate::install_fonts(&ctx);
+            let mut app = SheetApp::new_with_context(&ctx, None);
+            for row in [0, 100] {
+                app.wb.sheets[0].set(row, 0, Cell { value: Value::Number(42.0), formula: None });
+            }
+            app.wb.sheets[0].page.landscape = landscape;
+            app.wb.sheets[0].page.row_breaks = vec![50];
+            app.dialogs.page_setup.print_preview = true;
+            app.print_studio.printers_requested = true;
+            app.print_studio.facing_pages = facing;
+            let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(width, height));
+            let draw = |app: &mut SheetApp, time, events| {
+                ctx.run(egui::RawInput {
+                    screen_rect: Some(screen),
+                    time: Some(time),
+                    events,
+                    ..Default::default()
+                }, |ctx| {
+                    ui_kit::reset_dialog_blocking(ctx);
+                    app.draw_print_studio(ctx);
+                })
+            };
+            for frame in 0..3 {
+                draw(&mut app, frame as f64 * 0.2, vec![]);
+            }
+            let out = draw(&mut app, 0.6, vec![]);
+            let (desk, content) = ctx.data(|d| {
+                d.get_temp::<(Rect, Vec2)>(egui::Id::new("studio_desk_test_bounds"))
+            }).unwrap();
+            let paper = app.print_studio.last_paper_rect.unwrap();
+            assert!(screen.contains_rect(desk) && desk.contains_rect(paper), "{screen:?}: {desk:?} {paper:?}");
+            assert!(content.x <= desk.width() && content.y <= desk.height(),
+                "initial paper overflow at {screen:?}: {content:?} in {desk:?}");
+            assert!(app.print_studio.show_thumbnails);
+            assert_eq!(app.dialogs.page_setup.preview_zoom, 1.0);
+            let full_height = if facing { 410.0 } else { 510.0 };
+            if height == 820.0 {
+                assert!((paper.height() - full_height).abs() <= 1.0);
+                continue;
+            }
+            assert!(paper.height() < full_height);
+            let label = format!("{:.0}%", paper.height() * 100.0 / full_height);
+            let pos = out.shapes.iter().find_map(|s| match &s.shape {
+                egui::Shape::Text(t) if t.galley.text() == label => {
+                    let center = t.galley.rect.translate(t.pos.to_vec2()).center();
+                    s.clip_rect.contains(center).then_some(center)
+                }
+                _ => None,
+            }).unwrap_or_else(|| panic!("missing zoom {label} at {screen:?}"));
+            let click = |pressed| egui::Event::PointerButton {
+                pos, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE,
+            };
+            draw(&mut app, 0.7, vec![egui::Event::PointerMoved(pos), click(true)]);
+            draw(&mut app, 0.8, vec![click(false)]);
+            draw(&mut app, 1.0, vec![]);
+            let reset = app.print_studio.last_paper_rect.unwrap();
+            assert!((reset.height() - full_height).abs() <= 1.0, "100% at {screen:?}: {reset:?}");
+            assert_eq!(app.wb.sheets[0].page.landscape, landscape);
+            assert_eq!(app.wb.sheets[0].page.row_breaks, vec![50]);
+            assert_eq!(app.undo.depth().0, 0);
+        }
     }
 
     #[test]

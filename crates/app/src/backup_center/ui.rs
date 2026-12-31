@@ -621,9 +621,11 @@ fn render_all_backups_tab(
                         actions,
                     );
                 } else {
-                    ui_kit::dialog_card_frame(pal).show(ui, |ui| {
-                        ui.set_width((right_w - 2.0).max(160.0));
-                        ui.set_min_height((split_h - 4.0).max(160.0));
+                    let frame = ui_kit::dialog_card_frame(pal);
+                    let margin = frame.total_margin().sum();
+                    frame.show(ui, |ui| {
+                        ui.set_width((right_w - margin.x).max(160.0));
+                        ui.set_min_height((split_h - margin.y).max(160.0));
                         ui.vertical_centered(|ui| {
                             ui.add_space(56.0);
                             let msg = if view.docs.is_empty() {
@@ -824,11 +826,13 @@ fn render_snapshot_master_detail(
     actions: &mut Vec<BackupCenterAction>,
 ) {
     if snapshots.is_empty() {
-        ui_kit::dialog_card_frame(pal).show(ui, |ui| {
-            ui.set_width((ui.available_width() - 2.0).max(180.0));
-            ui.set_min_height((avail_h - 4.0).max(150.0));
+        let frame = ui_kit::dialog_card_frame(pal);
+        let inner_h = (avail_h - frame.total_margin().sum().y).max(0.0);
+        frame.show(ui, |ui| {
+            ui.set_width(ui.available_width().max(180.0));
+            ui.set_min_height(inner_h);
             ui.vertical_centered(|ui| {
-                ui.add_space(40.0);
+                ui.add_space((inner_h - 134.0).clamp(0.0, 40.0));
                 let (ir, _) = ui.allocate_exact_size(Vec2::splat(40.0), Sense::hover());
                 ui.painter().rect(
                     ir,

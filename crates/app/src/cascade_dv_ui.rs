@@ -372,7 +372,7 @@ pub(crate) fn show_wizard_window(
     ui_kit::window(
         ctx,
         tr("多级联动下拉列表向导", "Cascading Dropdown Wizard"),
-        680.0,
+        if crate::i18n::is_en() { 804.0 } else { 760.0 },
     )
     .id_salt("cascade_dv_wizard")
     .collapsible(false)
@@ -439,21 +439,17 @@ pub(crate) fn show_wizard_window(
                     dirty = true;
                 }
 
-                ui.horizontal(|ui| {
+                ui.horizontal_wrapped(|ui| {
                     ui.label(egui::RichText::new(tr("来源表", "Sheet")).size(12.0));
                     if sheet_picker(ui, "cdv_src_sheet", &mut state.source_sheet, wb, 130.0) {
                         dirty = true;
                     }
                     ui.add_space(6.0);
                     ui.label(egui::RichText::new(tr("区域", "Range")).size(12.0));
-                    if ui_kit::text_input_sized(
-                        ui,
-                        Some(egui::Id::new("cdv_src_range")),
-                        &mut state.source_range_text,
-                        "A1:C50",
-                        Vec2::new(136.0, 26.0),
-                    )
-                    .changed()
+                    if ui_kit::pick_sheet_input(
+                        ui, &mut state.source_range_text, 180.0, "A1:C50",
+                        ui_kit::PickField::CascadeSource, Some(&mut state.source_sheet),
+                    ).changed()
                     {
                         dirty = true;
                     }
@@ -517,7 +513,7 @@ pub(crate) fn show_wizard_window(
                         });
                     }
                 } else if state.level_count >= 3 {
-                    ui.horizontal(|ui| {
+                    ui.horizontal_wrapped(|ui| {
                         ui.label(
                             egui::RichText::new(tr("三级分组表", "L3 Group Sheet")).size(12.0),
                         );
@@ -534,14 +530,10 @@ pub(crate) fn show_wizard_window(
                         ui.label(
                             egui::RichText::new(tr("三级分组区域", "L3 Group Range")).size(12.0),
                         );
-                        if ui_kit::text_input_sized(
-                            ui,
-                            Some(egui::Id::new("cdv_src_l23_range")),
-                            &mut state.source_l23_range_text,
-                            "E1:J20",
-                            Vec2::new(150.0, 26.0),
-                        )
-                        .changed()
+                        if ui_kit::pick_sheet_input(
+                            ui, &mut state.source_l23_range_text, 192.0, "E1:J20",
+                            ui_kit::PickField::CascadeGroup, Some(&mut state.source_l23_sheet),
+                        ).changed()
                         {
                             dirty = true;
                         }
@@ -699,45 +691,33 @@ pub(crate) fn show_wizard_window(
                         .color(pal.text),
                 );
 
-                ui.horizontal(|ui| {
+                ui.horizontal_wrapped(|ui| {
                     ui.label(egui::RichText::new(tr("目标表", "Target")).size(12.0));
                     if sheet_picker(ui, "cdv_dst_sheet", &mut state.target_sheet, wb, 120.0) {
                         dirty = true;
                     }
                     ui.label(egui::RichText::new(tr("一级", "L1")).size(12.0));
-                    if ui_kit::text_input_sized(
-                        ui,
-                        Some(egui::Id::new("cdv_dst_l1")),
-                        &mut state.target_l1_text,
-                        "E2:E100",
-                        Vec2::new(88.0, 26.0),
-                    )
-                    .changed()
+                    if ui_kit::pick_sheet_input(
+                        ui, &mut state.target_l1_text, 142.0, "E2:E100",
+                        ui_kit::PickField::CascadeFirst, Some(&mut state.target_sheet),
+                    ).changed()
                     {
                         dirty = true;
                     }
                     ui.label(egui::RichText::new(tr("二级", "L2")).size(12.0));
-                    if ui_kit::text_input_sized(
-                        ui,
-                        Some(egui::Id::new("cdv_dst_l2")),
-                        &mut state.target_l2_text,
-                        "F2:F100",
-                        Vec2::new(88.0, 26.0),
-                    )
-                    .changed()
+                    if ui_kit::pick_sheet_input(
+                        ui, &mut state.target_l2_text, 142.0, "F2:F100",
+                        ui_kit::PickField::CascadeSecond, Some(&mut state.target_sheet),
+                    ).changed()
                     {
                         dirty = true;
                     }
                     if state.level_count >= 3 {
                         ui.label(egui::RichText::new(tr("三级", "L3")).size(12.0));
-                        if ui_kit::text_input_sized(
-                            ui,
-                            Some(egui::Id::new("cdv_dst_l3")),
-                            &mut state.target_l3_text,
-                            "G2:G100",
-                            Vec2::new(88.0, 26.0),
-                        )
-                        .changed()
+                        if ui_kit::pick_sheet_input(
+                            ui, &mut state.target_l3_text, 142.0, "G2:G100",
+                            ui_kit::PickField::CascadeThird, Some(&mut state.target_sheet),
+                        ).changed()
                         {
                             dirty = true;
                         }
@@ -794,7 +774,7 @@ pub(crate) fn show_wizard_window(
                         });
                     }
                     HelperStorageMode::ExistingArea => {
-                        ui.horizontal(|ui| {
+                        ui.horizontal_wrapped(|ui| {
                             ui.label(egui::RichText::new(tr("存放表", "Sheet")).size(12.0));
                             if sheet_picker(
                                 ui,
@@ -806,14 +786,10 @@ pub(crate) fn show_wizard_window(
                                 dirty = true;
                             }
                             ui.label(egui::RichText::new(tr("起始格", "Start Cell")).size(12.0));
-                            if ui_kit::text_input_sized(
-                                ui,
-                                Some(egui::Id::new("cdv_helper_start")),
-                                &mut state.helper_area_start,
-                                "AA1",
-                                Vec2::new(84.0, 26.0),
-                            )
-                            .changed()
+                            if ui_kit::pick_sheet_input(
+                                ui, &mut state.helper_area_start, 136.0, "AA1",
+                                ui_kit::PickField::CascadeHelper, Some(&mut state.helper_area_sheet),
+                            ).changed()
                             {
                                 dirty = true;
                             }
