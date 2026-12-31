@@ -65,6 +65,9 @@
 
 | 操作 | 验收要点 |
 |---|---|
+| 迷你图（插入 → 迷你图、编辑迷你图） | 「数据范围」可跨表，「位置范围」限原表且最多 4096 格。两个输入框共用地址拾取，完成仅回填所选字段，取消保留原输入。批量编辑时新拾取的位置行列数须与数据匹配，过期来源不得写入。确认沿用 `spark_commit` 与 `commit_peer_eq_meta`，见[整窗回归](../crates/app/src/command_target_tests/sheet_link_picker.rs) |
+| 跨表取数（数据 → 跨表取数） | 选定目标起点，点「拾取」后可切换工作表、点选单格或拖选一个连续区域。拾取最多 50 万格，沿用密集矩形的安全上限。Enter 或「完成拾取」回填含表名的地址，Esc 或「取消」保留手输草稿，两者都返回原表并恢复完整选区。点「确定」才经 `start_sheet_link` 建立可刷新来源。来源被替换、目标失效或写入被拒时不增加历史。见[整窗回归](../crates/app/src/command_target_tests/sheet_link_picker.rs) |
+| [对话框及图表设计的区域拾取](dialog-range-picking.md) | 拾取只改当前字段，取消保留草稿，结束时恢复原表与选区。图表设计的源区域由「应用」确认，单系列引用沿用即时编辑和撤销。切换工作簿须丢弃未完成的拾取和预览。见[整窗回归](../crates/app/src/command_target_tests/sheet_link_picker/fields.rs)与[图表回归](../crates/app/src/chart_ui/range_picker_tests.rs) |
 | 文本转为大写或小写 | 普通文本按 Unicode 转换。保留富文本、源字符数据、公式和数值。字符扩展超过 32,767 个 UTF-16 码元时整批拒绝 |
 | 选中数值乘以或除以 | 只处理数值常量。日期和百分比也是数值，按底层数值换算。除零、非有限参数或结果溢出时不提交任何格 |
 | 设置小数位和千分位 | 支持 0 到 15 位小数和可选千分位。设置普通数字显示格式会替换原日期、百分比等数字格式，原值和其他样式保持不变 |
@@ -73,6 +76,7 @@
 | 批量处理文本（数据 → 清洗与整理） | 给选区里的文字加头加尾、按位置截取或删除、按字符类型筛、清理换行和空格，先预览再写入。只处理直接输入的普通文本。公式、日期、部分文字带单独格式的格子和筛选隐藏行不动，并列出各有多少格。数值默认不处理，勾选后按显示的样子处理，结果是文本，显示不全的长数字仍跳过。`001` 处理后仍是文本。数字中间的小数点和最前面的负号跟着数字走。结果为空时清空内容、保留样式，任一格超过 32,767 个 UTF-16 码元时整批拒绝。预览后选项、选区或数据有变化则不写入。整批一次撤销，没有变化时不产生历史。规则在 [text_batch](../crates/core/src/text_batch.rs)，经 `execute_cell_batch_edit` 提交 |
 | 两表核对（数据 → 多表与重组） | 按最多三列关键字把两张表逐行配对，匹配规则与查找录入相同。列出内容不同、只在一张表里、匹配列重复和匹配列为空的记录，重复的不参与比较，也不影响其余记录。数值相差不超过允许误差算一致，日期必须相同，错误值一律列出。写成文本的金额按数值比，`001` 不转换。末尾合计和落款不参与，筛选隐藏的行照常核对。可以生成结果表、在两张原表上标色，或两样都要。标色只改底色，两张表合为一步撤销，结果表是另一步。再次核对时清掉不再适用的旧标色，用户自己的底色不动。预览后数据有变化则不写入。标色经 `prepare_sheet_batches` 和 `commit_sheet_batches` 提交，先确认两张表都能改再动手。房间里先发标色、再加结果表，因为等主持人核对加表期间有新编辑会作废。右表可以来自另一个文件，见下一行。实现见[两表核对](../crates/app/src/wps_data_tools/reconcile.rs) |
 | 从另一个文件取数（查找录入的数据源、两表核对的右表） | 支持 xlsx、xlsm、xls、xlsb、csv、tsv，后台读取，不把那个文件的工作表带进当前工作簿，也不改动那个文件。没算完的公式先算好，两边日期起点不同时按同一天换算，文本文件里有 `001` 这类编号的列整列按文本读。已经在别的标签里打开时用打开着的内容，没保存的改动也算。有打开密码的文件会先问密码，输错可以重输，取消就不读。同一个标签里问过的密码会记住，关闭标签后忘掉。用的是读取时的内容，点“重新读取”取最新，并保留选好的表和列。两表核对只给当前工作簿的左表标色。读取失败时原来的选择不变。规则在 [other_book](../crates/core/src/other_book.rs)，选文件在 [pair](../crates/app/src/wps_data_tools/pair.rs) |
+| 导入与导出 CSV、TSV | 用逗号、制表符或分号导出的文件必须能被 CELLAN 自动识别并原样读回，回归见 [往返用例](../crates/core/src/csv/export_roundtrip_cases.rs)。为此，字段含这三种分隔符中的任何一个都加引号。竖线不参与自动识别，多列表格用它导出时只给含竖线、引号或换行的字段加引号，金额里的逗号不受影响。只有一列时按自动识别的要求加引号，空行和纯空白行也写成带引号的字段。导入仍跳过没有引号的空行。预览后确认导入时，内容还在内存里就直接用，已释放的要重新读取并核对摘要，文件变了就整次拒绝，让用户重新预览。 |
 | 打开密码 | 设置、修改和取消都在“文件 → 信息”，取消前要确认，保存后生效。Office 的默认密码 `VelvetSweatshop` 等于没设，打开时不问，也不让用户拿来设。读取别的加密文件一律经 `sheetcore::other_book::load_workbook` 和 [file_password](../crates/app/src/file_password.rs) 询问，不另写密码框。打不开的原因用 `OpenDenied` 区分，不比对提示文字：只有 `WrongPassword` 才重新要密码，文件损坏和受权限管理的文件直接说明。主持人的原文件有密码时，受邀者另存前要先选加密或不加密。密码本身不发给对方 |
 | 合并多表（数据 → 多表与重组） | 支持四种模式：按表头名称纵向合并、按列位置纵向合并、按表头合并并分类汇总（求和/计数/平均/最大/最小，文本与数值编号按查找录入规则互认并保留前导零）、多工作簿合为多工作表。来源覆盖当前工作簿、多文件（xlsx/xlsm/xls/xlsb/csv/tsv，复用已开标签未保存快照）及整文件夹扫描（上限 500 文件，自动跳过 `~$` 与 `.~CELLAN` 临时文件并报告损坏文件告警）。支持多行大标题自动识别与手动表头行、跳过合计/小计与隐藏行、可选来源列与行去重、1900/1904 日期换算、样式与单元格图片保留。后台预览与执行均可取消，落回本簿经 `SheetTabIntent::AppendMany` 单步撤销，或输出至新工作簿。规则在 [merge_tables](../crates/core/src/merge_tables.rs)，界面见 [merge](../crates/app/src/wps_data_tools/merge.rs) |
 | 批量管理工作表（数据 → 工作表管理） | 统一列出可见、隐藏与深度隐藏工作表并提供搜索和快捷勾选。支持五大模式：批量重命名（前缀/后缀/编号/查找替换/按单元格显示文本命名并自动清洗非法字符与 31 字截断）、批量结构与状态（复制/删除/隐藏/取消隐藏/标签颜色，严格确保至少保留一张可见工作表）、工作表排序（中文拼音升降序、按标签颜色分组、反转顺序）、按工作表拆分导出独立 `.xlsx` 文件（后台进度与停止取消、跨表公式自动定格为值或整表转数值快照、不覆盖已有目录且取消不留半成品）、生成或原地更新超链接目录。工作簿结构保护时整批零副作用拒绝，离线全部单步撤销，协作房间原子同步。规则在 [sheet_manage](../crates/core/src/sheet_manage.rs)，界面见 [manage](../crates/app/src/wps_data_tools/manage.rs) |
@@ -263,7 +267,10 @@ powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File .\script
 | 确认、取消、删除 | `footer_ok_cancel`、`footer_split`、`primary_button`、`secondary_button`、`danger_button` | 模态框仅一个默认确认动作。删除、还原、工具栏操作不要接管默认回车。 |
 | 紧凑操作、选项、链接 | `compact_button`、`compact_primary_button`、`compact_toggle_button`、`small_action`、`action_chip`、`dialog_chip`、`selectable_item`、`link_button` | 用 `ui.add_enabled_ui` 表达禁用。关闭和清空按钮复用 `close_icon_button`，翻页使用 `nav_button`，状态标签使用 `StatusBadge`。 |
 | 输入、搜索、口令 | `text_input`、`password_input`、`singleline_edit_with_id`、`multiline_edit_with_id`、`EditField` | 定制尺寸或富文本仍走同一编辑器。保持焦点 ID 稳定。用 `text_edit_enter_submitted` 确认，查找方向用 `search_enter_backwards`。输入法或剪贴菜单占用键盘时，外层不能误提交或关闭。 |
+| 地址输入与确认拾取 | [`ui_kit::pick_input`、`pick_sheet_input`、`pick_button`](../crates/app/src/ui_kit/range_input.rs) | 按[字段表](dialog-range-picking.md)登记地址形状和工作表范围。已有专用草稿的跨表取数、迷你图使用 `range_input`。三者共用[拾取条、网格交互与选区恢复](../crates/app/src/cell_edit.rs)。业务窗口保留原提交入口和权限校验。 |
+| 预览与固定页脚 | `body_above_footer`、`body_height_above_footer`、`preview_column_width` | 按可用高度预留标准页脚。用滚动区内部的剩余宽度计算列宽，使纵向滚动条占用的宽度只扣一次。保留窄屏下必要的滚动。 |
 | 菜单、下拉、筛选 | `popup_frame`、`popup_item`、`combo_box`、`combo_box_custom`、`combo_option_row`、`filter_list_box` | 普通单选和复选沿用全局主题下的 egui 控件。定制行复用 `check_row`、`checklist_row` 或 `paint_tristate_check`。 |
+| 对话框初始尺寸 | `ui_kit::window`、`body_above_footer`、`body_height_above_footer` | 普通表单给出常用宽度，高度随内容收缩。首次显示会补足小幅溢出，手动调整优先。固定页脚时用 `.scrollable(false)` 配合 `body_above_footer`。嵌套列表根据实测剩余高度预留页脚和状态行，在滚动区内部按可用宽度分列。 |
 | 对话框多列列表 | `list_table`、`list_above`、`list_table_height` | 表头固定，表头与各行共用列宽，只绘制可见行。外层窗口设 `.scrollable(false)`，列表下方的表单和按钮放进 `list_above`。 |
 | 步进、滑杆、进度 | `spin`、`VectorSlider`、`slider_edit_finished`、`progress_bar` | 缩放比例使用 `vector_zoom_slider`。需要确认的弹窗跨帧保存草稿，确认后才走既有提交入口。 |
 | 标签和侧栏 | `dialog_tabs`、`side_panel_card(...).with_header()`、`side_panel_header`、`side_panel_body` | 复用页签、外框、留白与裁剪。专有画布和图标可以定制绘制，沿用已有调色板与交互。 |

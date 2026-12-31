@@ -3193,7 +3193,7 @@ impl SheetApp {
                 keytips: debug_flags::is_set("SC_KEYTIPS"),
                 keytip_tab: None,
                 keytip_prefix: String::new(),
-                held_keytips: Vec::new(),
+                held_command_keys: Vec::new(),
                 alt_down: false,
                 alt_chord_used: false,
                 file_menu_open: false,
@@ -3309,6 +3309,7 @@ impl SheetApp {
                 shot_sent: false,
             },
             dialogs: Box::new(DialogsState {
+                field_pick: None,
                 format: FormatDialogState {
                     fmt_dlg: false,
                     rich_edit_mode: false,
@@ -3696,7 +3697,16 @@ impl SheetApp {
     fn new_document(&mut self) { doc_io::open::new_document(self); }
     pub(crate) fn drop_pointer_pos(&self, ctx: &egui::Context) -> Option<egui::Pos2> { doc_io::open::drop_pointer_pos(ctx) }
     pub(crate) fn drop_shift_held(&self, ctx: &egui::Context) -> bool { doc_io::open::drop_shift_held(ctx) }
-    fn open_dropped_workbooks(&mut self, ctx: &egui::Context) { doc_io::open::open_dropped_workbooks(self, ctx); }
+    fn open_dropped_workbooks(&mut self, ctx: &egui::Context) {
+        if self.dialogs.picking_dialog_range() {
+            // Never queue a source-sheet image drop for replay on the destination.
+            if ctx.input_mut(|i| !std::mem::take(&mut i.raw.dropped_files).is_empty()) {
+                self.set_status_warn(i18n::pick("请先完成区域拾取，再拖入文件", "Finish picking a range before dropping files."));
+            }
+            return;
+        }
+        doc_io::open::open_dropped_workbooks(self, ctx);
+    }
     fn open_dialog(&mut self) { doc_io::open::open_dialog(self); }
     pub(crate) fn open_multiple_paths(&mut self, paths: impl IntoIterator<Item = PathBuf>) { doc_io::open::open_multiple_paths(self, paths); }
     pub(crate) fn focus_existing_tab_by_path(&mut self, path: &std::path::Path) -> bool { doc_io::open::focus_existing_tab_by_path(self, path) }
@@ -10411,9 +10421,9 @@ impl SheetApp {
                     let from = range.start;
                     i.events.drain(range);
                     if key_dispatch::pressed_key_char(&press).is_some() {
-                        let held = &mut self.chrome.held_keytips;
+                        let held = &mut self.chrome.held_command_keys;
                         held.push(press.pressed_keys[0]);
-                        key_dispatch::filter_keytip_repeats(i, held, from);
+                        key_dispatch::filter_command_repeats(i, held, from);
                     }
                 });
                 consumed_tip = true;
@@ -15403,25 +15413,6 @@ impl note_editor_dialog::NoteDialogHost for SheetApp {
 }
 
 impl SheetApp {
-    /// 从另一张表取数：输入 "表名!A1:C10"，结果贴到当前选区左上角，
-    /// 并登记成可刷新的数据源
-    fn link_dialog(&mut self, ctx: &egui::Context) {
-        let Some((target, mut text)) = self.dialogs.formula.link_dlg.take() else { return };
-        if !target.valid(self) {
-            self.status = "目标工作表已改变，请重新取数".into();
-            return;
-        }
-        match small_dialogs::what_if_formula::draw_link_dialog(ctx, &mut text) {
-            small_dialogs::what_if_formula::LinkDialogOutcome::Apply => {
-                self.start_sheet_link(&text, target);
-            }
-            small_dialogs::what_if_formula::LinkDialogOutcome::KeepOpen => {
-                self.dialogs.formula.link_dlg = Some((target, text));
-            }
-            small_dialogs::what_if_formula::LinkDialogOutcome::Close => {}
-        }
-    }
-
     fn saved_macro_receipt(exit_ok: bool, text: &str) -> bool {
         exit_ok && text.trim() == "CELLAN_MACRO_COPY_SAVED"
     }
@@ -16856,6 +16847,8 @@ fn elide(s: &str, max_chars: usize) -> String {
         // `close_tab` / `new_from_template` / `open_transferred_workbook_in_new_tab` 等路径会先用新工作簿替换 `self.wb`
         // 再调用本方法；若先调用 `close_non_ai_sidebar` 触发 flush，会把旧文档快照误写入新工作簿撤销栈并置脏 `wb.dirty`。
         self.chart_studio.pending_undo = None;
+        self.restore_pick_before_doc_switch();
+        self.chart_studio.wizard = None;
         self.chart_studio.inline_title_modal = None;
         self.chart_studio.template_save_modal = None;
         self.chart_studio.active_popover = None;
@@ -18718,6 +18711,9 @@ impl eframe::App for SheetApp {
 
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         frame_pipeline::run_frame(self, ctx, _frame.info().cpu_usage);
+        if let Some(field) = ui_kit::finish_pick_frame(ctx) {
+            self.start_field_pick(ctx, field);
+        }
         self.sync_host_overlay_fingerprints();
     }
 
@@ -18940,14 +18936,17 @@ impl frame_pipeline::FramePipelineHost for SheetApp {
         true
     }
     fn run_phase2_pre_probe_dialogs(&mut self, ctx: &egui::Context) {
-        self.dv_dialog(ctx);
+        self.update_field_pick(ctx);
+        if self.dialogs.field_pick.is_none() {
+            self.dv_dialog(ctx);
+            self.hyperlink_dialog(ctx);
+        }
         self.xlink_dialog(ctx);
         self.link_dialog(ctx);
         self.fn_wizard_dialog(ctx);
         self.revision_panel(ctx);
         self.draw_audit_dialogs(ctx);
         self.note_dialog(ctx);
-        self.hyperlink_dialog(ctx);
         self.csv_export_dialog(ctx);
         self.pic_crop_dialog(ctx);
         self.macro_run_dialog(ctx);
@@ -18981,10 +18980,14 @@ impl frame_pipeline::FramePipelineHost for SheetApp {
     }
     fn run_phase2_chart_and_find_scan(&mut self, ctx: &egui::Context) {
         self.chart_dialog(ctx);
-        self.show_wps_data_tools(ctx);
+        if self.dialogs.field_pick.is_none() {
+            self.show_wps_data_tools(ctx);
+        }
         self.draw_file_sharing_dialog(ctx);
         self.draw_modern_chart_manager(ctx);
-        self.draw_chart_create_wizard(ctx);
+        if self.dialogs.field_pick.is_none() {
+            self.draw_chart_create_wizard(ctx);
+        }
         self.draw_chart_inline_title_modal(ctx);
         self.draw_chart_template_save_modal(ctx);
         self.show_my_templates(ctx);
@@ -19006,14 +19009,18 @@ impl frame_pipeline::FramePipelineHost for SheetApp {
         self.find_dialog(ctx);
         self.find_all_window(ctx);
         self.sort_warn_dialog(ctx);
-        self.data_dialog(ctx);
+        if self.dialogs.field_pick.is_none() {
+            self.data_dialog(ctx);
+        }
         self.cf_manager(ctx);
         self.cf_quick_window(ctx);
         self.dv_quick_window(ctx);
         self.draw_batch_image_tools_dialog(ctx);
         self.draw_image_viewer_modal(ctx);
         self.draw_wb_slimmer_dialog(ctx);
-        self.draw_cascade_dv_wizard(ctx);
+        if self.dialogs.field_pick.is_none() {
+            self.draw_cascade_dv_wizard(ctx);
+        }
     }
     fn run_phase2_post_preview_dialogs_and_pivot_polls(&mut self, ctx: &egui::Context) {
         self.print_preview_window(ctx);
@@ -19077,11 +19084,13 @@ impl frame_pipeline::FramePipelineHost for SheetApp {
         }
     }
     fn run_phase2_tool_and_overlay_dialogs(&mut self, ctx: &egui::Context) {
-        self.forecast_dialog(ctx);
-        self.subtotal_dialog(ctx);
         self.poll_flash_fill(ctx);
-        self.flashfill_dialog(ctx);
-        self.consolidate_dialog(ctx);
+        if self.dialogs.field_pick.is_none() {
+            self.forecast_dialog(ctx);
+            self.subtotal_dialog(ctx);
+            self.flashfill_dialog(ctx);
+            self.consolidate_dialog(ctx);
+        }
         self.a11y_window(ctx);
         self.ctx_menu_window(ctx);
         self.view_new_dialog(ctx);
@@ -19095,12 +19104,14 @@ impl frame_pipeline::FramePipelineHost for SheetApp {
         self.outline_settings_window(ctx);
         self.zh_preview_window(ctx);
         self.ec_options_window(ctx);
-        self.goal_window(ctx);
-        self.solver_window(ctx);
-        self.dtable_window(ctx);
-        self.adv_filter_dialog(ctx);
-        self.scenario_window(ctx);
-        self.name_manager_window(ctx);
+        if self.dialogs.field_pick.is_none() {
+            self.goal_window(ctx);
+            self.solver_window(ctx);
+            self.dtable_window(ctx);
+            self.adv_filter_dialog(ctx);
+            self.scenario_window(ctx);
+            self.name_manager_window(ctx);
+        }
         self.protect_dialog(ctx);
         self.load_diag_ui(ctx);
         self.draw_resign_dialog(ctx);
@@ -20896,7 +20907,7 @@ impl headless_probes::HeadlessProbeHost for SheetApp {
     }
 
     fn clone_spark_dlg(&self) -> Option<spark_edit::SparkDlg> {
-        self.dialogs.cell_sheet.spark_dlg.clone()
+        self.dialogs.cell_sheet.spark_dlg.as_deref().cloned()
     }
 
     fn clear_spark_dlg(&mut self) {

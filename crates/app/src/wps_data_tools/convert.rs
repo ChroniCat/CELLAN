@@ -588,14 +588,13 @@ impl ConvertPanel {
 
         // 预留底部固定区（结果横幅、错误提示、进度条、页脚按钮）高度，
         // 保证 1092x614 与 853x480 小屏高缩放时底部操作按钮绝不被裁切。
-        let chrome_h = 172.0_f32
+        let status_h = if busy { 34.0_f32 } else { 26.0_f32 }
             + if !self.error.is_empty() { 82.0_f32 } else { 0.0_f32 }
-            + if self.result.is_some() { 112.0_f32 } else { 0.0_f32 }
-            + if busy { 34.0_f32 } else { 0.0_f32 };
-        let screen_h = ui.ctx().screen_rect().height();
-        let body_max_h = (screen_h - chrome_h).clamp(80.0_f32, 600.0_f32);
+            + if self.result.is_some() { 112.0_f32 } else { 0.0_f32 };
+        let body_max_h = (ui_kit::body_height_above_footer(ui) - status_h).max(1.0);
         let queue_h = if self.queue.is_empty() {
-            72.0_f32
+            // 无文件时只需显示格式提示，给下方的转换选项腾出空间。
+            52.0_f32
         } else if body_max_h < 220.0_f32 {
             88.0_f32
         } else {

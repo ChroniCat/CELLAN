@@ -6,6 +6,7 @@ mod nonlinear;
 mod m5p2a_b;
 
 use super::{Cell, SheetApp, Value, Workbook};
+use crate::ui_kit::{self, PickField};
 use eframe::egui;
 use microlp::{ComparisonOp, OptimizationDirection, Problem};
 use sheetcore::formula::{self, BinOp, Node, RefExpr};
@@ -112,6 +113,7 @@ struct Answer {
 #[derive(Default)]
 pub(super) struct Dialog {
     model: Model,
+    constraint_selection: Option<(usize, usize)>,
     message: String,
     preview: Option<Answer>,
     pending: Option<mpsc::Receiver<R<Answer>>>,
@@ -414,6 +416,47 @@ fn address(text: &str) -> R<Pos> {
     }
     coords(&r)
 }
+
+/// Replace an explicit selection or the operand under the caret. egui cursors
+/// count characters, while the operator and line boundaries below use bytes.
+fn insert_constraint_cell(text: &mut String, selection: Option<(usize, usize)>, cell: &str) -> usize {
+    let Some((a, b)) = selection else {
+        // A loaded model has no active operand. Keep its existing constraints.
+        if !text.is_empty() && !text.ends_with('\n') {
+            text.push('\n');
+        }
+        text.push_str(cell);
+        return text.chars().count();
+    };
+    let mut start = crate::formula_edit::byte_index_of_char(text, a.min(b));
+    let mut end = crate::formula_edit::byte_index_of_char(text, a.max(b));
+    if start == end {
+        let line_start = text[..start].rfind('\n').map_or(0, |i| i + 1);
+        let line_end = text[start..].find('\n').map_or(text.len(), |i| start + i);
+        let line = &text[line_start..line_end];
+        let (offset, side) = ["<=", ">=", "="].into_iter()
+            .find_map(|op| line.split_once(op).map(|(left, right)| {
+                if start <= line_start + left.len() {
+                    (line_start, left)
+                } else {
+                    (line_start + left.len() + op.len(), right)
+                }
+            }))
+            .unwrap_or((line_start, line));
+        let operand = side.trim();
+        if !operand.is_empty() {
+            start = offset + side.len() - side.trim_start().len();
+            end = start + operand.len();
+        } else {
+            // Do not split a two-character operator even when clicked in the middle.
+            start = start.clamp(offset, offset + side.len());
+            end = start;
+        }
+    }
+    text.replace_range(start..end, cell);
+    text[..start + cell.len()].chars().count()
+}
+
 fn coords(r: &RefExpr) -> R<Pos> {
     if !(0..sheetcore::sync::MAX_ROWS as i64).contains(&r.row)
         || !(0..sheetcore::sync::MAX_COLS as i64).contains(&r.col)
@@ -1222,11 +1265,8 @@ impl SheetApp {
                                     .size(crate::ui_kit::T_SMALL)
                                     .color(pal.text_weak),
                             );
-                            let target_w = ui.available_width();
-                            let target_resp = crate::ui_kit::singleline_edit(
-                                ui,
-                                &mut d.model.target,
-                                move |te| te.desired_width(target_w),
+                            let target_resp = ui_kit::pick_input(
+                                ui, &mut d.model.target, ui.available_width(), "C1", PickField::SolverTarget,
                             );
                             crate::ui_kit::autofocus(ui, &target_resp);
                             ui.add_space(4.0);
@@ -1267,22 +1307,36 @@ impl SheetApp {
                                 .size(crate::ui_kit::T_SMALL)
                                 .color(pal.text_weak),
                             );
-                            let vars_w = ui.available_width();
-                            let _ = crate::ui_kit::singleline_edit(
-                                ui,
-                                &mut d.model.variables,
-                                move |te| te.desired_width(vars_w),
+                            ui_kit::pick_input(
+                                ui, &mut d.model.variables, ui.available_width(), "A1:B2,D4", PickField::SolverVariables,
                             );
                             ui.add_space(4.0);
-                            ui.label(
-                                egui::RichText::new(if en {
-                                    "One constraint per line, e.g. B5 <= 100, C4 = D4, A1 = int (32-bit integer), or A2 = bin (0/1)"
-                                } else {
-                                    "每行一个约束，如 B5 <= 100、C4 = D4、A1 = int（32 位整数）或 A2 = bin（0/1）"
-                                })
-                                .size(crate::ui_kit::T_SMALL)
-                                .color(pal.text_weak),
-                            );
+                            let edit_id = ui.make_persistent_id(("solver_constraint", d.revision.0, d.revision.2));
+                            let returning = ui_kit::pick_returning(ctx, PickField::SolverConstraint);
+                            let picked = ui.horizontal(|ui| {
+                                let label_w = (ui.available_width() - 44.0 - ui.spacing().item_spacing.x).max(1.0);
+                                let hint = crate::i18n::pick(
+                                    "每行一个约束，如 B5 <= 100、C4 = D4、A1 = int（32 位整数）或 A2 = bin（0/1）。将光标放在要拾取的一侧。",
+                                    "One constraint per line, e.g. B5 <= 100, C4 = D4, A1 = int (32-bit integer), or A2 = bin (0/1). Place the cursor on the side to pick.",
+                                );
+                                ui.add_sized(
+                                    [label_w, 24.0],
+                                    egui::Label::new(egui::RichText::new(hint).size(ui_kit::T_SMALL).color(pal.text_weak)).wrap(),
+                                );
+                                ui_kit::pick_button(ui, PickField::SolverConstraint)
+                            }).inner;
+                            if let Some(cell) = picked {
+                                let caret = insert_constraint_cell(
+                                    &mut d.model.constraints, d.constraint_selection, &cell,
+                                );
+                                d.constraint_selection = Some((caret, caret));
+                            }
+                            if returning {
+                                if let Some(range) = d.constraint_selection {
+                                    crate::sync_text_edit_cursor(ctx, edit_id, range);
+                                }
+                                ui.memory_mut(|m| m.request_focus(edit_id));
+                            }
                             ui.scope(|ui| {
                                 let base_widgets = ui.visuals().widgets.clone();
                                 crate::ui_kit::style_list_scrollbar(ui);
@@ -1292,11 +1346,16 @@ impl SheetApp {
                                     .auto_shrink([false, true])
                                     .show(ui, |ui| {
                                         ui.visuals_mut().widgets = base_widgets;
-                                        crate::ui_kit::multiline_edit(
+                                        let out = ui_kit::multiline_edit_with_id_output(
                                             ui,
+                                            edit_id,
                                             &mut d.model.constraints,
                                             |te| te.desired_rows(4).desired_width(f32::INFINITY),
                                         );
+                                        if let Some(range) = out.cursor_range {
+                                            let r = range.as_ccursor_range();
+                                            d.constraint_selection = Some((r.secondary.index, r.primary.index));
+                                        }
                                     });
                             });
                             ui.add_space(4.0);
@@ -1476,6 +1535,61 @@ impl SheetApp {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn solver_pick_replies_update_distinct_fields_without_submitting() {
+        let _env = crate::test_env::TestEnv::new("solver-pick-fields");
+        let ctx = egui::Context::default();
+        let mut app = SheetApp::new_with_context(&ctx, None);
+        app.ribbon_action("Solver", &ctx);
+        let d = app.dialogs.what_if.solver.as_mut().unwrap();
+        d.model.constraints = "C4 = D4\nA1 = int".into();
+        d.constraint_selection = Some((7, 5));
+        let _ = ctx.run(Default::default(), |ctx| app.solver_window(ctx));
+        for (field, text) in [
+            (PickField::SolverTarget, Some("F2")),
+            (PickField::SolverVariables, Some("A1:B2,D4")),
+            (PickField::SolverConstraint, None),
+            (PickField::SolverConstraint, Some("E5")),
+        ] {
+            let source = crate::sheet_edit_target::SheetEditTarget::current(&app, app.sel);
+            ui_kit::return_pick(&ctx, field, text.map(|s| (s.to_string(), source)));
+            let _ = ctx.run(Default::default(), |ctx| app.solver_window(ctx));
+            assert!(ui_kit::finish_pick_frame(&ctx).is_none());
+            if text.is_none() {
+                let d = app.dialogs.what_if.solver.as_ref().unwrap();
+                assert_eq!(d.model.constraints, "C4 = D4\nA1 = int");
+                assert!(ctx.memory(|m| m.focused().is_some()));
+            }
+        }
+        let d = app.dialogs.what_if.solver.as_ref().unwrap();
+        assert_eq!(d.model.target, "F2");
+        assert_eq!(d.model.variables, "A1:B2,D4");
+        assert_eq!(d.model.constraints, "C4 = E5\nA1 = int");
+        assert_eq!(d.constraint_selection, Some((7, 7)));
+        assert!(d.pending.is_none() && d.preview.is_none());
+        assert_eq!(app.undo.depth(), (0, 0));
+    }
+
+    #[test]
+    fn solver_pick_replaces_selection_or_current_operand_and_preserves_other_lines() {
+        let _env = crate::test_env::TestEnv::new("solver-constraint-pick");
+        for (before, selection, expected, caret) in [
+            ("", None, "Z9", 2),
+            ("B5 <= 100", None, "B5 <= 100\nZ9", 12),
+            (" A1  <= B3\nQ4 = int", Some((2, 2)), " Z9  <= B3\nQ4 = int", 3),
+            ("A1 >= 100\nD4 = bin", Some((8, 8)), "A1 >= Z9\nD4 = bin", 8),
+            ("A1 <=", Some((4, 4)), "A1 <=Z9", 7),
+            ("A1 = B1\nC4 = D4", Some((12, 12)), "A1 = B1\nC4 = Z9", 15),
+            ("A1 <= 3\n名称 = B2", Some((10, 8)), "A1 <= 3\nZ9 = B2", 10),
+        ] {
+            let mut text = before.to_owned();
+            let actual = insert_constraint_cell(&mut text, selection, "Z9");
+            assert_eq!(text, expected);
+            assert_eq!(actual, caret);
+        }
+    }
+
     #[test]
     fn workbench_review_solver_checks_true_optimum_and_rejects_nonlinear_models() {
         let _env = crate::test_env::TestEnv::new("linear-solver");

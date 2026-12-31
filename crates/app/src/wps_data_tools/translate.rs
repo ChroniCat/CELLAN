@@ -809,7 +809,6 @@ impl TranslatePanel {
         let mut event = TranslateEvent::None;
         ui_kit::window(ctx, pick("AI 智能翻译", "AI Cell Translation"), 640.0_f32)
             .id_salt("translate_cells")
-            .scrollable(false)
             .open(&mut open)
             .show(ctx, |ui| {
                 ui.spacing_mut().item_spacing.y = 8.0_f32;
@@ -844,14 +843,10 @@ impl TranslatePanel {
             .and_then(|res| res.as_ref().err().cloned());
         let has_hint = stale_hint.is_some()
             || (!running && self.session.is_none() && self.lang.target_prompt_name().is_none());
-        let bottom_reserve = 56.0_f32
-            + if running { 30.0_f32 } else { 0.0_f32 }
+        let status_h = if running { 34.0_f32 } else { 0.0_f32 }
             + if has_error { 72.0_f32 } else { 0.0_f32 }
             + if has_hint { 24.0_f32 } else { 0.0_f32 };
-        let screen_rem =
-            (ui.ctx().screen_rect().bottom() - ui.cursor().top() - 24.0_f32).max(160.0_f32);
-        let avail_h = ui.available_height().min(screen_rem);
-        let body_scroll_max_h = (avail_h - bottom_reserve).clamp(110.0_f32, 480.0_f32);
+        let body_scroll_max_h = (ui_kit::body_height_above_footer(ui) - status_h).max(1.0);
 
         let before_lang = self.lang.clone();
         let before_collect = (self.scope, self.skip_codes, self.skip_rich_text);

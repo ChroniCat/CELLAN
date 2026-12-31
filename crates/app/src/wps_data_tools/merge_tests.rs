@@ -1,7 +1,7 @@
 //! 「合并多表」从功能区按钮到后台预览、事务提交、协作同步与保存重开的真实路径回归。
 
 use super::merge::{MergePanel, OpenTabBook};
-use super::split_tests::{click, draw, fill, frames_until};
+use super::split_tests::{click, draw, fill, find_label_bounds, frames_until, render_at};
 use super::*;
 use crate::data_reorder::{sort_apps_with_baseline, until};
 use crate::test_env::TestEnv;
@@ -64,6 +64,38 @@ fn save(env: &TestEnv, name: &str, wb: &Workbook) -> PathBuf {
     let path = env.path(name);
     sheetcore::xlsx::save_atomic(&path, wb).unwrap();
     path
+}
+
+#[test]
+fn merge_aggregate_uses_available_height_for_options_preview_and_footer() {
+    let _env = TestEnv::new("merge-aggregate-available-height");
+    let ctx = egui::Context::default();
+    let mut app = new_app(&ctx);
+    crate::install_fonts(&ctx);
+    app.wb.sheets.push(Sheet::new("二月"));
+    for sheet in &mut app.wb.sheets {
+        fill(sheet, 0, &[&["部门", "金额", "数量"], &["销售", "150", "3"], &["采购", "240", "8"]]);
+    }
+    let mut d = open_merge(&mut app, &ctx);
+    let panel = d.merge.as_mut().unwrap();
+    panel.options.mode = MergeMode::AggregateByKey;
+    panel.settle(&app.split_view());
+    app.dialogs.data.wps_data_dialog = Some(d);
+    let before = (app.undo.depth(), app.wb.dirty);
+    for (w, h) in [(1600.0, 1000.0), (853.0, 480.0), (1600.0, 1000.0)] {
+        let output = render_at(&mut app, &ctx, w, h);
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(w, h));
+        for label in ["数据来源", "分组列", "结果表名", "合并预览", "取消"] {
+            if h < 1000.0 && label != "取消" {
+                continue;
+            }
+            let (r, clip) = output.shapes.iter()
+                .find_map(|s| find_label_bounds(&s.shape, label).map(|r| (r, s.clip_rect)))
+                .unwrap_or_else(|| panic!("{w}x{h} missing {label}"));
+            assert!(clip.contains_rect(r) && screen.contains_rect(r), "{w}x{h} {label} {r:?} {clip:?}");
+        }
+        assert_eq!((app.undo.depth(), app.wb.dirty), before);
+    }
 }
 
 #[test]

@@ -922,6 +922,10 @@ impl SheetApp {
                 "MoreBorders" | "ClearFormat" | "PasteSpecial" | "FormatPainter"
                 | "CurrencyStyle" | "PercentStyle" | "CommaStyle" | "IncreaseDecimal"
                 | "DecreaseDecimal" | "FilterAdvanced" | "PrintAreaSet" | "PrintAreaClear"
+                | "SparkLine" | "SparkColumn" | "SparkWinLoss" | "SparkEdit"
+                | "GoalSeek" | "DataTable" | "ScenarioManager" | "NameManager"
+                | "Subtotal" | "ForecastSheet" | "Consolidate" | "TextToColumns"
+                | "CascadeDropdownWizard" | "DataValidation" | "Hyperlink"
                 | "PageBreakInsert" | "PageBreakRemove" | "PageBreakResetAll"))
             && !self.finish_edit_for_selection_command()
         {
@@ -1861,9 +1865,11 @@ impl SheetApp {
             "ImportCsv" => self.import_csv(),
             "ImportWorkbook" => self.import_workbook(),
             "LinkSheet" => {
-                if !self.edit_blocked() {
-                    self.commit_edit(None);
-                    self.dialogs.formula.link_dlg = Some((crate::sheet_edit_target::SheetEditTarget::current(self, self.sel), String::new()));
+                if self.dialogs.formula.link_dlg.is_none()
+                    && !self.edit_blocked() && self.finish_edit_for_selection_command()
+                {
+                    let target = crate::sheet_edit_target::SheetEditTarget::current(self, self.sel);
+                    self.dialogs.formula.link_dlg = Some((target, Default::default()));
                 }
             }
             "TextToColumns" => self.open_data_dlg(1),

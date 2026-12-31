@@ -6114,7 +6114,12 @@ impl SheetApp {
                 let mut goto: Option<usize> = None;
                 let mut ren: Option<(u64, String)> = None;
                 let mut pending_drop: Option<(SheetTabDropAction, u64, f32)> = None;
-                let structure_unavailable = self.sheet_structure_unavailable_reason();
+                let range_pick = self.dialogs.picking_dialog_range();
+                let structure_unavailable = if range_pick {
+                    Some(crate::i18n::pick("请先完成区域拾取", "Finish picking a range first"))
+                } else {
+                    self.sheet_structure_unavailable_reason()
+                };
                 let can_drag_sheets = structure_unavailable.is_none()
                     && !self.can_switch_target_for_formula_ref()
                     && self.editor.wiz_pick.is_none();
@@ -6551,7 +6556,7 @@ impl SheetApp {
                                 }
                                 if resp.clicked() {
                                     let (ctrl, shift) = ui.input(|ip| (ip.modifiers.command, ip.modifiers.shift));
-                                    if (!ctrl && !shift) || self.can_switch_target_for_formula_ref() {
+                                    if range_pick || (!ctrl && !shift) || self.can_switch_target_for_formula_ref() {
                                         self.activate_sheet_tab(i);
                                     } else if !self.finish_pending_edit() {
                                         continue;
@@ -6604,7 +6609,7 @@ impl SheetApp {
                                     let sheet = self.wb.sheet(i);
                                     ren = Some((sheet.identity, sheet.name.clone()));
                                 }
-                                if resp.secondary_clicked() {
+                                if resp.secondary_clicked() && !range_pick {
                                     if self.editing.is_some() && !self.finish_pending_edit() {
                                         return;
                                     }

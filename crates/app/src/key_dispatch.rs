@@ -741,9 +741,9 @@ pub(crate) fn next_keytip_press(
     Some((press, index..index + 1 + usize::from(paired)))
 }
 
-/// Consume only auto-repeats of an already handled KeyTip, never a new
-/// press of the same letter. A release, missed release or focus loss ends it.
-pub(crate) fn filter_keytip_repeats(
+/// Consume only auto-repeats of an already handled command, never a new
+/// press of the same key. A release, missed release or focus loss ends it.
+pub(crate) fn filter_command_repeats(
     input: &mut egui::InputState,
     held: &mut Vec<Key>,
     from: usize,

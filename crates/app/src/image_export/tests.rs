@@ -756,6 +756,45 @@ fn cancel_and_doc_close_leave_zero_half_written_files_and_isolate_tabs() {
 }
 
 #[test]
+fn image_export_dialog_keeps_footer_on_short_screens() {
+    let _env = TestEnv::new("image-export-short-screen");
+    let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(760.0, 420.0));
+    for action in ["ExportSheetLongImage", "ExportSelectionImage", "ExportAllPagesImages"] {
+        let ctx = egui::Context::default();
+        crate::install_fonts(&ctx);
+        let mut app = SheetApp::new_with_context(&ctx, None);
+        app.wb.sheets[0].set(0, 0, Cell { value: Value::Number(42.0), formula: None });
+        app.ribbon_action(action, &ctx);
+        let panel = app.print_studio.image_export.as_mut().unwrap().panel.as_mut().unwrap();
+        panel.config.enable_watermark = true;
+        panel.watermark_expanded = true;
+        let mut cancel = None;
+        for frame in 0..4 {
+            let out = ctx.run(egui::RawInput {
+                screen_rect: Some(screen),
+                time: Some(frame as f64 * 0.2),
+                ..Default::default()
+            }, |ctx| {
+                crate::ui_kit::reset_dialog_blocking(ctx);
+                app.draw_print_studio(ctx);
+            });
+            cancel = out.shapes.iter().find_map(|s| match &s.shape {
+                egui::Shape::Text(t) if t.galley.text() == crate::i18n::pick("取消", "Cancel") => {
+                    let center = t.galley.rect.translate(t.pos.to_vec2()).center();
+                    s.clip_rect.contains(center).then_some(center)
+                }
+                _ => None,
+            });
+        }
+        let button = cancel.unwrap_or_else(|| panic!("{action}: cancel button clipped"));
+        assert!(button.y + 16.0 <= screen.bottom(), "{action}: {button:?}");
+        let id = egui::Id::new(("dlgwin_id", "image_export_dialog")).with("area");
+        let dialog = ctx.memory(|m| m.area_rect(id)).unwrap();
+        assert!(screen.contains_rect(dialog), "{action}: {dialog:?}");
+    }
+}
+
+#[test]
 fn image_export_dialog_headless_ui_smoke_and_ui_kit_controls() {
     let _env = TestEnv::new("img-export-ui-smoke");
     let ctx = egui::Context::default();

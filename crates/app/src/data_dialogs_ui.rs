@@ -8,6 +8,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use eframe::egui::{self, Align2, Color32, FontId, Rect, Sense, Stroke, Vec2};
 use sheetcore::model::{Workbook, cell_name, col_label};
 
+use crate::ui_kit::PickField;
 use crate::{DataDlg, SortWarnAction, SortWarnDlg, icons, theme, ui_kit};
 
 // ============================================================================
@@ -4316,15 +4317,21 @@ pub(crate) fn show_data_dialog(
         None
     };
 
-    let win_w = if en { 504.0_f32 } else { 456.0_f32 };
+    let win_w = if state.dlg.tab == 0 {
+        if en { 504.0 } else { 456.0 }
+    } else if en {
+        632.0
+    } else {
+        560.0
+    };
     let pal = theme::palette();
     ui_kit::window(ctx, title, win_w)
         .collapsible(false)
         .resizable(false)
         .open(&mut open)
         .show(ctx, |ui| {
-            ui.spacing_mut().item_spacing.y = 8.0;
             let dlg = &mut *state.dlg;
+            ui.spacing_mut().item_spacing.y = if dlg.tab == 0 { 8.0 } else { 6.0 };
             let mut can_run = true;
             if dlg.tab == 0 {
                 ui_kit::dialog_card_frame(pal)
@@ -4778,10 +4785,11 @@ pub(crate) fn show_data_dialog(
                     ui.spacing_mut().item_spacing.y = 6.0;
                     ui.horizontal_wrapped(|ui| {
                         ui.label(tr("目标区域", "Destination"));
-                        let _ = ui_kit::singleline_edit(ui, &mut dlg.destination, |te| {
-                            te.desired_width(if en { 104.0_f32 } else { 90.0_f32 })
-                                .hint_text(tr("留空=原位", "Blank = in place"))
-                        });
+                        let _ = ui_kit::pick_input(
+                            ui, &mut dlg.destination, if en { 160.0 } else { 142.0 },
+                            tr("留空=原位", "Blank = in place"),
+                            PickField::SplitDestination,
+                        );
                         ui.label(tr("列格式", "Column formats"));
                         let _ = ui_kit::singleline_edit(ui, &mut dlg.col_modes, |te| {
                             te.desired_width(if en { 154.0_f32 } else { 140.0_f32 })
