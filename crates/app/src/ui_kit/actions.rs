@@ -7,7 +7,6 @@ use crate::tokens::{dialog, text};
 enum Tone {
     Normal,
     Accent,
-    FlatAccent,
     Selected,
     Danger,
     DangerSolid,
@@ -55,18 +54,8 @@ fn action_sized(
     }
     let outline = |color| Stroke::new(crate::tokens::stroke::HAIR, color);
     let is_hc = pal.theme == crate::theme::AppTheme::HighContrast;
-    let is_dark = pal.theme.is_dark();
-    let solid_rim = |fill: Color32| {
-        if is_hc || tone == Tone::FlatAccent {
-            Stroke::NONE
-        } else if is_dark {
-            outline(Color32::from_white_alpha(24))
-        } else {
-            outline(lerp_color(fill, Color32::BLACK, 0.14))
-        }
-    };
     let (ink, idle, hover, pressed) = match tone {
-        Tone::Accent | Tone::FlatAccent => {
+        Tone::Accent => {
             let down = if is_hc {
                 Color32::from_rgb(220, 195, 0)
             } else {
@@ -74,9 +63,9 @@ fn action_sized(
             };
             (
                 pal.on_accent(),
-                (pal.accent, solid_rim(pal.accent)),
-                (pal.accent_hover, solid_rim(pal.accent_hover)),
-                (down, solid_rim(down)),
+                (pal.accent, Stroke::NONE),
+                (pal.accent_hover, Stroke::NONE),
+                (down, Stroke::NONE),
             )
         }
         Tone::DangerSolid => {
@@ -84,9 +73,9 @@ fn action_sized(
             let down_fill = lerp_color(pal.err_fg, Color32::BLACK, 0.24);
             (
                 pal.on_err(),
-                (pal.err_fg, solid_rim(pal.err_fg)),
-                (hov_fill, solid_rim(hov_fill)),
-                (down_fill, solid_rim(down_fill)),
+                (pal.err_fg, Stroke::NONE),
+                (hov_fill, Stroke::NONE),
+                (down_fill, Stroke::NONE),
             )
         }
         Tone::Danger => (
@@ -124,7 +113,7 @@ fn action_sized(
                 text::BODY
             };
             let label = label.color(if enabled { ink } else { pal.text });
-            if matches!(tone, Tone::Accent | Tone::FlatAccent | Tone::DangerSolid) {
+            if matches!(tone, Tone::Accent | Tone::DangerSolid) {
                 label.font(medium_in(ui.ctx(), pt)).into()
             } else {
                 label.size(pt).into()
@@ -157,7 +146,7 @@ fn action_sized(
         button = button.small();
     }
     if !enabled {
-        let fill = if matches!(tone, Tone::Accent | Tone::FlatAccent) {
+        let fill = if tone == Tone::Accent {
             pal.surface_subtle()
         } else {
             pal.page_bg
@@ -171,22 +160,6 @@ fn action_sized(
         button = button.fill(fill).stroke(outline(border));
     }
     let resp = ui.add(button);
-    if enabled
-        && !is_hc
-        && matches!(tone, Tone::Accent | Tone::DangerSolid)
-        && !resp.is_pointer_button_down_on()
-        && resp.rect.width() > radius * 2.0 + 4.0
-    {
-        let ppp = ui.ctx().pixels_per_point().max(1.0);
-        let px = 1.0 / ppp;
-        let inset = (radius * 0.72).max(2.0);
-        let spec_alpha = if is_dark { 44 } else { 36 };
-        ui.painter().hline(
-            (resp.rect.left() + inset)..=(resp.rect.right() - inset),
-            resp.rect.top() + px * 1.5,
-            Stroke::new(px, Color32::from_white_alpha(spec_alpha)),
-        );
-    }
     ui.spacing_mut().button_padding = prev_padding;
     {
         let w = &mut ui.visuals_mut().widgets;
@@ -254,9 +227,8 @@ pub(crate) fn compact_button_sized(ui: &mut egui::Ui, label: &str, min_size: Vec
     action_sized(ui, label, Size::Compact, Tone::Normal, Some(min_size))
 }
 
-/// 工具条上的紧凑主操作。使用主题强调色，省去模态主按钮的边框与顶部高光。
-pub(crate) fn compact_flat_primary_sized(ui: &mut egui::Ui, label: &str, min_size: Vec2) -> Response {
-    action_sized(ui, label, Size::Compact, Tone::FlatAccent, Some(min_size))
+pub(crate) fn compact_primary_sized(ui: &mut egui::Ui, label: &str, min_size: Vec2) -> Response {
+    action_sized(ui, label, Size::Compact, Tone::Accent, Some(min_size))
 }
 
 pub(crate) fn compact_primary_button(ui: &mut egui::Ui, label: &str) -> Response {
@@ -598,5 +570,103 @@ mod tests {
             rects[3].top() >= rects[0].bottom() + 4.0,
             "overflowing button must wrap whole button to next row: {rects:?}"
         );
+    }
+
+    #[test]
+    fn solid_actions_share_flat_faces_and_keep_focus_and_disabled_borders() {
+        use crate::theme::{self, AppTheme::*};
+        use egui::{Event, Shape};
+
+        let _env = crate::test_env::TestEnv::new("solid-button-faces");
+        for theme in [Light, EyeCare, Dark, HighContrast] {
+            for (size, tone) in [
+                (Size::Dialog, Tone::Accent),
+                (Size::Compact, Tone::Accent),
+                (Size::Dialog, Tone::DangerSolid),
+                (Size::Compact, Tone::DangerSolid),
+            ] {
+                let ctx = egui::Context::default();
+                theme::apply_app_theme(&ctx, theme);
+                let pal = theme::palette();
+                let frame = |events, enabled| {
+                    let mut response = None;
+                    let output = ctx.run(
+                        egui::RawInput {
+                            events,
+                            ..Default::default()
+                        },
+                        |ctx| {
+                            egui::CentralPanel::default().show(ctx, |ui| {
+                                response = Some(
+                                    ui.add_enabled_ui(enabled, |ui| {
+                                        action(ui, "Action", size, tone)
+                                    })
+                                    .inner,
+                                );
+                            });
+                        },
+                    );
+                    let resp = response.unwrap();
+                    let mut face = None;
+                    let mut ring = false;
+                    for paint in output.shapes {
+                        match paint.shape {
+                            Shape::Rect(r)
+                                if r.rect.center().distance(resp.rect.center()) < 1.0 =>
+                            {
+                                if r.fill != Color32::TRANSPARENT {
+                                    face = Some((r.fill, r.stroke));
+                                } else if r.stroke.width == crate::tokens::stroke::FOCUS
+                                    && r.stroke.color == pal.accent
+                                    && r.rect.contains_rect(resp.rect)
+                                {
+                                    ring = true;
+                                }
+                            }
+                            Shape::LineSegment { points, stroke } => {
+                                assert!(
+                                    stroke.color.a() == 0 || !resp.rect.contains(points[0]),
+                                    "unexpected highlight on a solid action"
+                                );
+                            }
+                            _ => {}
+                        }
+                    }
+                    let (fill, stroke) = face.expect("button face");
+                    if enabled {
+                        assert_eq!(stroke, Stroke::NONE);
+                    } else {
+                        assert!(stroke.width > 0.0 && stroke.color.a() > 0);
+                        assert!(!resp.enabled() && !resp.clicked());
+                    }
+                    (resp, fill, ring)
+                };
+                let (resp, idle, _) = frame(vec![], true);
+                let primary = tone == Tone::Accent;
+                assert_eq!(idle, if primary { pal.accent } else { pal.err_fg });
+                let pos = resp.rect.center();
+                let (_, hover, _) = frame(vec![Event::PointerMoved(pos)], true);
+                assert_ne!(idle, hover);
+                let press = |pressed| Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed,
+                    modifiers: egui::Modifiers::NONE,
+                };
+                let (_, down, _) = frame(vec![press(true)], true);
+                assert_ne!(down, hover);
+                if primary && theme == HighContrast {
+                    assert_eq!(down, Color32::from_rgb(220, 195, 0));
+                }
+                assert!(frame(vec![press(false)], true).0.clicked());
+                resp.request_focus();
+                assert!(
+                    frame(vec![Event::PointerGone], true).2,
+                    "missing focus ring"
+                );
+                frame(vec![Event::PointerMoved(pos), press(true)], false);
+                frame(vec![press(false)], false);
+            }
+        }
     }
 }

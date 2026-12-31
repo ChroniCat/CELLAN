@@ -46,7 +46,7 @@ pub(super) fn header(
                 pick("添加文件…", "Add File…")
             };
             let add = ui.add_enabled_ui(!busy, |ui| {
-                ui_kit::compact_flat_primary_sized(ui, label, size)
+                ui_kit::compact_primary_sized(ui, label, size)
             });
             if add.inner.clicked() {
                 picked = Some(HomePageAction::AddTemplateFiles);
