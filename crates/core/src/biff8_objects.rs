@@ -546,8 +546,15 @@ pub(super) fn stage(
     order.remap(&mut data)?;
     drop(original);
     drop(base);
-    let layout = WorkbookLayout::parse(&data)?;
-    let (mut data, final_layout, expected) = if keep_external {
+    let mut layout = WorkbookLayout::parse(&data)?;
+    super::meta::apply_fixed_view_visibility_to_stream(&mut data, &layout, None, wb)?;
+    let result_edits = crate::biff8_results::plan(&data, &layout, wb)?;
+    let results_relocated = result_edits.changes_length();
+    data = crate::biff8_results::apply(data, &layout, result_edits)?;
+    if results_relocated {
+        layout = WorkbookLayout::parse(&data)?;
+    }
+    let (data, final_layout, expected) = if keep_external {
         (data, layout, None)
     } else {
         pivot_storage::store(&mut cf, data, layout, wb, catalog.as_ref())?
@@ -560,8 +567,6 @@ pub(super) fn stage(
             .eq(wb.sheets.iter().map(|s| &s.name)),
         "保存后的工作表顺序不一致"
     );
-    super::meta::apply_fixed_view_visibility_to_stream(&mut data, &final_layout, None, wb)?;
-    data = crate::biff8_results::refresh(data, &final_layout, wb)?;
     replace_workbook_stream_in_cf(&mut cf, part, &data)?;
     sync_wps_etextdata_xfs_in_cf(&mut cf, &data, old_xfs, final_layout.xf_locked.len())?;
     order.sync_paper(&mut cf, final_layout.xf_locked.len())?;
