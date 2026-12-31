@@ -670,6 +670,18 @@ pub(crate) struct CommentDeleteTarget {
     coords: Vec<(usize, u32, u32)>,
 }
 
+/// 自定义常用语数量上限。
+pub(crate) const MAX_CUSTOM_COMMENT_PHRASES: usize = 40;
+
+/// 添加自定义常用语的结果分类，便于界面保留草稿并展示准确提示。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum AddPhraseOutcome {
+    Added,
+    Empty,
+    Duplicate,
+    LimitReached,
+}
+
 /// 批注侧边栏与常用语模板状态
 pub(crate) struct CommentsPanelState {
     pub(crate) scope_all_sheets: bool,
@@ -682,6 +694,7 @@ pub(crate) struct CommentsPanelState {
     pub(crate) phrases_loaded: bool,
     pub(crate) phrases_manage_open: bool,
     pub(crate) new_phrase_buf: String,
+    pub(crate) phrase_notice: Option<AddPhraseOutcome>,
     pub(crate) expanded_cards: std::collections::HashSet<(usize, u32, u32)>,
     cache: CommentsPanelCache,
 }
@@ -699,6 +712,7 @@ impl Default for CommentsPanelState {
             phrases_loaded: false,
             phrases_manage_open: false,
             new_phrase_buf: String::new(),
+            phrase_notice: None,
             expanded_cards: std::collections::HashSet::new(),
             cache: CommentsPanelCache::default(),
         }
@@ -856,7 +870,7 @@ impl CommentsPanelState {
                 .into_iter()
                 .map(|s| s.trim().to_string())
                 .filter(|s| !s.is_empty())
-                .take(40)
+                .take(MAX_CUSTOM_COMMENT_PHRASES)
                 .collect();
         }
     }
@@ -873,23 +887,28 @@ impl CommentsPanelState {
         }
     }
 
-    pub(crate) fn add_custom_phrase(&mut self, phrase: &str) -> bool {
+    pub(crate) fn try_add_custom_phrase(&mut self, phrase: &str) -> AddPhraseOutcome {
         self.ensure_phrases_loaded();
         let clean = phrase.trim();
         if clean.is_empty() {
-            return false;
+            return AddPhraseOutcome::Empty;
         }
         if BUILTIN_COMMENT_PHRASES.contains(&clean)
             || self.custom_phrases.iter().any(|p| p == clean)
         {
-            return false;
+            return AddPhraseOutcome::Duplicate;
+        }
+        if self.custom_phrases.len() >= MAX_CUSTOM_COMMENT_PHRASES {
+            return AddPhraseOutcome::LimitReached;
         }
         self.custom_phrases.push(clean.to_string());
-        if self.custom_phrases.len() > 40 {
-            self.custom_phrases.truncate(40);
-        }
+        self.phrase_notice = None;
         self.save_custom_phrases();
-        true
+        AddPhraseOutcome::Added
+    }
+
+    pub(crate) fn add_custom_phrase(&mut self, phrase: &str) -> bool {
+        self.try_add_custom_phrase(phrase) == AddPhraseOutcome::Added
     }
 
     pub(crate) fn remove_custom_phrase(&mut self, idx: usize) -> bool {
@@ -898,6 +917,7 @@ impl CommentsPanelState {
             return false;
         }
         self.custom_phrases.remove(idx);
+        self.phrase_notice = None;
         self.save_custom_phrases();
         true
     }

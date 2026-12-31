@@ -332,7 +332,7 @@ pub(crate) fn show_backstage(
                                     let link_val = bs.link_count.to_string();
                                     let mut stats: Vec<(&str, String)> = vec![
                                         (pick("工作表", "Sheets"), sheet_val),
-                                        (pick("单元格", "Cells"), cell_val),
+                                        (pick("当前工作表单元格", "Cells (active sheet)"), cell_val),
                                         (pick("外部链接", "External Links"), link_val),
                                     ];
                                     if let Some(size_txt) = bs.file_size_txt.as_deref() {
@@ -1203,7 +1203,7 @@ pub(crate) fn show_options_dialog(
                             );
                             ui_kit::a11y_name(
                                 &resp,
-                                &format!("界面语言 {}", lang.key()),
+                                &format!("{} {}", pick("界面语言", "Interface Language"), lang.key()),
                                 true,
                                 Some(selected),
                             );

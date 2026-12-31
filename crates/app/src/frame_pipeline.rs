@@ -7411,7 +7411,11 @@ pub(crate) fn update_phase4_status_bar_and_sidebars(
                     let rd = host.ctx();
                     if !feedback.hint.is_empty() {
                         feedback.hint.to_string()
-                    } else if rd.status.is_empty() || rd.status == "就绪" {
+                    } else if rd.status.is_empty()
+                        || rd.status == "就绪"
+                        || (rd.editing.is_none()
+                            && crate::cell_edit::is_editing_session_status(rd.status))
+                    {
                         crate::i18n::pick("就绪", "Ready").to_string()
                     } else {
                         crate::i18n::tr_status(rd.status)
@@ -7733,7 +7737,10 @@ pub(crate) fn update_phase4_status_bar_and_sidebars(
                         let (show_msg, status_level, status_alpha, status_text, dismiss_after, history_len) = {
                             let st = host.ctx_mut();
                             let lvl = st.app.observe_status_text(st.status, now_t);
-                            let non_trivial = !st.status.is_empty() && *st.status != "就绪";
+                            let stale_editing = st.editing.is_none()
+                                && crate::cell_edit::is_editing_session_status(st.status);
+                            let non_trivial =
+                                !st.status.is_empty() && *st.status != "就绪" && !stale_editing;
                             let shadowed_by_banner = non_trivial
                                 && st.doc.load.notice.as_ref().is_some_and(|banner| {
                                     is_persistent_notice_banner_visible(

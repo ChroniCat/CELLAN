@@ -2150,14 +2150,27 @@ pub(crate) fn freeze_to_axis(host: &mut impl StructuralOpsHost, is_col: bool, id
         };
         return;
     };
+    let max_freeze = if is_col {
+        MAX_FREEZE_COLS
+    } else {
+        MAX_FREEZE_ROWS
+    };
+    if target > max_freeze {
+        *host.ctx_mut().status = if is_col {
+            format!("最多支持冻结左侧 {MAX_FREEZE_COLS} 列")
+        } else {
+            format!("最多支持冻结上方 {MAX_FREEZE_ROWS} 行")
+        };
+        return;
+    }
     let (si, new_freeze, label, status) = {
         let ctx = host.ctx_mut();
         let si = *ctx.sheet_idx;
         let cur = ctx.wb.sheet(si).freeze;
         let new_freeze = match (is_col, cur) {
-            (false, Some((_, fc))) => Some((target, fc)),
+            (false, Some((_, fc))) => Some((target, fc.min(MAX_FREEZE_COLS))),
             (false, None) => Some((target, 0)),
-            (true, Some((fr, _))) => Some((fr, target)),
+            (true, Some((fr, _))) => Some((fr.min(MAX_FREEZE_ROWS), target)),
             (true, None) => Some((0, target)),
         };
         let label = if is_col {

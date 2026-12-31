@@ -706,6 +706,84 @@ fn fmt_coeff(v: f64) -> String {
     }
 }
 
+fn fmt_coeff_precise(v: f64) -> String {
+    let av = v.abs();
+    if av >= 1e9 || (av > 0.0 && av < 1e-4) {
+        format!("{v:.6e}")
+    } else {
+        format!("{v:.6}")
+            .trim_end_matches('0')
+            .trim_end_matches('.')
+            .to_string()
+    }
+}
+
+/// 将归一化多项式 `sum_k coeff[k] * ((x - x_mid) / x_scale)^k` 展开还原为原坐标 `sum_j poly[j] * x^j`。
+fn unnormalize_polynomial(coeff: &[f64], x_mid: f64, x_scale: f64) -> Vec<f64> {
+    let m = coeff.len();
+    let mut poly = vec![0.0_f64; m];
+    if m == 0 {
+        return poly;
+    }
+    let deg = m - 1;
+    let inv_s = 1.0 / x_scale;
+    let shift = -x_mid * inv_s;
+    poly[0] = coeff[deg];
+    for k in (0..deg).rev() {
+        let mut next = vec![0.0_f64; m];
+        for j in 0..=deg - 1 - k {
+            next[j + 1] += poly[j] * inv_s;
+            next[j] += poly[j] * shift;
+        }
+        next[0] += coeff[k];
+        poly = next;
+    }
+    poly
+}
+
+fn format_polynomial_equation(
+    poly: &[f64],
+    var: &str,
+    x_abs_max: f64,
+    y_scale: f64,
+    fmt_num: fn(f64) -> String,
+) -> String {
+    let deg = poly.len().saturating_sub(1);
+    let eps = y_scale * 1e-9;
+    let mut out = String::from("y = ");
+    let mut has_term = false;
+    for j in (0..=deg).rev() {
+        let c = poly[j];
+        if !c.is_finite() || c.abs() * x_abs_max.powi(j as i32) <= eps {
+            continue;
+        }
+        let mag_str = fmt_num(c.abs());
+        if mag_str == "0" || mag_str == "-0" {
+            continue;
+        }
+        if has_term {
+            out.push_str(if c < 0.0 { " - " } else { " + " });
+        } else if c < 0.0 {
+            out.push('-');
+        }
+        out.push_str(&mag_str);
+        match j {
+            0 => {}
+            1 => out.push_str(var),
+            p => {
+                out.push_str(var);
+                out.push('^');
+                out.push_str(&p.to_string());
+            }
+        }
+        has_term = true;
+    }
+    if !has_term {
+        out.push('0');
+    }
+    out
+}
+
 /// 计算单条趋势线：输入原始 `(x, y)` 点对，返回曲线采样点、回归方程与 $R^2$
 pub fn compute_trendline(raw_pts: &[(f64, f64)], tl: &Trendline) -> Option<ComputedTrendline> {
     let pts: Vec<(f64, f64)> = raw_pts
@@ -802,9 +880,50 @@ pub fn compute_trendline(raw_pts: &[(f64, f64)], tl: &Trendline) -> Option<Compu
                 let x = draw_x0 + (draw_x1 - draw_x0) * (i as f64 / samples as f64);
                 out.push((x, eval(x)));
             }
+            let poly = unnormalize_polynomial(&coeff, x_mid, x_scale);
+            let x_abs_max = xmin.abs().max(xmax.abs()).max(1.0);
+            let y_scale = ys
+                .iter()
+                .map(|v| v.abs())
+                .fold(0.0_f64, f64::max)
+                .max(1e-12);
+            let eval_poly = |coeffs: &[f64], x: f64| -> f64 {
+                coeffs.iter().rev().fold(0.0_f64, |acc, &c| acc * x + c)
+            };
+            let tol = y_scale * 1e-2 + 1e-6;
+            let eval_rounded = |fmt_num: fn(f64) -> String| -> bool {
+                let rounded: Vec<f64> = poly
+                    .iter()
+                    .enumerate()
+                    .map(|(j, &c)| {
+                        if !c.is_finite() || c.abs() * x_abs_max.powi(j as i32) <= y_scale * 1e-9 {
+                            0.0
+                        } else {
+                            let s = fmt_num(c.abs());
+                            let mag = s.parse::<f64>().unwrap_or(c.abs());
+                            if c < 0.0 { -mag } else { mag }
+                        }
+                    })
+                    .collect();
+                pts.iter()
+                    .zip(&preds)
+                    .all(|(&(x, _), &pred)| (eval_poly(&rounded, x) - pred).abs() <= tol)
+            };
+            let equation = if eval_rounded(fmt_coeff) {
+                format_polynomial_equation(&poly, "x", x_abs_max, y_scale, fmt_coeff)
+            } else if eval_rounded(fmt_coeff_precise) {
+                format_polynomial_equation(&poly, "x", x_abs_max, y_scale, fmt_coeff_precise)
+            } else {
+                let body = format_polynomial_equation(&coeff, "u", 1.0, y_scale, fmt_coeff);
+                format!(
+                    "{body} (u = (x - {}) / {})",
+                    fmt_coeff_precise(x_mid),
+                    fmt_coeff_precise(x_scale)
+                )
+            };
             Some(ComputedTrendline {
                 points: out,
-                equation: format!("{deg} 阶多项式回归"),
+                equation,
                 r_squared: r2,
             })
         }

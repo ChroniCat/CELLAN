@@ -726,6 +726,7 @@ fn proof_kind_detail(kind: sheetcore::proof::ProofKind) -> &'static str {
         ProofKind::FullWidth => "Fullwidth letters/digits (should be halfwidth)",
         ProofKind::RepeatPunct => "Repeated Chinese punctuation",
         ProofKind::HalfPunct => "Halfwidth punctuation inside Chinese text",
+        ProofKind::MixedPunct => "Adjacent mixed Chinese punctuation (advisory only)",
     }
 }
 
@@ -735,12 +736,25 @@ pub(crate) fn open_proof<H: ReviewSecurityHost>(host: &mut H) {
     proof_rescan(host);
     let ctx = host.ctx_mut();
     ctx.review.proof_dlg = true;
-    *ctx.status = if ctx.review.proof_list.is_empty() {
+    let total = ctx.review.proof_list.len();
+    let advisory = ctx
+        .review
+        .proof_list
+        .iter()
+        .filter(|i| !i.kind.is_auto_fixable())
+        .count();
+    *ctx.status = if total == 0 {
         tr("没有发现排版问题", "No proofing issues found").into()
+    } else if advisory == 0 {
+        if en {
+            format!("Found {total} proofing issue(s)")
+        } else {
+            format!("发现 {total} 处排版问题")
+        }
     } else if en {
-        format!("Found {} proofing issue(s)", ctx.review.proof_list.len())
+        format!("Found {total} proofing issue(s) ({advisory} advisory only)")
     } else {
-        format!("发现 {} 处排版问题", ctx.review.proof_list.len())
+        format!("发现 {total} 处排版问题（其中 {advisory} 处仅提示）")
     };
 }
 
@@ -825,22 +839,25 @@ pub(crate) fn proof_apply_fix<H: ReviewSecurityHost>(host: &mut H, only_sel: boo
     if host.edit_blocked_non_lock() || !proof_targets_current(host) {
         return;
     }
-    let (si, cur_sel, mut targets) = {
+    let (si, cur_sel, mut targets, had_advisory) = {
         let ctx = host.ctx_mut();
-        let mut targets: Vec<(u32, u32)> = if only_sel {
-            let (r, c) = *ctx.sel;
-            ctx.review
-                .proof_list
-                .iter()
-                .filter(|i| i.row == r && i.col == c)
-                .map(|i| (i.row, i.col))
-                .collect()
-        } else {
-            ctx.review.proof_list.iter().map(|i| (i.row, i.col)).collect()
-        };
+        let (r, c) = *ctx.sel;
+        let in_scope = |i: &sheetcore::proof::ProofIssue| !only_sel || (i.row == r && i.col == c);
+        let had_advisory = ctx
+            .review
+            .proof_list
+            .iter()
+            .any(|i| in_scope(i) && !i.kind.is_auto_fixable());
+        let mut targets: Vec<(u32, u32)> = ctx
+            .review
+            .proof_list
+            .iter()
+            .filter(|i| in_scope(i) && i.kind.is_auto_fixable())
+            .map(|i| (i.row, i.col))
+            .collect();
         targets.sort_unstable();
         targets.dedup();
-        (*ctx.sheet_idx, *ctx.sel, targets)
+        (*ctx.sheet_idx, *ctx.sel, targets, had_advisory)
     };
     if only_sel && host.keys_overlap_any_pivot(si, &targets) {
         *host.ctx_mut().status = tr(
@@ -854,7 +871,15 @@ pub(crate) fn proof_apply_fix<H: ReviewSecurityHost>(host: &mut H, only_sel: boo
         targets.retain(|&(r, c)| !host.cell_in_any_pivot(si, r, c));
     }
     if targets.is_empty() {
-        *host.ctx_mut().status = tr("没有可修正的单元格", "No fixable cells found").into();
+        *host.ctx_mut().status = if had_advisory {
+            tr(
+                "仅提示项不支持自动修正，请手动确认",
+                "Advisory-only issues require manual review",
+            )
+            .into()
+        } else {
+            tr("没有可修正的单元格", "No fixable cells found").into()
+        };
         return;
     }
     let label = tr("校对修正", "Proofing fix");
@@ -1026,16 +1051,37 @@ pub(crate) fn proof_window<H: ReviewSecurityHost>(host: &mut H, egui_ctx: &egui:
                         .changed();
                 });
             });
+            let total_issues = ctx.review.proof_list.len();
+            let fixable_count = ctx
+                .review
+                .proof_list
+                .iter()
+                .filter(|i| i.kind.is_auto_fixable())
+                .count();
+            let advisory_count = total_issues - fixable_count;
+            let active_fixable = ctx
+                .review
+                .proof_list
+                .iter()
+                .any(|i| (i.row, i.col) == *ctx.sel && i.kind.is_auto_fixable());
             ui.label(
-                egui::RichText::new(if en {
+                egui::RichText::new(if advisory_count == 0 {
+                    if en {
+                        format!(
+                            "{total_issues} issue(s) on current sheet (click a row to jump to cell)"
+                        )
+                    } else {
+                        format!(
+                            "当前工作表共 {total_issues} 处问题（单击定位，双击修正）"
+                        )
+                    }
+                } else if en {
                     format!(
-                        "{} issue(s) on current sheet (click a row to jump to cell)",
-                        ctx.review.proof_list.len()
+                        "{total_issues} issue(s) on current sheet ({fixable_count} auto-fixable, {advisory_count} advisory only)"
                     )
                 } else {
                     format!(
-                        "当前工作表共 {} 处问题（单击定位，双击修正）",
-                        ctx.review.proof_list.len()
+                        "当前工作表共 {total_issues} 处问题（可自动修正 {fixable_count} 处，仅提示 {advisory_count} 处；单击定位，双击可修正项）"
                     )
                 })
                 .size(ui_kit::T_SMALL)
@@ -1072,10 +1118,10 @@ pub(crate) fn proof_window<H: ReviewSecurityHost>(host: &mut H, egui_ctx: &egui:
                     hit
                 } else {
                     let mut built: Vec<ProofRow> = Vec::with_capacity(
-                        ctx.review.proof_list.len() + if group_mode { 5 } else { 0 },
+                        ctx.review.proof_list.len() + if group_mode { 6 } else { 0 },
                     );
                     if group_mode {
-                        // O(N) 桶计数分组（proof_list 已按 (row, col) 排好序，直接分 5 桶即保持同组内 (row, col) 升序，无需 O(N log N) 排序）
+                        // O(N) 桶计数分组（proof_list 已按 (row, col) 排好序，直接分 6 桶即保持同组内 (row, col) 升序，无需 O(N log N) 排序）
                         let kind_idx = |k: sheetcore::proof::ProofKind| -> usize {
                             use sheetcore::proof::ProofKind::*;
                             match k {
@@ -1084,6 +1130,7 @@ pub(crate) fn proof_window<H: ReviewSecurityHost>(host: &mut H, egui_ctx: &egui:
                                 FullWidth => 2,
                                 RepeatPunct => 3,
                                 HalfPunct => 4,
+                                MixedPunct => 5,
                             }
                         };
                         let kinds = [
@@ -1092,8 +1139,9 @@ pub(crate) fn proof_window<H: ReviewSecurityHost>(host: &mut H, egui_ctx: &egui:
                             sheetcore::proof::ProofKind::FullWidth,
                             sheetcore::proof::ProofKind::RepeatPunct,
                             sheetcore::proof::ProofKind::HalfPunct,
+                            sheetcore::proof::ProofKind::MixedPunct,
                         ];
-                        let mut buckets: [Vec<usize>; 5] = Default::default();
+                        let mut buckets: [Vec<usize>; 6] = Default::default();
                         for (idx, it) in ctx.review.proof_list.iter().enumerate() {
                             buckets[kind_idx(it.kind)].push(idx);
                         }
@@ -1155,6 +1203,18 @@ pub(crate) fn proof_window<H: ReviewSecurityHost>(host: &mut H, egui_ctx: &egui:
                                     }
                                     ProofRow::Item(idx) => {
                                         let it = &ctx.review.proof_list[idx];
+                                        let fixable = it.kind.is_auto_fixable();
+                                        let row_tip = if fixable {
+                                            tr(
+                                                "双击定位并修正此单元格",
+                                                "Double-click: jump to and fix this cell",
+                                            )
+                                        } else {
+                                            tr(
+                                                "仅提示，请手动确认修改（单击定位）",
+                                                "Advisory only; review manually (click to jump)",
+                                            )
+                                        };
                                         let row_resp = ui.horizontal(|ui| {
                                             if ui
                                                 .add_sized(
@@ -1167,10 +1227,7 @@ pub(crate) fn proof_window<H: ReviewSecurityHost>(host: &mut H, egui_ctx: &egui:
                                                         .monospace(),
                                                     ),
                                                 )
-                                                .on_hover_text(tr(
-                                                    "双击定位并修正此单元格",
-                                                    "Double-click to fix this cell in place",
-                                                ))
+                                                .on_hover_text(row_tip)
                                                 .clicked()
                                             {
                                                 jump = Some((it.row, it.col));
@@ -1201,10 +1258,7 @@ pub(crate) fn proof_window<H: ReviewSecurityHost>(host: &mut H, egui_ctx: &egui:
                                         let resp = row_resp
                                             .response
                                             .interact(egui::Sense::click())
-                                            .on_hover_text(tr(
-                                                "双击定位并修正此单元格",
-                                                "Double-click: jump to and fix this cell",
-                                            ));
+                                            .on_hover_text(row_tip);
                                         if sc_proof_rect {
                                             let r = resp.rect;
                                             eprintln!(
@@ -1226,7 +1280,9 @@ pub(crate) fn proof_window<H: ReviewSecurityHost>(host: &mut H, egui_ctx: &egui:
                                         }
                                         if resp.double_clicked() {
                                             jump = Some((it.row, it.col));
-                                            fix_cells.push((it.row, it.col));
+                                            if fixable {
+                                                fix_cells.push((it.row, it.col));
+                                            }
                                         }
                                     }
                                 }
@@ -1234,7 +1290,6 @@ pub(crate) fn proof_window<H: ReviewSecurityHost>(host: &mut H, egui_ctx: &egui:
                         });
                 });
             }
-            let has_issues = !ctx.review.proof_list.is_empty();
             ui_kit::footer_split(
                 ui,
                 |ui| {
@@ -1242,16 +1297,18 @@ pub(crate) fn proof_window<H: ReviewSecurityHost>(host: &mut H, egui_ctx: &egui:
                         ui.add_enabled_ui(enabled, |ui| ui_kit::secondary_button(ui, label))
                             .inner
                     };
-                    if act_btn(ui, tr("修正全部", "Fix All"), has_issues)
+                    if act_btn(ui, tr("修正全部", "Fix All"), fixable_count > 0)
                         .on_hover_text(tr(
-                            "按当前规则修正全部问题（可撤销）",
-                            "Fix all listed issues using active rules (undoable)",
+                            "按当前规则修正全部可自动修正问题（可撤销）",
+                            "Fix all auto-fixable issues using active rules (undoable)",
                         ))
                         .clicked()
                     {
                         fix_all = true;
                     }
-                    if act_btn(ui, tr("修正此单元格", "Fix Active Cell"), has_issues).clicked() {
+                    if act_btn(ui, tr("修正此单元格", "Fix Active Cell"), active_fixable)
+                        .clicked()
+                    {
                         fix_one = true;
                     }
                     if act_btn(ui, tr("重新检查", "Recheck"), true).clicked() {

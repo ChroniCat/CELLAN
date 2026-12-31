@@ -6679,7 +6679,32 @@ impl SheetApp {
                     if filtered_indices.is_empty() && !has_rollups {
                         ui.add_space(12.0);
                         let empty_txt = if all_rows.is_empty() {
-                            crate::i18n::pick("尚无编辑修改记录。修改单元格后会实时记录，按 Ctrl+S 保存 .xlsx 时自动签名保护。", "No edits yet. Cell changes appear here as you work. Press Ctrl+S to sign and save in .xlsx.")
+                            if self.wb.audit.log.is_some() {
+                                crate::i18n::pick(
+                                    "尚无编辑修改记录。修改单元格后会实时记录，按 Ctrl+S 保存 .xlsx 时自动签名保护。",
+                                    "No edits yet. Cell changes appear here as you work. Press Ctrl+S to sign and save in .xlsx.",
+                                )
+                            } else if self.doc.audit.audit_state.auto_enable_active(&self.wb) {
+                                crate::i18n::pick(
+                                    "尚无编辑修改记录。已勾选开启编辑审计，修改单元格后会实时记录，按 Ctrl+S 保存 .xlsx 后生成签名审计链。",
+                                    "No edits yet. Edit audit is pending; cell changes appear here as you work, and pressing Ctrl+S to save as .xlsx will create the signed audit chain.",
+                                )
+                            } else if self.doc.audit.audit_state.can_opt_in(&self.wb) {
+                                crate::i18n::pick(
+                                    "尚无编辑修改记录。当前未开启编辑审计，修改单元格后仅展示本次会话记录，按 Ctrl+S 保存不会写入审计签名；如需留存防篡改历史，请先点击上方开启编辑审计。",
+                                    "No edits yet. Edit audit is currently off: cell changes appear for this session only and Ctrl+S will not embed a signed audit chain. Enable edit audit above to save tamper-evident history.",
+                                )
+                            } else if is_ooxml_audit_unsupported_path(self.wb.path.as_deref()) {
+                                crate::i18n::pick(
+                                    "尚无编辑修改记录。当前文件格式不支持内嵌审计签名链，修改单元格后仅展示本次会话记录；如需开启请先另存为 .xlsx。",
+                                    "No edits yet. This file format does not support an embedded signed audit chain; cell changes appear for this session only. Save as .xlsx to enable edit audit.",
+                                )
+                            } else {
+                                crate::i18n::pick(
+                                    "尚无编辑修改记录。修改单元格后将在此展示本次会话记录。",
+                                    "No edits yet. Cell changes in this session will appear here.",
+                                )
+                            }
                         } else {
                             crate::i18n::pick("没有匹配的编辑记录。", "No matching edits.")
                         };

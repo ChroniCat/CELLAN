@@ -2967,11 +2967,16 @@ impl SheetApp {
                                                 tr("所有行缩为一页高", "Fit All Rows on One Page"),
                                             ),
                                         ] {
+                                            let row_selected = if m == 0 {
+                                                fit_mode == 0 && base_setup.scale == 100
+                                            } else {
+                                                fit_mode == m
+                                            };
                                             if ui_kit::dialog_nav_row(
                                                 ui,
                                                 row_w,
                                                 24.0,
-                                                fit_mode == m,
+                                                row_selected,
                                                 lbl,
                                             )
                                             .clicked()
@@ -2996,6 +3001,7 @@ impl SheetApp {
                                                         p.fit_to_page = false;
                                                         p.fit_width = 0;
                                                         p.fit_height = 0;
+                                                        p.scale = 100;
                                                     }
                                                 });
                                             }

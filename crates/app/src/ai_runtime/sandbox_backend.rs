@@ -1365,7 +1365,9 @@ struct MontySessionState {
     session_epoch: u64,
     mounts: Vec<MountSpec>,
     max_process_memory_bytes: usize,
+    warm_has_committed_exec: bool,
     shadowed_builtins: BTreeSet<String>,
+    last_exec_rollback_state: Option<(bool, BTreeSet<String>)>,
     cached_preflight: Option<CachedPreflight>,
 }
 
@@ -1412,8 +1414,15 @@ impl MontyBackend {
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(session) = state.session.as_mut() {
             session.reject_last_exec();
+            if let Some((prev_committed, prev_shadowed)) = state.last_exec_rollback_state.take() {
+                state.warm_has_committed_exec = prev_committed;
+                state.shadowed_builtins = prev_shadowed;
+            }
         } else {
             state.session_epoch = state.session_epoch.wrapping_add(1);
+            state.warm_has_committed_exec = false;
+            state.shadowed_builtins.clear();
+            state.last_exec_rollback_state = None;
         }
         state.cached_preflight = None;
     }
@@ -1491,10 +1500,11 @@ impl MontyBackend {
         let (prior_shadowed, cached_shadowed) = if run_full_preflight {
             let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
             let prior = if req.warm_session {
-                if state
-                    .session
-                    .as_ref()
-                    .is_some_and(|s| s.is_alive() && s.mounts_match(&mount_specs))
+                if state.warm_has_committed_exec
+                    && state
+                        .session
+                        .as_ref()
+                        .is_some_and(|s| s.is_alive() && s.mounts_match(&mount_specs))
                     && state.max_process_memory_bytes == limits.max_process_memory_bytes
                 {
                     Some(state.shadowed_builtins.clone())
@@ -1741,7 +1751,9 @@ impl MontyBackend {
                 Err(SandboxError::Cancelled)
             } else {
                 if !reused {
+                    state.warm_has_committed_exec = false;
                     state.shadowed_builtins.clear();
+                    state.last_exec_rollback_state = None;
                 }
                 if session_alive
                     && matches!(exec_res, Ok(_) | Err(SandboxError::ScriptError { .. }))
@@ -1749,13 +1761,21 @@ impl MontyBackend {
                     state.session = Some(session);
                     state.mounts = mount_specs.clone();
                     state.max_process_memory_bytes = limits.max_process_memory_bytes;
-                    if exec_res.is_ok()
-                        && let Some(shadowed) = next_shadowed
-                    {
-                        state.shadowed_builtins = shadowed;
+                    if exec_res.is_ok() {
+                        let prev_committed = state.warm_has_committed_exec;
+                        let prev_shadowed = state.shadowed_builtins.clone();
+                        state.last_exec_rollback_state = Some((prev_committed, prev_shadowed));
+                        state.warm_has_committed_exec = true;
+                        if let Some(shadowed) = next_shadowed {
+                            state.shadowed_builtins = shadowed;
+                        }
+                    } else {
+                        state.last_exec_rollback_state = None;
                     }
                 } else {
+                    state.warm_has_committed_exec = false;
                     state.shadowed_builtins.clear();
+                    state.last_exec_rollback_state = None;
                     session_reset = true;
                 }
                 exec_res
@@ -2088,10 +2108,11 @@ impl CodeExecutionBackend for MontyBackend {
         let limits = build_sandbox_limits(req);
         let (prior_shadowed, mut warm_session, taken_epoch, taken_mounts, taken_mem) = {
             let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
-            let matches_existing = state
-                .session
-                .as_mut()
-                .is_some_and(|s| s.ready_for_retry() && s.mounts_match(&mount_specs))
+            let matches_existing = state.warm_has_committed_exec
+                && state
+                    .session
+                    .as_mut()
+                    .is_some_and(|s| s.ready_for_retry() && s.mounts_match(&mount_specs))
                 && state.max_process_memory_bytes == limits.max_process_memory_bytes;
             let prior = if req.warm_session && req.slice.is_none() && matches_existing {
                 Some(state.shadowed_builtins.clone())
@@ -2152,7 +2173,9 @@ impl CodeExecutionBackend for MontyBackend {
             if spawned_for_req {
                 state.mounts = mount_specs;
                 state.max_process_memory_bytes = limits.max_process_memory_bytes;
+                state.warm_has_committed_exec = false;
                 state.shadowed_builtins.clear();
+                state.last_exec_rollback_state = None;
             } else {
                 state.mounts = taken_mounts;
                 state.max_process_memory_bytes = taken_mem;
@@ -2246,7 +2269,9 @@ impl CodeExecutionBackend for MontyBackend {
         state.session_epoch = state.session_epoch.wrapping_add(1);
         state.session = None;
         state.mounts.clear();
+        state.warm_has_committed_exec = false;
         state.shadowed_builtins.clear();
+        state.last_exec_rollback_state = None;
         state.max_process_memory_bytes = 0;
         state.cached_preflight = None;
     }

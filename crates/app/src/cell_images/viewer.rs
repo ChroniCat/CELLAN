@@ -17,9 +17,10 @@ use crate::theme;
 use crate::ui_icons::{self, Icon};
 use crate::ui_kit;
 
-/// Minimum and maximum viewer zoom factors.
+/// Minimum and maximum manual viewer zoom factors.
 pub(crate) const VIEWER_ZOOM_MIN: f32 = 0.10;
 pub(crate) const VIEWER_ZOOM_MAX: f32 = 8.00;
+const VIEWER_FIT_ZOOM_MIN: f32 = 0.0001;
 const ZOOM_STEP: f32 = 1.25;
 
 /// Target currently displayed in the Image Lightbox Viewer.
@@ -176,13 +177,14 @@ impl ImageViewerModal {
     }
 
     pub(crate) fn zoom_by(&mut self, factor: f32, current_effective_zoom: f32) {
+        let min_zoom = VIEWER_ZOOM_MIN.min(current_effective_zoom.max(VIEWER_FIT_ZOOM_MIN));
         let base = if self.fit_mode {
-            current_effective_zoom.max(VIEWER_ZOOM_MIN)
+            current_effective_zoom.max(VIEWER_FIT_ZOOM_MIN)
         } else {
             self.zoom
         };
         self.fit_mode = false;
-        self.zoom = (base * factor).clamp(VIEWER_ZOOM_MIN, VIEWER_ZOOM_MAX);
+        self.zoom = (base * factor).clamp(min_zoom, VIEWER_ZOOM_MAX);
     }
 
     pub(crate) fn set_actual_size(&mut self) {
@@ -458,14 +460,18 @@ impl ImageViewerModal {
 
                             let avail_w = (canvas_rect.width() - 56.0).max(64.0);
                             let avail_h = (canvas_rect.height() - 40.0).max(64.0);
-                            let fit_zoom = (avail_w / rot_bbox_w)
-                                .min(avail_h / rot_bbox_h)
-                                .clamp(VIEWER_ZOOM_MIN, VIEWER_ZOOM_MAX);
+                            let raw_fit = (avail_w / rot_bbox_w).min(avail_h / rot_bbox_h);
+                            let fit_zoom = if raw_fit.is_finite() && raw_fit > 0.0 {
+                                raw_fit.clamp(VIEWER_FIT_ZOOM_MIN, VIEWER_ZOOM_MAX)
+                            } else {
+                                1.0
+                            };
+                            let min_manual_zoom = VIEWER_ZOOM_MIN.min(fit_zoom);
 
                             let cur_zoom = if self.fit_mode {
                                 fit_zoom
                             } else {
-                                self.zoom.clamp(VIEWER_ZOOM_MIN, VIEWER_ZOOM_MAX)
+                                self.zoom.clamp(min_manual_zoom, VIEWER_ZOOM_MAX)
                             };
 
                             // Handle keyboard zoom +/- now that fit_zoom is known.
@@ -514,7 +520,11 @@ impl ImageViewerModal {
                                 ctx.set_cursor_icon(egui::CursorIcon::Grab);
                             }
 
-                            let draw_zoom = if self.fit_mode { fit_zoom } else { self.zoom };
+                            let draw_zoom = if self.fit_mode {
+                                fit_zoom
+                            } else {
+                                self.zoom.clamp(min_manual_zoom, VIEWER_ZOOM_MAX)
+                            };
                             effective_zoom_out = draw_zoom;
                             let draw_size = Vec2::new(eff_nat_w * draw_zoom, eff_nat_h * draw_zoom);
                             let center = canvas_rect.center() + self.pan;
@@ -679,7 +689,12 @@ impl ImageViewerModal {
                                 {
                                     self.zoom_by(1.0 / ZOOM_STEP, effective_zoom_out);
                                 }
-                                let pct_lbl = format!("{:.0}%", (effective_zoom_out * 100.0).round());
+                                let pct = effective_zoom_out * 100.0;
+                                let pct_lbl = if pct < 1.0 {
+                                    format!("{:.1}%", pct.max(0.1))
+                                } else {
+                                    format!("{:.0}%", pct.round())
+                                };
                                 ui.label(
                                     egui::RichText::new(pct_lbl)
                                         .size(12.0)

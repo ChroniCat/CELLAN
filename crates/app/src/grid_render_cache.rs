@@ -525,21 +525,26 @@ impl MergeCache {
             n_bands += 1;
         }
         if let (Some(&f), Some(&l)) = (body_rows.first(), body_rows.last()) {
-            if n_bands == 1 && f <= bands[0].1.saturating_add(1) {
-                bands[0].1 = bands[0].1.max(l);
-            } else {
-                bands[n_bands] = (f, l);
-                n_bands += 1;
+            bands[n_bands] = (f, l);
+            n_bands += 1;
+        }
+        if n_bands == 2 {
+            if bands[1].0 < bands[0].0 {
+                bands.swap(0, 1);
+            }
+            if bands[1].0 <= bands[0].1.saturating_add(1) {
+                bands[0].1 = bands[0].1.max(bands[1].1);
+                n_bands = 1;
             }
         }
-        let mut last_idx = usize::MAX;
+        let mut visited_end = 0usize;
         for &(r_min, r_max) in &bands[..n_bands] {
-            let start = self.prefix_max_bottom.partition_point(|&end| end < r_min);
+            let start = self
+                .prefix_max_bottom
+                .partition_point(|&end| end < r_min)
+                .max(visited_end);
             let end = self.sorted_by_top.partition_point(|m| m.0 <= r_max);
             for idx in start..end {
-                if last_idx != usize::MAX && idx <= last_idx {
-                    continue;
-                }
                 let m @ (r1, c1, r2, c2) = self.sorted_by_top[idx];
                 if (intersects(body_rows, r1, r2) || intersects(frozen_rows, r1, r2))
                     && (intersects(body_cols, c1, c2) || intersects(frozen_cols, c1, c2))
@@ -547,9 +552,7 @@ impl MergeCache {
                     out.push(m);
                 }
             }
-            if end > 0 {
-                last_idx = last_idx.max(end - 1);
-            }
+            visited_end = visited_end.max(end);
         }
     }
 }

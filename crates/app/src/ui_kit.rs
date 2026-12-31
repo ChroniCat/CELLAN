@@ -1732,24 +1732,21 @@ pub fn big_sized_galley(
     galley: Option<Arc<egui::Galley>>,
     size: Vec2,
 ) -> Response {
-    let pal = crate::theme::palette();
+    big_sized_on_galley(ui, icon, galley, size, false)
+}
+
+pub fn big_sized_on_galley(
+    ui: &mut egui::Ui,
+    icon: Icon,
+    galley: Option<Arc<egui::Galley>>,
+    size: Vec2,
+    on: bool,
+) -> Response {
     let txt_col = text_color(ui.visuals());
     let enabled = ui.is_enabled();
     let (rect, resp) = ui.allocate_exact_size(size, Sense::click());
-    let bg = anim_state_bg(
-        ui.ctx(),
-        resp.id,
-        enabled,
-        false,
-        resp.hovered(),
-        resp.is_pointer_button_down_on(),
-        pal.theme.is_dark(),
-    );
-    if bg != Color32::TRANSPARENT {
-        ui.painter().rect_filled(rect, 5.0, bg);
-    }
+    let col = paint_ribbon_toggle_surface(ui, rect, 5.0, &resp, enabled, on, txt_col);
     focus_ring(ui, &resp, rect, 5.0);
-    let col = if enabled { txt_col } else { disabled_color(pal) };
     let multi = galley.as_ref().is_some_and(|g| g.rows.len() > 1);
     let icon_size = if multi {
         24.0_f32.min(size.y - 34.0).max(16.0)
@@ -1768,7 +1765,7 @@ pub fn big_sized_galley(
             rect.center().x - g.rect.center().x,
             label_y - g.rect.center().y,
         );
-        ui.painter().galley(pos, g, col);
+        ui.painter().galley_with_override_text_color(pos, g, col);
     }
     resp
 }
@@ -1960,12 +1957,26 @@ pub fn small_on(ui: &mut egui::Ui, icon: Icon, on: bool, tip: &str) -> Response 
     let enabled = ui.is_enabled();
     let (rect, resp) = ui.allocate_exact_size(Vec2::new(24.0, 24.0), Sense::click());
     let col = paint_ribbon_toggle_surface(ui, rect, 4.0, &resp, enabled, on, txt_col);
+    focus_ring(ui, &resp, rect, 4.0);
     ui_icons::draw_control(ui, rect.shrink(4.0), icon, col, enabled);
     if !tip.is_empty() && (resp.hovered() || resp.contains_pointer()) {
         on_hover_command_tip(resp, tip)
     } else {
         resp
     }
+}
+
+/// 带可访问名称、开关状态与焦点圈的小号图标按钮（供右键迷你工具栏与自绘图标条复用）。
+pub fn small_icon_action(
+    ui: &mut egui::Ui,
+    icon: Icon,
+    label: &str,
+    toggled: Option<bool>,
+) -> Response {
+    let enabled = ui.is_enabled();
+    let resp = small_on(ui, icon, toggled.unwrap_or(false), label);
+    a11y_name(&resp, label, enabled, toggled);
+    resp
 }
 
 /// 键盘焦点圈：功能区自绘按钮此前完全没有焦点指示（QA-05.3 五态里缺 focus）。
@@ -2535,8 +2546,22 @@ pub fn arrow_glyph_button(ui: &mut egui::Ui, size: Vec2, color: Color32) -> Resp
     if bg != Color32::TRANSPARENT {
         ui.painter().rect_filled(rect.shrink(1.0), 2.0, bg);
     }
+    focus_ring(ui, &resp, rect, 2.0);
     let c = if enabled { color } else { disabled_color(pal) };
     caret(ui, rect.center(), c);
+    resp
+}
+
+/// 带可访问名称与焦点圈的颜色按钮主体（用于右键迷你工具栏等独立调用点）。
+pub fn color_button_named(
+    ui: &mut egui::Ui,
+    icon: Icon,
+    color: Color32,
+    label: &str,
+) -> Response {
+    let enabled = ui.is_enabled();
+    let resp = color_button(ui, icon, color, label);
+    a11y_name(&resp, label, enabled, None);
     resp
 }
 
@@ -2652,6 +2677,23 @@ pub fn text_toggle(
     } else {
         resp
     }
+}
+
+/// 带可访问名称、开关态与焦点圈的字体样式切换按钮（B / I / U）。
+#[allow(clippy::too_many_arguments)]
+pub fn text_toggle_named(
+    ui: &mut egui::Ui,
+    glyph: &str,
+    on: bool,
+    label: &str,
+    strong: bool,
+    italic: bool,
+    underline: bool,
+) -> Response {
+    let enabled = ui.is_enabled();
+    let resp = text_toggle(ui, glyph, on, label, strong, italic, underline);
+    a11y_name(&resp, label, enabled, Some(on));
+    resp
 }
 
 /// 浮于页面底色（`page_bg` / `title_bg`）之上的当前页签底色和文字色：
@@ -2993,20 +3035,56 @@ pub fn combo_box_custom(
     // 弹层 Id 由父级 `Ui` 直接混入 salt 得到；先折成 `Id::new(id_salt)` 会得到另一个 Id。
     let popup_id = ui.make_persistent_id(id_salt);
     let mut add_items = Some(add_items);
-    combo_box_custom_dyn(ui, popup_id, selected_text, width, &mut |ui, close| {
-        if let Some(add_items) = add_items.take() {
-            add_items(ui, close);
-        }
-    })
+    combo_box_popup_dyn(
+        ui,
+        popup_id,
+        selected_text,
+        width,
+        132.0,
+        true,
+        &mut |ui, _max_h, close| {
+            if let Some(add_items) = add_items.take() {
+                add_items(ui, close);
+            }
+        },
+    )
 }
 
-/// `combo_box_custom` 的非泛型内核，全程序只编译一份；新逻辑写在这里，不要写进泛型外壳。
-fn combo_box_custom_dyn(
+/// 统一 Fluent 下拉选择框（自定义弹层体版：供需固定筛选栏与虚拟滚动列表的长列表选择器复用）。
+pub fn combo_box_custom_popup(
+    ui: &mut egui::Ui,
+    id_salt: impl std::hash::Hash,
+    selected_text: &str,
+    width: f32,
+    popup_min_w: f32,
+    add_body: impl FnOnce(&mut egui::Ui, f32, &mut bool),
+) -> Response {
+    let popup_id = ui.make_persistent_id(id_salt);
+    let mut add_body = Some(add_body);
+    combo_box_popup_dyn(
+        ui,
+        popup_id,
+        selected_text,
+        width,
+        popup_min_w,
+        false,
+        &mut |ui, max_h, close| {
+            if let Some(add_body) = add_body.take() {
+                add_body(ui, max_h, close);
+            }
+        },
+    )
+}
+
+/// `combo_box_custom` / `combo_box_custom_popup` 的非泛型内核，全程序只编译一份；新逻辑写在这里，不要写进泛型外壳。
+fn combo_box_popup_dyn(
     ui: &mut egui::Ui,
     popup_id: egui::Id,
     selected_text: &str,
     width: f32,
-    add_items: &mut dyn FnMut(&mut egui::Ui, &mut bool),
+    popup_min_w: f32,
+    wrap_scroll: bool,
+    add_body: &mut dyn FnMut(&mut egui::Ui, f32, &mut bool),
 ) -> Response {
     let pal = crate::theme::palette();
     let enabled = ui.is_enabled();
@@ -3080,7 +3158,11 @@ fn combo_box_custom_dyn(
     }
     if ui.memory(|m| m.is_popup_open(popup_id)) {
         let screen = ui.ctx().screen_rect();
-        let pop_w = rect.width().max(132.0).min((screen.width() - 16.0).max(132.0));
+        let min_pop_w = popup_min_w.max(132.0);
+        let pop_w = rect
+            .width()
+            .max(min_pop_w)
+            .min((screen.width() - 16.0).max(min_pop_w));
         let below_space = (screen.bottom() - rect.bottom() - 8.0).max(0.0);
         let above_space = (rect.top() - screen.top() - 8.0).max(0.0);
         let max_pop_h = below_space.max(above_space).min(280.0).max(96.0);
@@ -3108,23 +3190,29 @@ fn combo_box_custom_dyn(
                     ui.set_width((pop_w - 12.0).max(110.0));
                     ui.spacing_mut().item_spacing.y = 2.0;
                     style_list_scrollbar(ui);
-                    egui::ScrollArea::vertical()
-                        .id_salt(popup_id.with("scroll"))
-                        .max_height(max_pop_h)
-                        .auto_shrink([false, true])
-                        .show(ui, |ui| {
-                            let focus = ui.layer_id().id.with("focus_combo_selection");
-                            if open_key && !is_open {
-                                ui.data_mut(|data| data.insert_temp(focus, true));
-                            }
-                            add_items(ui, &mut close_now);
-                            ui.data_mut(|data| data.remove::<bool>(focus));
-                        });
+                    if wrap_scroll {
+                        egui::ScrollArea::vertical()
+                            .id_salt(popup_id.with("scroll"))
+                            .max_height(max_pop_h)
+                            .auto_shrink([false, true])
+                            .show(ui, |ui| {
+                                let focus = ui.layer_id().id.with("focus_combo_selection");
+                                if open_key && !is_open {
+                                    ui.data_mut(|data| data.insert_temp(focus, true));
+                                }
+                                add_body(ui, max_pop_h, &mut close_now);
+                                ui.data_mut(|data| data.remove::<bool>(focus));
+                            });
+                    } else {
+                        add_body(ui, max_pop_h, &mut close_now);
+                    }
                 });
             });
         ui.ctx()
             .data_mut(|d| d.insert_temp(popup_id.with("h"), area.response.rect.height()));
-        if close_now || should_dismiss_popup(ui.ctx(), pass_id, &[rect, area.response.rect]) {
+        let dismiss = !any_text_edit_context_menu_open(ui.ctx())
+            && should_dismiss_popup(ui.ctx(), pass_id, &[rect, area.response.rect]);
+        if close_now || dismiss {
             // Consume the dismissal while the popup still owns it. Otherwise
             // the parent sees a closed popup and interprets the same Escape.
             let escaped = ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape));
@@ -7761,8 +7849,8 @@ impl SidePanelCard {
         let bg = self.fill_override.unwrap_or(pal.card_bg);
         let min_inner = (*self.width_range.start() - 40.0).max(120.0);
 
-        // 即使左右栏在窄窗口合并显示，也保留原卡片的内外侧间距。
-        let left = self.side == egui::panel::Side::Left;
+        // 边距、接缝悬停热区与微握把始终跟随实际停靠边 `side`（窄屏堆叠至右侧时自动切到左侧内沿）。
+        let left = side == egui::panel::Side::Left;
         let outer_margin = egui::Margin {
             left: if left { 8 } else { 6 },
             right: if left { 6 } else { 8 },

@@ -43,6 +43,94 @@ pub(crate) enum ChartAxisTab {
     X,
 }
 
+fn shift_chart_anchor_in_bounds(
+    anchor: (u32, u32, u32, u32),
+    step_r: i32,
+    step_c: i32,
+) -> (u32, u32, u32, u32) {
+    let max_r = sheetcore::sync::MAX_ROWS - 1;
+    let max_c = sheetcore::sync::MAX_COLS - 1;
+    let dr = anchor.2.saturating_sub(anchor.0).min(max_r);
+    let dc = anchor.3.saturating_sub(anchor.1).min(max_c);
+    let max_r0 = max_r.saturating_sub(dr);
+    let max_c0 = max_c.saturating_sub(dc);
+    let r0 = (i64::from(anchor.0) + i64::from(step_r)).clamp(0, i64::from(max_r0)) as u32;
+    let c0 = (i64::from(anchor.1) + i64::from(step_c)).clamp(0, i64::from(max_c0)) as u32;
+    (r0, c0, r0 + dr, c0 + dc)
+}
+
+fn chart_anchor_collides(ch: &Chart, existing: &[Chart]) -> bool {
+    existing.iter().any(|c| {
+        if ch.placement.is_free() && c.placement.is_free() {
+            c.anchor.0 == ch.anchor.0
+                && c.anchor.1 == ch.anchor.1
+                && c.placement == ch.placement
+        } else {
+            c.anchor == ch.anchor
+        }
+    })
+}
+
+fn resolve_non_overlapping_chart_anchor(ch: &mut Chart, existing: &[Chart]) {
+    let max_r = sheetcore::sync::MAX_ROWS - 1;
+    let max_c = sheetcore::sync::MAX_COLS - 1;
+    let dr = ch.anchor.2.saturating_sub(ch.anchor.0).min(max_r);
+    let dc = ch.anchor.3.saturating_sub(ch.anchor.1).min(max_c);
+    let max_r0 = max_r.saturating_sub(dr);
+    let max_c0 = max_c.saturating_sub(dc);
+    let base_r0 = ch.anchor.0.min(max_r0);
+    let base_c0 = ch.anchor.1.min(max_c0);
+    ch.anchor = (base_r0, base_c0, base_r0 + dr, base_c0 + dc);
+    if !chart_anchor_collides(ch, existing) {
+        return;
+    }
+    let limit = existing.len().saturating_add(1);
+    let mut cur = ch.anchor;
+    for _ in 0..limit {
+        let next_r = cur.0.saturating_add(2);
+        let next_c = cur.1.saturating_add(1);
+        if next_r > max_r0 || next_c > max_c0 {
+            break;
+        }
+        cur = (next_r, next_c, next_r + dr, next_c + dc);
+        ch.anchor = cur;
+        if !chart_anchor_collides(ch, existing) {
+            return;
+        }
+    }
+    for (sr, sc) in [
+        (-2i32, -1i32),
+        (2, -1),
+        (-2, 1),
+        (0, -1),
+        (-2, 0),
+        (0, 1),
+        (2, 0),
+        (-1, 0),
+        (1, 0),
+    ] {
+        let mut cand = (base_r0, base_c0, base_r0 + dr, base_c0 + dc);
+        for _ in 0..limit {
+            let next_r = i64::from(cand.0) + i64::from(sr);
+            let next_c = i64::from(cand.1) + i64::from(sc);
+            if next_r < 0
+                || next_r > i64::from(max_r0)
+                || next_c < 0
+                || next_c > i64::from(max_c0)
+            {
+                break;
+            }
+            let nr = next_r as u32;
+            let nc = next_c as u32;
+            cand = (nr, nc, nr + dr, nc + dc);
+            ch.anchor = cand;
+            if !chart_anchor_collides(ch, existing) {
+                return;
+            }
+        }
+    }
+}
+
 /// 图表尺寸显示与输入单位（支持厘米 `cm` 与像素 `px` 一键切换，96 DPI: 1 cm = 360000 EMU）。
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) enum ChartSizeUnit {
@@ -1790,25 +1878,8 @@ impl SheetApp {
         let offset_c = (existing_count % 5) * 2;
         if ch.anchor == (0, 0, 0, 0) || ch.anchor.2 <= ch.anchor.0 || ch.anchor.3 <= ch.anchor.1 {
             ch.anchor = (1 + offset_r, 4 + offset_c, 16 + offset_r, 12 + offset_c);
-        } else if existing_count > 0 {
-            let collides = self.wb.sheets[sh_idx].charts.iter().any(|c| {
-                if ch.placement.is_free() && c.placement.is_free() {
-                    c.anchor.0 == ch.anchor.0
-                        && c.anchor.1 == ch.anchor.1
-                        && c.placement == ch.placement
-                } else {
-                    c.anchor == ch.anchor
-                }
-            });
-            if collides {
-                ch.anchor = (
-                    ch.anchor.0 + 2,
-                    ch.anchor.1 + 1,
-                    ch.anchor.2 + 2,
-                    ch.anchor.3 + 1,
-                );
-            }
         }
+        resolve_non_overlapping_chart_anchor(&mut ch, &self.wb.sheets[sh_idx].charts);
         if ch.placement.is_free() {
             ch.placement = ch.placement.normalized();
             ch.sync_free_anchor_span_on_sheet(&self.wb.sheets[sh_idx]);
@@ -2395,12 +2466,7 @@ impl SheetApp {
         copy.part.clear();
         copy.drawing.clear();
         copy.is_chartex = false;
-        copy.anchor = (
-            copy.anchor.0 + 2,
-            copy.anchor.1 + 1,
-            copy.anchor.2 + 2,
-            copy.anchor.3 + 1,
-        );
+        copy.anchor = shift_chart_anchor_in_bounds(copy.anchor, 2, 1);
         if !copy.title.is_empty() {
             copy.title = if is_en() {
                 format!("{} (Copy)", copy.title)

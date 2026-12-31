@@ -336,6 +336,13 @@ pub(crate) struct BatchSheetPlan {
     pub hidden_rows: u32,
 }
 
+impl BatchSheetPlan {
+    /// 当前工作表的完整分页总数（含正文页与批注汇总页），用于 `{页码}` 补零宽度与 `{总页数}`。
+    pub(crate) fn sheet_total_pages(&self) -> usize {
+        self.layout.total_pages()
+    }
+}
+
 /// 批量按页导出计划
 pub(crate) struct BatchExportPlan {
     pub sheets: Vec<BatchSheetPlan>,
@@ -468,16 +475,37 @@ pub(crate) fn render_batch_filename_stem(
     let seq_str = format!("{global_seq_1based:0seq_width$}");
     let total_str = sheet_total_pages.to_string();
 
-    tpl.replace("{表名}", sheet_name)
-        .replace("{sheet}", sheet_name)
-        .replace("{工作簿}", wb_title)
-        .replace("{workbook}", wb_title)
-        .replace("{页码}", &page_str)
-        .replace("{page}", &page_str)
-        .replace("{总页数}", &total_str)
-        .replace("{total}", &total_str)
-        .replace("{序号}", &seq_str)
-        .replace("{index}", &seq_str)
+    let tokens: [(&str, &str); 10] = [
+        ("{表名}", sheet_name),
+        ("{sheet}", sheet_name),
+        ("{工作簿}", wb_title),
+        ("{workbook}", wb_title),
+        ("{页码}", &page_str),
+        ("{page}", &page_str),
+        ("{总页数}", &total_str),
+        ("{total}", &total_str),
+        ("{序号}", &seq_str),
+        ("{index}", &seq_str),
+    ];
+    let mut out = String::with_capacity(tpl.len() + sheet_name.len() + wb_title.len());
+    let mut rest = tpl;
+    while let Some(ch) = rest.chars().next() {
+        if ch == '{'
+            && let Some((tok, val)) = tokens.iter().find(|(t, _)| rest.starts_with(*t))
+        {
+            out.push_str(val);
+            rest = &rest[tok.len()..];
+            continue;
+        }
+        let step = ch.len_utf8();
+        let next_brace = rest[step..]
+            .find('{')
+            .map(|i| step + i)
+            .unwrap_or(rest.len());
+        out.push_str(&rest[..next_brace]);
+        rest = &rest[next_brace..];
+    }
+    out
 }
 
 /// 导出预检估算结果（UI 实时展示尺寸、内存、页数与拦截原因）
@@ -685,9 +713,8 @@ pub(crate) fn compute_export_estimate(
                 let first_page_1 = first_sheet
                     .page_indices
                     .first()
-                    .map_or(1, |&idx| idx + 1);
-                let sheet_total =
-                    first_sheet.page_indices.len() + first_sheet.comment_summary_count;
+                    .map_or(first_sheet.layout.pages.len() + 1, |&idx| idx + 1);
+                let sheet_total = first_sheet.sheet_total_pages();
                 let raw_stem = render_batch_filename_stem(
                     &config.batch_name_template,
                     &first_sheet.sheet_name,
@@ -1260,7 +1287,7 @@ fn run_batch_folder_export(
                 sp.sheet_name
             );
 
-            let sheet_total = sp.page_indices.len() + sp.comment_summary_count;
+            let sheet_total = sp.sheet_total_pages();
             let mut renderer = SheetPageRenderer::new(book, sp.sheet_idx);
             for &pi in &sp.page_indices {
                 if ctl.is_cancelled() {
@@ -1313,7 +1340,7 @@ fn run_batch_folder_export(
                         anyhow::bail!(RASTER_CANCELLED_ERR);
                     }
                     let seq_1 = exported + 1;
-                    let page_1 = sp.page_indices.len() + ci + 1;
+                    let page_1 = sp.layout.pages.len() + ci + 1;
                     ctl.set_stage(if en {
                         format!("Exporting {} — comments ({seq_1}/{total_pages})…", sp.sheet_name)
                     } else {

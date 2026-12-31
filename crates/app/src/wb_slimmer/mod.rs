@@ -33,6 +33,34 @@ fn pick<'a>(en: bool, zh: &'a str, en_str: &'a str) -> &'a str {
     }
 }
 
+fn preset_label(en: bool, preset: ImageQualityPreset) -> &'static str {
+    if !en {
+        return preset.label();
+    }
+    match preset {
+        ImageQualityPreset::Screen960 => "Screen (960px)",
+        ImageQualityPreset::Office1440 => "Office (1440px)",
+        ImageQualityPreset::HighDef2048 => "HD (2048px)",
+        ImageQualityPreset::DedupOnly => "Dedup only",
+    }
+}
+
+fn name_scope_label<'a>(
+    en: bool,
+    item: &'a sheetcore::workbook_slim::SlimNameItem,
+) -> std::borrow::Cow<'a, str> {
+    if !en {
+        return std::borrow::Cow::Borrowed(item.scope_label.as_str());
+    }
+    match item.scope {
+        None => std::borrow::Cow::Borrowed("Workbook"),
+        Some(si) if item.scope_label.starts_with("已失效工作表 #") => {
+            std::borrow::Cow::Owned(format!("Invalid sheet #{si}"))
+        }
+        Some(_) => std::borrow::Cow::Borrowed(item.scope_label.as_str()),
+    }
+}
+
 pub(crate) use worker::{
     build_apply_plan_sync, compress_single_image_bytes, spawn_apply_job, spawn_scan_job,
     SlimApplyHandle, SlimApplyPlan, SlimScanHandle, POLL_INTERVAL,
@@ -115,6 +143,7 @@ pub(crate) struct WbSlimmerDialog {
     pub(crate) ghost_sheets_expanded: bool,
     // A valid receipt is for the version we captured, not a later edit of the same tab.
     protected_source: Option<(RestoreVersion, Option<std::path::PathBuf>)>,
+    last_disk_file_bytes: Option<u64>,
     phase: DialogPhase,
 }
 
@@ -129,6 +158,7 @@ impl WbSlimmerDialog {
             ref_broken_names_expanded: false,
             ghost_sheets_expanded: false,
             protected_source: None,
+            last_disk_file_bytes: None,
             phase: DialogPhase::PendingScan,
         }
     }
@@ -149,6 +179,7 @@ impl WbSlimmerDialog {
             ref_broken_names_expanded: false,
             ghost_sheets_expanded: false,
             protected_source: None,
+            last_disk_file_bytes: None,
             phase: DialogPhase::Scanning(handle),
         }
     }
@@ -159,6 +190,7 @@ impl WbSlimmerDialog {
         wb_epoch: u64,
         analysis: SlimAnalysis,
     ) -> Self {
+        let last_disk_file_bytes = analysis.disk_file_bytes;
         Self {
             doc_uid,
             wb_epoch,
@@ -167,6 +199,7 @@ impl WbSlimmerDialog {
             ref_broken_names_expanded: false,
             ghost_sheets_expanded: false,
             protected_source: None,
+            last_disk_file_bytes,
             phase: DialogPhase::Ready {
                 analysis: Box::new(analysis),
             },
@@ -261,9 +294,15 @@ impl WbSlimmerDialog {
                 }
                 Err(err) => {
                     self.phase = DialogPhase::Failed {
-                        message: format!(
-                            "瘦身前自动备份失败，为保护数据安全已中止瘦身：{err}"
-                        ),
+                        message: if is_en() {
+                            format!(
+                                "Pre-slim auto-backup failed; slimming aborted for safety: {err}"
+                            )
+                        } else {
+                            format!(
+                                "瘦身前自动备份失败，为保护数据安全已中止瘦身：{err}"
+                            )
+                        },
                         last_analysis: Some(analysis),
                     };
                 }
@@ -276,6 +315,12 @@ impl WbSlimmerDialog {
 
     /// 宿主成功提交 `execute_workbook_slim_tx` 后调用，展示结果对比报告。
     pub(crate) fn on_commit_succeeded(&mut self, report: SlimCompletionReport) {
+        if let DialogPhase::Ready { analysis }
+        | DialogPhase::BackingUp { analysis, .. }
+        | DialogPhase::Applying { analysis, .. } = &self.phase
+        {
+            self.last_disk_file_bytes = analysis.disk_file_bytes;
+        }
         self.phase = DialogPhase::Done {
             report: Box::new(report),
         };
@@ -362,6 +407,7 @@ impl WbSlimmerDialog {
                     match res {
                         Ok(analysis) => {
                             self.opts.excluded_unreferenced_names.clear();
+                            self.last_disk_file_bytes = analysis.disk_file_bytes;
                             self.phase = DialogPhase::Ready {
                                 analysis: Box::new(analysis),
                             };
@@ -402,7 +448,11 @@ impl WbSlimmerDialog {
                                     || view.wb_epoch != handle.wb_epoch
                                 {
                                     self.phase = DialogPhase::Failed {
-                                        message: "文档已切换或已重载，请重新扫描后再瘦身".into(),
+                                        message: crate::i18n::pick(
+                                            "文档已切换或已重载，请重新扫描后再瘦身",
+                                            "The workbook was switched or reloaded. Scan again before optimizing.",
+                                        )
+                                        .into(),
                                         last_analysis: Some(analysis),
                                     };
                                 } else {
@@ -640,7 +690,9 @@ impl WbSlimmerDialog {
                 }
 
                 if !analysis_ref.protected_sheets.is_empty() {
-                    let list = analysis_ref.protected_sheets.join("、");
+                    let list = analysis_ref
+                        .protected_sheets
+                        .join(if en { ", " } else { "、" });
                     ui_kit::state_banner(
                         ui,
                         ui_kit::StateKind::Info,
@@ -678,6 +730,7 @@ impl WbSlimmerDialog {
                     en,
                     est.before_bytes,
                     est.before_is_exact_disk,
+                    analysis_ref.disk_file_bytes,
                     est.total_estimated_savings,
                     est.estimated_after_bytes,
                     false,
@@ -800,6 +853,7 @@ impl WbSlimmerDialog {
                     en,
                     rep.before_bytes_ref,
                     rep.before_is_exact_disk,
+                    self.last_disk_file_bytes,
                     total_saved,
                     after_est,
                     true,
@@ -877,24 +931,40 @@ impl WbSlimmerDialog {
 
                     if rep.images_skipped_not_smaller > 0 {
                         ui.add_space(tokens::space::XS);
-                        ui.label(
-                            RichText::new(format!(
+                        let skipped_txt = if en {
+                            format!(
+                                "{} image(s) did not shrink after compression and were kept as-is.",
+                                rep.images_skipped_not_smaller
+                            )
+                        } else {
+                            format!(
                                 "另有 {} 张图片压缩后体积未缩小，已智能保留原图。",
                                 rep.images_skipped_not_smaller
-                            ))
-                            .size(tokens::text::SMALL)
-                            .color(pal.text_muted),
+                            )
+                        };
+                        ui.label(
+                            RichText::new(skipped_txt)
+                                .size(tokens::text::SMALL)
+                                .color(pal.text_muted),
                         );
                     }
                     if !sum.skipped_protected_sheets.is_empty() {
                         ui.add_space(tokens::space::XS);
-                        ui.label(
-                            RichText::new(format!(
+                        let prot_txt = if en {
+                            format!(
+                                "Protected sheets safely skipped: {}",
+                                sum.skipped_protected_sheets.join(", ")
+                            )
+                        } else {
+                            format!(
                                 "已安全跳过受保护工作表：{}",
                                 sum.skipped_protected_sheets.join("、")
-                            ))
-                            .size(tokens::text::SMALL)
-                            .color(pal.text_muted),
+                            )
+                        };
+                        ui.label(
+                            RichText::new(prot_txt)
+                                .size(tokens::text::SMALL)
+                                .color(pal.text_muted),
                         );
                     }
                 });
@@ -1088,6 +1158,7 @@ fn draw_size_summary_strip(
     en: bool,
     before_bytes: u64,
     before_is_exact_disk: bool,
+    disk_file_bytes: Option<u64>,
     saved_bytes: u64,
     after_bytes: u64,
     is_final: bool,
@@ -1113,6 +1184,21 @@ fn draw_size_summary_strip(
                     .font(ui_kit::medium_in(ui.ctx(), tokens::text::H2))
                     .color(pal.text),
             );
+            if !before_is_exact_disk
+                && let Some(disk_bytes) = disk_file_bytes
+                && disk_bytes != before_bytes
+            {
+                let disk_note = if en {
+                    format!("On disk: {}", format_bytes(disk_bytes))
+                } else {
+                    format!("磁盘文件：{}", format_bytes(disk_bytes))
+                };
+                ui.label(
+                    RichText::new(disk_note)
+                        .size(tokens::text::SMALL)
+                        .color(pal.text_muted),
+                );
+            }
         });
         ui_kit::dialog_card_frame(pal).inner_margin(10.0).show(ui, |ui| {
             ui.set_min_width(col_w - 22.0);
@@ -1179,7 +1265,11 @@ fn draw_ghost_card(
             );
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 let badge = if total > 0 {
-                    format!("{} 张表 · 约省 {}", sheet_cnt, format_bytes(est_bytes))
+                    if en {
+                        format!("{sheet_cnt} sheet(s) · ~{} saved", format_bytes(est_bytes))
+                    } else {
+                        format!("{sheet_cnt} 张表 · 约省 {}", format_bytes(est_bytes))
+                    }
                 } else {
                     pick(en, "未发现冗余", "Clean").to_owned()
                 };
@@ -1192,15 +1282,25 @@ fn draw_ghost_card(
         });
 
         ui.add_space(tokens::space::XS);
-        ui.label(
-            RichText::new(format!(
+        let ghost_summary = if en {
+            format!(
+                "Trailing empty styled cells {} · residual row/col styles {} · extra row heights/col widths {} (data, objects, formula targets, hidden rows/cols, and bordered templates are protected)",
+                a.total_ghost_style_cells,
+                a.total_ghost_row_style_rows + a.total_ghost_col_style_cols,
+                a.total_ghost_row_heights + a.total_ghost_col_widths,
+            )
+        } else {
+            format!(
                 "尾部空样式格 {} · 行/列残留样式 {} · 多余行高/列宽 {}（自动保护数据、对象、公式目标、手动隐藏行列与连续模板边框）",
                 a.total_ghost_style_cells,
                 a.total_ghost_row_style_rows + a.total_ghost_col_style_cols,
                 a.total_ghost_row_heights + a.total_ghost_col_widths,
-            ))
-            .size(tokens::text::SMALL)
-            .color(pal.text_muted),
+            )
+        };
+        ui.label(
+            RichText::new(ghost_summary)
+                .size(tokens::text::SMALL)
+                .color(pal.text_muted),
         );
 
         if sheet_cnt > 0 {
@@ -1227,7 +1327,7 @@ fn draw_ghost_card(
                                 }
                                 let content_str = match rep.content_bounds {
                                     Some((r, c)) => format!("R{}C{}", r + 1, c + 1),
-                                    None => "空白".to_owned(),
+                                    None => pick(en, "空白", "Empty").to_owned(),
                                 };
                                 let tail_str = match rep.tail_extent {
                                     Some((r, c)) => format!("R{}C{}", r + 1, c + 1),
@@ -1236,24 +1336,43 @@ fn draw_ghost_card(
                                 let tpl_note = if rep.preserved_template_rows > 0
                                     || rep.preserved_template_cols > 0
                                 {
-                                    format!(
-                                        " · 已保护模板 {}行/{}列",
-                                        rep.preserved_template_rows, rep.preserved_template_cols
-                                    )
+                                    if en {
+                                        format!(
+                                            " · protected template {}r/{}c",
+                                            rep.preserved_template_rows, rep.preserved_template_cols
+                                        )
+                                    } else {
+                                        format!(
+                                            " · 已保护模板 {}行/{}列",
+                                            rep.preserved_template_rows, rep.preserved_template_cols
+                                        )
+                                    }
                                 } else {
                                     String::new()
                                 };
-                                ui.label(
-                                    RichText::new(format!(
+                                let row_txt = if en {
+                                    format!(
+                                        "• {}: content {} → tail {} (clear {} items{})",
+                                        rep.sheet_name,
+                                        content_str,
+                                        tail_str,
+                                        rep.total_ghost_items(),
+                                        tpl_note
+                                    )
+                                } else {
+                                    format!(
                                         "• {}：真实边界 {} → 尾部延伸 {}（清理 {} 项{}）",
                                         rep.sheet_name,
                                         content_str,
                                         tail_str,
                                         rep.total_ghost_items(),
                                         tpl_note
-                                    ))
-                                    .size(tokens::text::SMALL)
-                                    .color(pal.text),
+                                    )
+                                };
+                                ui.label(
+                                    RichText::new(row_txt)
+                                        .size(tokens::text::SMALL)
+                                        .color(pal.text),
                                 );
                             }
                         });
@@ -1281,10 +1400,17 @@ fn draw_names_card(
             ui_kit::dialog_section_title(ui, pick(en, "冗余定义名称", "Redundant defined names"));
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 let badge = if broken_cnt + unref_cnt > 0 {
-                    format!(
-                        "失效 {broken_cnt} · 未引用 {unref_cnt} · 约省 {}",
-                        format_bytes(est_bytes)
-                    )
+                    if en {
+                        format!(
+                            "Broken {broken_cnt} · Unreferenced {unref_cnt} · ~{} saved",
+                            format_bytes(est_bytes)
+                        )
+                    } else {
+                        format!(
+                            "失效 {broken_cnt} · 未引用 {unref_cnt} · 约省 {}",
+                            format_bytes(est_bytes)
+                        )
+                    }
                 } else {
                     pick(en, "未发现冗余", "Clean").to_owned()
                 };
@@ -1301,14 +1427,20 @@ fn draw_names_card(
         });
         ui.add_space(tokens::space::XS);
 
+        let broken_lbl = if en {
+            format!(
+                "Remove unreferenced broken names (#REF!) ({broken_cnt}, high safety, checked by default)"
+            )
+        } else {
+            format!(
+                "清理未被引用的失效定义名称 (#REF! / 无效作用域)（{broken_cnt} 个，高安全级，默认勾选）"
+            )
+        };
         ui_kit::checkbox_enabled(
             ui,
             broken_cnt > 0,
             &mut opts.clean_broken_names,
-            &format!(
-                "{}（{broken_cnt} 个，高安全级，默认勾选）",
-                pick(en, "清理未被引用的失效定义名称 (#REF! / 无效作用域)", "Remove unreferenced broken names (#REF!)")
-            ),
+            &broken_lbl,
         );
 
         if ref_broken_cnt > 0 {
@@ -1351,7 +1483,9 @@ fn draw_names_card(
                                 ui.label(
                                     RichText::new(format!(
                                         "• {} [{}] = {}",
-                                        item.name, item.scope_label, item.formula
+                                        item.name,
+                                        name_scope_label(en, item),
+                                        item.formula
                                     ))
                                     .size(tokens::text::SMALL)
                                     .color(pal.text),
@@ -1363,14 +1497,18 @@ fn draw_names_card(
         }
 
         ui.horizontal(|ui| {
+            let unref_lbl = if en {
+                format!(
+                    "Remove unreferenced defined names ({unref_cnt}, optional, unchecked by default)"
+                )
+            } else {
+                format!("清理未引用孤立定义名称（{unref_cnt} 个，可选，默认不勾选）")
+            };
             ui_kit::checkbox_enabled(
                 ui,
                 unref_cnt > 0,
                 &mut opts.clean_unreferenced_names,
-                &format!(
-                    "{}（{unref_cnt} 个，可选，默认不勾选）",
-                    pick(en, "清理未引用孤立定义名称", "Remove unreferenced defined names")
-                ),
+                &unref_lbl,
             );
             if unref_cnt > 0 {
                 let txt = if *expanded {
@@ -1411,7 +1549,9 @@ fn draw_names_card(
                                 !opts.excluded_unreferenced_names.contains(&item.index);
                             let label = format!(
                                 "{} [{}] = {}",
-                                item.name, item.scope_label, item.formula
+                                item.name,
+                                name_scope_label(en, item),
+                                item.formula
                             );
                             if ui_kit::checkbox_enabled(
                                 ui,
@@ -1453,7 +1593,11 @@ fn draw_styles_card(
             );
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 let badge = if redundant > 0 {
-                    format!("可精简 {redundant} 项 · 约省 {}", format_bytes(est_bytes))
+                    if en {
+                        format!("{redundant} redundant · ~{} saved", format_bytes(est_bytes))
+                    } else {
+                        format!("可精简 {redundant} 项 · 约省 {}", format_bytes(est_bytes))
+                    }
                 } else {
                     pick(en, "已最简", "Optimal").to_owned()
                 };
@@ -1466,16 +1610,30 @@ fn draw_styles_card(
         });
         ui.add_space(tokens::space::XS);
         let disk_note = match a.disk_xf_count {
-            Some(xf) if a.disk_xf_bloat > 0 => format!(" · 磁盘样式表膨胀 {xf} 条 XF"),
+            Some(xf) if a.disk_xf_bloat > 0 => {
+                if en {
+                    format!(" · {xf} XF entries in disk styles")
+                } else {
+                    format!(" · 磁盘样式表膨胀 {xf} 条 XF")
+                }
+            }
             _ => String::new(),
         };
-        ui.label(
-            RichText::new(format!(
+        let style_summary = if en {
+            format!(
+                "Unused styles {} · duplicate styles {} ({} groups){disk_note}. Historical style slots stay in memory for lossless undo; styles.xml is compacted on save.",
+                a.unused_style_entries, a.duplicate_style_entries, a.duplicate_style_groups
+            )
+        } else {
+            format!(
                 "未使用样式 {} · 完全重复样式 {}（{} 组）{disk_note}。内存中保留历史样式槽以保障撤销栈无损，保存时重建精简 styles.xml。",
                 a.unused_style_entries, a.duplicate_style_entries, a.duplicate_style_groups
-            ))
-            .size(tokens::text::SMALL)
-            .color(pal.text_muted),
+            )
+        };
+        ui.label(
+            RichText::new(style_summary)
+                .size(tokens::text::SMALL)
+                .color(pal.text_muted),
         );
     });
 }
@@ -1503,11 +1661,19 @@ fn draw_media_card(
             );
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 let badge = if total_imgs > 0 || !a.orphan_cell_image_ids.is_empty() {
-                    format!(
-                        "{total_imgs} 张（共 {}）· 预估省 {}",
-                        format_bytes(a.total_media_bytes),
-                        format_bytes(est_media)
-                    )
+                    if en {
+                        format!(
+                            "{total_imgs} image(s) ({}) · ~{} saved",
+                            format_bytes(a.total_media_bytes),
+                            format_bytes(est_media)
+                        )
+                    } else {
+                        format!(
+                            "{total_imgs} 张（共 {}）· 预估省 {}",
+                            format_bytes(a.total_media_bytes),
+                            format_bytes(est_media)
+                        )
+                    }
                 } else {
                     pick(en, "无图片资源", "No images").to_owned()
                 };
@@ -1520,16 +1686,27 @@ fn draw_media_card(
         });
 
         ui.add_space(tokens::space::XS);
-        ui.label(
-            RichText::new(format!(
+        let media_summary = if en {
+            format!(
+                "Floating {} · embedded {} · lazy-loaded {} · compressible {} (preserves transparent PNG & APNG; replaces only if smaller)",
+                a.floating_image_count,
+                a.cell_image_count,
+                a.lazy_image_count,
+                a.compressible_image_count
+            )
+        } else {
+            format!(
                 "浮动图片 {} · 内嵌图片 {} · 延迟加载 {} · 可压缩 {}（保留透明 PNG 和动态 PNG，仅在文件变小时替换）",
                 a.floating_image_count,
                 a.cell_image_count,
                 a.lazy_image_count,
                 a.compressible_image_count
-            ))
-            .size(tokens::text::SMALL)
-            .color(pal.text_muted),
+            )
+        };
+        ui.label(
+            RichText::new(media_summary)
+                .size(tokens::text::SMALL)
+                .color(pal.text_muted),
         );
 
         ui.add_space(tokens::space::M);
@@ -1550,7 +1727,7 @@ fn draw_media_card(
                 );
                 let items: Vec<(ImageQualityPreset, &str)> = ImageQualityPreset::ALL
                     .iter()
-                    .map(|&p| (p, p.label()))
+                    .map(|&p| (p, preset_label(en, p)))
                     .collect();
                 if let Some(picked) =
                     ui_kit::dialog_segmented_pills(ui, Some(opts.image_preset), &items)
@@ -1583,28 +1760,44 @@ fn draw_media_card(
         }
 
         ui.add_space(tokens::space::XS);
+        let dedup_lbl = if en {
+            format!(
+                "Deduplicate identical media blobs ({} duplicate(s), saves {})",
+                a.duplicate_media_items,
+                format_bytes(a.duplicate_media_bytes),
+            )
+        } else {
+            format!(
+                "合并内容哈希相同的重复图片资源（发现 {} 处重复，可省 {}）",
+                a.duplicate_media_items,
+                format_bytes(a.duplicate_media_bytes),
+            )
+        };
         ui_kit::checkbox_enabled(
             ui,
             a.duplicate_media_items > 0,
             &mut opts.dedup_media,
-            &format!(
-                "{}（发现 {} 处重复，可省 {}）",
-                pick(en, "合并内容哈希相同的重复图片资源", "Deduplicate identical media blobs"),
-                a.duplicate_media_items,
-                format_bytes(a.duplicate_media_bytes),
-            ),
+            &dedup_lbl,
         );
 
+        let orphan_lbl = if en {
+            format!(
+                "Remove orphan embedded cell images ({} found, saves {})",
+                a.orphan_cell_image_ids.len(),
+                format_bytes(a.orphan_cell_image_bytes),
+            )
+        } else {
+            format!(
+                "清理未被公式引用的孤立内嵌图片（发现 {} 项，可省 {}）",
+                a.orphan_cell_image_ids.len(),
+                format_bytes(a.orphan_cell_image_bytes),
+            )
+        };
         ui_kit::checkbox_enabled(
             ui,
             !a.orphan_cell_image_ids.is_empty(),
             &mut opts.clean_orphan_cell_images,
-            &format!(
-                "{}（发现 {} 项，可省 {}）",
-                pick(en, "清理未被公式引用的孤立内嵌图片", "Remove orphan embedded cell images"),
-                a.orphan_cell_image_ids.len(),
-                format_bytes(a.orphan_cell_image_bytes),
-            ),
+            &orphan_lbl,
         );
     });
 }

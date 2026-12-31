@@ -1600,7 +1600,7 @@ impl SheetApp {
                 };
                 let tx = match align {
                     Align2::CENTER_CENTER => center_anchor,
-                    Align2::RIGHT_CENTER => w_rect - right_pad,
+                    Align2::RIGHT_CENTER => insets.right_edge(w_rect),
                     _ => usable_left + indent_px,
                 };
                 let fit_bounds = Rect::from_min_max(
@@ -1759,7 +1759,7 @@ impl SheetApp {
                             let raw = center_anchor - (grect.min.x + grect.width() * 0.5);
                             if icon_shift > 0.0 { raw.max(usable_left - grect.min.x) } else { raw }
                         }
-                        Align2::RIGHT_CENTER => w_rect - right_pad - grect.max.x,
+                        Align2::RIGHT_CENTER => insets.right_edge(w_rect) - grect.max.x,
                         _ => usable_left + indent_px - grect.min.x,
                     };
                     let y = if st.valign == 1 {
@@ -1941,7 +1941,7 @@ impl SheetApp {
                             let raw = center_anchor - (grect.min.x + grect.width() * 0.5);
                             if icon_shift > 0.0 { raw.max(usable_left - grect.min.x) } else { raw }
                         }
-                        Align2::RIGHT_CENTER => w_rect - right_pad - grect.max.x,
+                        Align2::RIGHT_CENTER => insets.right_edge(w_rect) - grect.max.x,
                         _ => usable_left + indent_px - grect.min.x,
                     };
                     let fits = underline_code != 2
@@ -1984,6 +1984,7 @@ impl SheetApp {
                             );
                         }
                     }
+                    let mut numeric_overflowed = false;
                     if is_num_display && !st.vertical_text && st.rotation == 0 && st.halign != 4 {
                         let available = insets.numeric_available(w_rect);
                         if g.size().x > available {
@@ -2007,6 +2008,7 @@ impl SheetApp {
                             g = Self::overflow_hashes_cached(
                                 caches, rc.painter, available, &eff_font, color, italic, st.vert_align,
                             );
+                            numeric_overflowed = true;
                         }
                     }
                     let gw = g.size().x;
@@ -2035,7 +2037,10 @@ impl SheetApp {
                                 let raw = center_anchor - gw * 0.5;
                                 if icon_shift > 0.0 { raw.max(usable_left) } else { raw }
                             }
-                            Align2::RIGHT_CENTER => w_rect - right_pad - gw,
+                            Align2::RIGHT_CENTER => {
+                                let raw = insets.right_edge(w_rect) - gw;
+                                if numeric_overflowed { raw.max(icon_shift) } else { raw }
+                            }
                             _ => tx,
                         }
                     };
@@ -2097,6 +2102,10 @@ impl SheetApp {
                             out_chars.push((dx, y0, cg));
                             dx += cw_g + gap;
                         }
+                        let dist_x0 = out_chars.first().map_or(x0, |(fx, _, _)| *fx);
+                        let dist_w = out_chars
+                            .last()
+                            .map_or(gw, |(lx, _, lg)| (*lx + lg.size().x - dist_x0).max(0.0));
                         let spill_lr = if rc.text_spill {
                             depends_on_row_neighbors = true;
                             Self::compute_spill_lr(sh, caches, r, c, align, zoom_scale)
@@ -2109,9 +2118,9 @@ impl SheetApp {
                             spill_lr,
                             underline: underline_code,
                             strikethrough: st.strikethrough,
-                            text_x0: x0,
+                            text_x0: dist_x0,
                             text_y0: y0,
-                            text_w: gw,
+                            text_w: dist_w,
                             text_h: gh,
                         }
                     } else {

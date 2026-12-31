@@ -3449,9 +3449,14 @@ impl SheetApp {
                 if let Some(last) = self.ai.messages.last_mut()
                     && last.role == AiRole::Assistant
                 {
-                    last.tool_logs.push(format!("用户插话：{trimmed}"));
+                    last.tool_logs.push(format!("{STEER_TOOL_LOG_PREFIX}{trimmed}"));
                 }
-                self.ai.status_hint = "已发送插话纠偏，将在当前步骤后生效…".into();
+                invalidate_last_card_height(&mut self.ai);
+                self.ai.status_hint = crate::i18n::pick(
+                    "已发送插话纠偏，将在当前步骤后生效…",
+                    "Steer sent; will take effect after the current step…",
+                )
+                .into();
                 self.ai.scroll_bottom = true;
                 self.ai.stick_bottom_active = true;
             }

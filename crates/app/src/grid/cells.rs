@@ -350,7 +350,7 @@ impl SheetApp {
                 };
                 let tx = match align {
                     Align2::CENTER_CENTER => center_x,
-                    Align2::RIGHT_CENTER => rect.max.x - right_pad,
+                    Align2::RIGHT_CENTER => rect.min.x + insets.right_edge(rect.width()),
                     // Excel 的缩进 1 级约 3 个字符宽，按字号折算成像素
                     _ => usable_left + indent_px,
                 };
@@ -537,7 +537,7 @@ impl SheetApp {
                             let raw = center_x - (grect.min.x + grect.width() * 0.5);
                             if icon_shift > 0.0 { raw.max(usable_left - grect.min.x) } else { raw }
                         }
-                        Align2::RIGHT_CENTER => rect.max.x - right_pad - grect.max.x,
+                        Align2::RIGHT_CENTER => rect.min.x + insets.right_edge(rect.width()) - grect.max.x,
                         _ => usable_left + indent_px - grect.min.x,
                     };
                     let y = if st.valign == 1 {
@@ -599,7 +599,7 @@ impl SheetApp {
                             let raw = center_x - (grect.min.x + grect.width() * 0.5);
                             if icon_shift > 0.0 { raw.max(usable_left - grect.min.x) } else { raw }
                         }
-                        Align2::RIGHT_CENTER => rect.max.x - right_pad - grect.max.x,
+                        Align2::RIGHT_CENTER => rect.min.x + insets.right_edge(rect.width()) - grect.max.x,
                         _ => usable_left + indent_px - grect.min.x,
                     };
                     let fits = !dumping
@@ -640,6 +640,7 @@ impl SheetApp {
                             g = layout(txt.clone(), eff_font.clone());
                         }
                     }
+                    let mut numeric_overflowed = false;
                     if is_num_display && !st.vertical_text && st.rotation == 0 && st.halign != 4 {
                         let available = insets.numeric_available(rect.width());
                         if g.size().x > available {
@@ -662,6 +663,7 @@ impl SheetApp {
                             g = Self::overflow_hashes(
                                 painter, available, eff_font.clone(), color, italic, st.vert_align,
                             );
+                            numeric_overflowed = true;
                         }
                     }
                     let w = g.size().x;
@@ -693,7 +695,14 @@ impl SheetApp {
                                 let raw = center_x - w / 2.0;
                                 if icon_shift > 0.0 { raw.max(usable_left) } else { raw }
                             }
-                            Align2::RIGHT_CENTER => rect.max.x - right_pad - w,
+                            Align2::RIGHT_CENTER => {
+                                let raw = rect.min.x + insets.right_edge(rect.width()) - w;
+                                if numeric_overflowed {
+                                    raw.max(rect.min.x + icon_shift)
+                                } else {
+                                    raw
+                                }
+                            }
                             _ => tx,
                         }
                     };
@@ -731,6 +740,8 @@ impl SheetApp {
                         ));
                     }
                     let clipped = painter.with_clip_rect(clip.intersect(painter.clip_rect()));
+                    let mut dec_x0 = x0;
+                    let mut dec_w = w;
                     if st.vertical_text {
                         // 竖排：每个字符正立，从上往下排，整体在格内水平居中
                         let chs: Vec<char> = txt.chars().collect();
@@ -767,24 +778,28 @@ impl SheetApp {
                         let sum_w: f32 = cg_list.iter().map(|gg| gg.size().x).sum();
                         let gap = ((rect.width() - 6.0 - right_pad - icon_shift - sum_w) / (chs.len() - 1) as f32).max(0.0);
                         let mut dx = usable_left;
+                        let mut last_end = usable_left;
                         for cg in cg_list {
                             let cw_g = cg.size().x;
                             clipped.galley(egui::pos2(dx, y0), cg, color);
+                            last_end = dx + cw_g;
                             dx += cw_g + gap;
                         }
+                        dec_x0 = usable_left;
+                        dec_w = (last_end - usable_left).max(0.0);
                     } else {
                         clipped.galley(egui::pos2(x0, y0), g.clone(), color);
                     }
                     if st.underline && !st.accounting_underline && st.rotation == 0 {
                         let uy = y0 + gh - 1.0;
                         clipped.line_segment(
-                            [egui::pos2(x0, uy), egui::pos2(x0 + w, uy)],
+                            [egui::pos2(dec_x0, uy), egui::pos2(dec_x0 + dec_w, uy)],
                             Stroke::new(1.0_f32, color),
                         );
                         if st.double_underline {
                             let uy2 = uy + 2.0;
                             clipped.line_segment(
-                                [egui::pos2(x0, uy2), egui::pos2(x0 + w, uy2)],
+                                [egui::pos2(dec_x0, uy2), egui::pos2(dec_x0 + dec_w, uy2)],
                                 Stroke::new(1.0_f32, color),
                             );
                         }
@@ -792,18 +807,17 @@ impl SheetApp {
                     if st.strikethrough && st.rotation == 0 {
                         let sy = y0 + gh * 0.52;
                         clipped.line_segment(
-                            [egui::pos2(x0, sy), egui::pos2(x0 + w, sy)],
+                            [egui::pos2(dec_x0, sy), egui::pos2(dec_x0 + dec_w, sy)],
                             Stroke::new(1.0_f32, color),
                         );
                     }
                     if is_link {
                         // Excel 的超链接是主题蓝色 + 下划线（直接复用前面算好的 `g`，消除重复 `layout_no_wrap`）
-                        let lw = g.size().x;
                         let uy = y0 + gh - 2.0;
                         painter
                             .with_clip_rect(text_cell_rect.intersect(painter.clip_rect()))
                             .line_segment(
-                                [egui::pos2(x0, uy), egui::pos2(x0 + lw, uy)],
+                                [egui::pos2(dec_x0, uy), egui::pos2(dec_x0 + dec_w, uy)],
                                 Stroke::new(1.0_f32, color),
                             );
                     }

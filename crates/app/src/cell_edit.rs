@@ -1439,6 +1439,7 @@ impl SheetApp {
                 && ed.opened_text.as_deref() == Some(ed.buf.as_str())
             {
                 self.release_lock();
+                self.clear_editing_session_status();
                 if let Some((dr, dc)) = advance { self.advance_active(dr, dc); }
                 return true;
             }
@@ -1462,6 +1463,7 @@ impl SheetApp {
                     return false;
                 }
                 self.release_lock();
+                self.clear_editing_session_status();
                 return true;
             }
             if !self.write_preflight_on(self.sheet_idx, &[(r, c)], "编辑单元格") {
@@ -1984,6 +1986,7 @@ impl SheetApp {
             {
                 self.editor.edit_picked_books.clear();
                 self.release_lock();
+                self.clear_editing_session_status();
                 if let Some((dr, dc)) = advance { self.advance_active(dr, dc); }
                 return true;
             }
@@ -1999,6 +2002,7 @@ impl SheetApp {
             {
                 self.editor.edit_picked_books.clear();
                 self.release_lock();
+                self.clear_editing_session_status();
                 if let Some((dr, dc)) = advance { self.advance_active(dr, dc); }
                 return true;
             }
@@ -2042,6 +2046,7 @@ impl SheetApp {
                             self.set_repeat_action(RepeatAction::CommitText(ed.buf.clone()));
                             self.editor.edit_picked_books.clear();
                             self.release_lock();
+                            self.clear_editing_session_status();
                             if let Some((dr, dc)) = advance {
                                 self.advance_active(dr, dc);
                             }
@@ -2133,6 +2138,7 @@ impl SheetApp {
                         self.tasks.last_edit = Some(std::time::Instant::now());
                         self.editor.edit_picked_books.clear();
                         self.release_lock();
+                        self.clear_editing_session_status();
                         if let Some((dr, dc)) = advance {
                             self.advance_active(dr, dc);
                         }
@@ -2340,6 +2346,7 @@ impl SheetApp {
                     has_ext_formula,
                     advance,
                 );
+                self.clear_editing_session_status();
                 return true;
             }
             if let Some(original) = room_original {
@@ -2352,6 +2359,7 @@ impl SheetApp {
                     return false;
                 }
                 self.release_lock();
+                self.clear_editing_session_status();
                 if let Some((dr,dc)) = advance { self.advance_active(dr, dc); }
                 return true;
             }
@@ -2550,6 +2558,7 @@ impl SheetApp {
             let _ = self.sync_edited_cells_for_wrap(&[(wr, wc)], None, undo_id);
         }
         if wrote {
+            self.clear_editing_session_status();
             if let Some((dr, dc)) = advance {
                 self.advance_active(dr as i32, dc as i32);
             }
@@ -3464,6 +3473,7 @@ impl SheetApp {
                 return false;
             }
             self.release_lock();
+            self.clear_editing_session_status();
             return true;
         }
         let _ = &mut base_formula;
@@ -3505,6 +3515,12 @@ impl SheetApp {
         true
     }
 
+    fn clear_editing_session_status(&mut self) {
+        if is_editing_session_status(&self.status) {
+            self.status.clear();
+        }
+    }
+
     pub(crate) fn cancel_edit(&mut self) {
         self.return_to_edit_origin();
         self.editing = None;
@@ -3513,6 +3529,7 @@ impl SheetApp {
         self.editor.edit_picked_books.clear();
         self.clear_formula_pick_state();
         self.release_lock();
+        self.clear_editing_session_status();
     }
 
     /// UI-11.6：把视图切回编辑会话所属的工作簿、工作表与原格（跨工作簿/跨表取引用后提交/取消时用）。
@@ -3584,6 +3601,12 @@ impl SheetApp {
         self.doc.calc.bg_recalc_first_dirty = None;
         self.doc.calc.deps_pending = false;
     }
+}
+
+/// 判断状态栏文案是否为当前编辑会话产生的临时「正在编辑 <单元格>」提示
+/// （不包含协同占用提示「<用户名> 正在编辑 <单元格>，请稍后」或真实错误/结果消息）。
+pub(crate) fn is_editing_session_status(status: &str) -> bool {
+    status.starts_with("正在编辑 ")
 }
 
 /// 判断有序单元格列表 `keys` 与矩形 `(r1, c1, r2, c2)` 是否存在交集（先包围盒 O(1) 排除，再二分行段扫描）。

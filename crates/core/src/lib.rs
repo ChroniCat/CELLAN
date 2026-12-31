@@ -153,6 +153,8 @@ mod m5p3b_core_sparse;
 mod m5p3b_formula_io;
 #[cfg(test)]
 mod m5p3b_convert;
+#[cfg(test)]
+mod m5p3c_print_chart;
 pub mod transform;
 pub mod transfer;
 pub mod tx;

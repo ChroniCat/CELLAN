@@ -78,36 +78,68 @@ impl AiState {
                 && self.cfg.code_backend
                     == crate::ai_runtime::traits::SandboxBackendKind::OsPython);
         if let Some(py) = self.pending_python.as_mut() {
+            let en = crate::i18n::is_en();
             // 授权目录范围提示（仅展示友好名称，绝不展示宿主机绝对路径）
             let ro_scope = if self.sandbox_mounts.is_empty() {
-                "只读附带：无（仅访问当前工作簿）".to_string()
+                crate::i18n::pick(
+                    "只读附带：无（仅访问当前工作簿）",
+                    "Read-only attachments: None (active workbook only)",
+                )
+                .to_owned()
             } else {
                 let items: Vec<String> = self
                     .sandbox_mounts
                     .iter()
                     .map(|p| folder_display_name(p))
                     .collect();
-                format!("只读附带：{}（只读，严禁修改原文件）", items.join("、"))
+                if en {
+                    format!(
+                        "Read-only attachments: {} (read-only; original files cannot be modified)",
+                        items.join(", ")
+                    )
+                } else {
+                    format!("只读附带：{}（只读，严禁修改原文件）", items.join("、"))
+                }
             };
             let (out_scope, out_highlight) = match &eff_out {
                 Some((dir, true)) => (
-                    format!(
-                        "导出目录：{}（自定义，仅新建文件，严禁覆盖或删除）",
-                        folder_display_name(dir)
-                    ),
+                    if en {
+                        format!(
+                            "Export folder: {} (custom; create new files only, never overwrite or delete)",
+                            folder_display_name(dir)
+                        )
+                    } else {
+                        format!(
+                            "导出目录：{}（自定义，仅新建文件，严禁覆盖或删除）",
+                            folder_display_name(dir)
+                        )
+                    },
                     true,
                 ),
                 Some((_, false)) => (
                     if wb_has_path {
-                        "导出目录：工作簿同级 CELLAN_导出（首次导出自动创建，仅新建不覆盖）"
-                            .to_string()
+                        crate::i18n::pick(
+                            "导出目录：工作簿同级 CELLAN_导出（首次导出自动创建，仅新建不覆盖）",
+                            "Export folder: workbook sibling export folder (created on first export; create-only, no overwrite)",
+                        )
+                        .to_owned()
                     } else {
-                        "导出目录：默认文档 CELLAN_导出（首次导出自动创建，仅新建不覆盖）"
-                            .to_string()
+                        crate::i18n::pick(
+                            "导出目录：默认文档 CELLAN_导出（首次导出自动创建，仅新建不覆盖）",
+                            "Export folder: default Documents export folder (created on first export; create-only, no overwrite)",
+                        )
+                        .to_owned()
                     },
                     false,
                 ),
-                None => ("导出目录：未就绪（无法向磁盘新建文件）".to_string(), false),
+                None => (
+                    crate::i18n::pick(
+                        "导出目录：未就绪（无法向磁盘新建文件）",
+                        "Export folder: Not ready (cannot create files on disk)",
+                    )
+                    .to_owned(),
+                    false,
+                ),
             };
             egui::Frame::NONE
                 .fill(pal.card_bg)
@@ -134,9 +166,15 @@ impl AiState {
                         .wrap(),
                     );
                     let isolation_boundary_txt = if is_os_python_confirm {
-                        "隔离边界：Windows AppContainer 零网络能力沙箱 + Job Object + PEP 578 审计钩子 + 宿主 IPC 边界（仅可访问隔离临时目录，AppContainer 不可用时拒绝以非受限进程运行）；成功后原子写入工作簿并支持一键撤销。"
+                        crate::i18n::pick(
+                            "隔离边界：Windows AppContainer 零网络能力沙箱 + Job Object + PEP 578 审计钩子 + 宿主 IPC 边界（仅可访问隔离临时目录，AppContainer 不可用时拒绝以非受限进程运行）；成功后原子写入工作簿并支持一键撤销。",
+                            "Isolation boundary: Windows AppContainer zero-network sandbox + Job Object + PEP 578 audit hook + host IPC boundary (isolated temp dir only; refuses unrestricted fallback); writes apply atomically with one-click undo.",
+                        )
                     } else {
-                        "隔离边界：内置 Monty 子进程沙箱（无网络/宿主机直读与环境变量权限，仅通过宿主 IPC 访问工作簿与已授权目录）；成功后原子写入工作簿并支持一键撤销。"
+                        crate::i18n::pick(
+                            "隔离边界：内置 Monty 子进程沙箱（无网络/宿主机直读与环境变量权限，仅通过宿主 IPC 访问工作簿与已授权目录）；成功后原子写入工作簿并支持一键撤销。",
+                            "Isolation boundary: built-in Monty subprocess sandbox (no network, direct host file, or env-var access; accesses workbook and authorized folders only via host IPC); writes apply atomically with one-click undo.",
+                        )
                     };
                     ui.add(
                         egui::Label::new(
@@ -169,9 +207,16 @@ impl AiState {
                     pal.text_weak,
                 );
             }
-            ui.painter().text(
-                egui::pos2(chdr.left() + 16.0, chdr.center().y),
-                Align2::LEFT_CENTER,
+            let code_hdr = if en {
+                format!(
+                    "Python Script Source ({line_count} lines) · {}",
+                    if py.code_open {
+                        "Collapse"
+                    } else {
+                        "Expand to review"
+                    }
+                )
+            } else {
                 format!(
                     "Python 脚本源码（{line_count} 行）· {}",
                     if py.code_open {
@@ -179,7 +224,12 @@ impl AiState {
                     } else {
                         "展开审阅"
                     }
-                ),
+                )
+            };
+            ui.painter().text(
+                egui::pos2(chdr.left() + 16.0, chdr.center().y),
+                Align2::LEFT_CENTER,
+                code_hdr,
                 FontId::proportional(12.0),
                 pal.text,
             );

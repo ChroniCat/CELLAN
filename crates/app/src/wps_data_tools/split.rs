@@ -817,7 +817,11 @@ impl SplitPanel {
                     ui.checkbox(
                         &mut self.visible_only,
                         pick("只拆分可见行", "Visible rows only"),
-                    );
+                    )
+                    .on_hover_text(pick(
+                        "仅拆可见行时，普通空白沿用上一可见行的值；合并单元格仍沿用原合并格左上角锚点的值。",
+                        "With visible rows only, plain blanks inherit the previous visible row; merged cells still use their original anchor value.",
+                    ));
                 }
                 if formulas {
                     ui.checkbox(
@@ -884,6 +888,7 @@ impl SplitPanel {
         if let Some(i) = remove {
             self.keys.remove(i);
         }
+        let hidden_rows = source.hidden_rows;
         let spare = columns.iter().find(|c| self.keys.iter().all(|k| k.col != c.col));
         ui_kit::field(ui, pick("空白单元格", "Blanks"), |ui| {
             let _ = ui_kit::combo_box(
@@ -904,6 +909,24 @@ impl SplitPanel {
                 self.keys.push(key_for(next));
             }
         });
+        if self.keys.len() > 1 && self.blanks == BlankKeys::Skip {
+            ui.label(
+                egui::RichText::new(pick(
+                    "多列拆分时，仅当所有分组列均为空白才不输出；部分列为空的行仍保留。",
+                    "With multiple columns, a row is omitted only when all grouping columns are blank; partially blank rows are kept.",
+                ))
+                .color(crate::theme::palette().text_weak),
+            );
+        }
+        if self.visible_only && hidden_rows && self.blanks == BlankKeys::FillDown {
+            ui.label(
+                egui::RichText::new(pick(
+                    "仅拆可见行时，普通空白沿用上一可见行的值；合并单元格仍沿用原合并格左上角锚点的值。",
+                    "With visible rows only, plain blanks inherit the previous visible row; merged cells still use their original anchor value.",
+                ))
+                .color(crate::theme::palette().text_weak),
+            );
+        }
     }
 
     fn group_list(&mut self, ui: &mut egui::Ui) {

@@ -67,16 +67,62 @@ fn crop_bounds(w: u32, h: u32, crop: [f32; 4]) -> (u32, u32, u32, u32) {
     (x0, y0, x1, y1)
 }
 
-/// 生成供 PDF 嵌入的图像对象；若带裁剪且格式可像素解码（PNG/BMP/GIF），直接物理裁掉被裁区域并返回 `baked_crop = true`。
-/// 对 JPEG 直通流返回 `baked_crop = false`，由 PDF 裁剪路径 + 变换矩阵在渲染层精确裁切。
+/// 生成供 PDF 嵌入的图像对象；若带裁剪且格式可像素解码（JPEG/PNG/BMP/GIF/TIFF/WebP），
+/// 先按 EXIF 方向摆正（JPEG）再物理裁掉被裁区域并返回 `baked_crop = true`。
+/// 对无法像素解码的 JPEG（如仅含头的最小流）回退直通流并返回 `baked_crop = false`，由 PDF 裁剪路径 + 变换矩阵在渲染层裁切。
 pub fn make_with_crop(name: &str, ext: &str, bytes: &[u8], crop: [f32; 4]) -> Option<(PdfImage, bool)> {
-    if crop.iter().any(|&v| v > 1e-4)
-        && let Some((w, h, rgb)) = decode_rgb8(ext, bytes)
-    {
-        let (cw, ch, cropped) = crop_rgb8(w, h, &rgb, crop);
-        return pack_rgb(name, cw, ch, &cropped).map(|img| (img, true));
+    if crop.iter().any(|&v| v > 1e-4) {
+        if is_jpeg_input(ext, bytes)
+            && let Some(dynamic) = decode_media(bytes, image::ImageFormat::Jpeg)
+        {
+            let upright = apply_exif_orientation(dynamic, exif_orientation(bytes));
+            let (w, h) = (upright.width(), upright.height());
+            let rgb = upright.into_rgb8().into_raw();
+            let (cw, ch, cropped) = crop_rgb8(w, h, &rgb, crop);
+            let packed = pack_jpeg(name, cw, ch, &cropped)
+                .or_else(|| pack_rgb(name, cw, ch, &cropped));
+            return packed.map(|img| (img, true));
+        }
+        if let Some((w, h, rgb)) = decode_rgb8(ext, bytes) {
+            let (cw, ch, cropped) = crop_rgb8(w, h, &rgb, crop);
+            return pack_rgb(name, cw, ch, &cropped).map(|img| (img, true));
+        }
     }
     make(name, ext, bytes).map(|img| (img, false))
+}
+
+fn is_jpeg_input(ext: &str, bytes: &[u8]) -> bool {
+    (bytes.len() >= 3 && bytes[0] == 0xFF && bytes[1] == 0xD8)
+        || matches!(ext.to_ascii_lowercase().as_str(), "jpg" | "jpeg")
+}
+
+fn apply_exif_orientation(img: image::DynamicImage, orientation: u8) -> image::DynamicImage {
+    match orientation {
+        2 => img.fliph(),
+        3 => img.rotate180(),
+        4 => img.flipv(),
+        5 => img.rotate90().fliph(),
+        6 => img.rotate90(),
+        7 => img.rotate270().fliph(),
+        8 => img.rotate270(),
+        _ => img,
+    }
+}
+
+fn pack_jpeg(name: &str, w: u32, h: u32, rgb: &[u8]) -> Option<PdfImage> {
+    use image::ImageEncoder;
+    let mut data = Vec::new();
+    let enc = image::codecs::jpeg::JpegEncoder::new_with_quality(&mut data, 92);
+    enc.write_image(rgb, w, h, image::ExtendedColorType::Rgb8)
+        .ok()?;
+    Some(PdfImage {
+        name: name.to_string(),
+        width: w,
+        height: h,
+        colors: 3,
+        dct: true,
+        data,
+    })
 }
 
 /// 将任意常见图片解码为 RGB8（`w * h * 3`）供原生打印或软件渲染复用

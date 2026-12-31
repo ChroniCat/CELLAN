@@ -1442,13 +1442,13 @@ fn build_head_freeze_row(input: &HeadCtxMenuInput) -> CtxRow {
     let p = crate::i18n::pick;
     let en = crate::i18n::is_en();
     let idx = input.clicked_idx;
-    let max_axis = if input.is_col {
-        sheetcore::sync::MAX_COLS
+    let max_freeze = if input.is_col {
+        crate::structural_ops::MAX_FREEZE_COLS
     } else {
-        sheetcore::sync::MAX_ROWS
+        crate::structural_ops::MAX_FREEZE_ROWS
     };
     let target = idx.saturating_add(1);
-    let can_freeze = target < max_axis;
+    let can_freeze = target <= max_freeze;
     let freeze_act = if input.is_col {
         CtxAct::FreezeToCol
     } else {

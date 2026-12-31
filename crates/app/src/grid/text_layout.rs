@@ -65,6 +65,11 @@ impl CellTextInsets {
         Self::PAD + self.icon_shift
     }
 
+    /// 右对齐文字/数值的有效右缘（扣除右侧留白、筛选按钮与缩进）。
+    pub(super) fn right_edge(self, width: f32) -> f32 {
+        width - self.right_pad - self.indent_px
+    }
+
     /// 自动列宽给左右两端都留出空间，会计格式和多行文本也需要两侧边距。
     pub(crate) fn horizontal(self) -> f32 {
         self.left() + self.indent_px + self.right_pad
@@ -72,6 +77,6 @@ impl CellTextInsets {
 
     /// 手动压窄时，普通数值可占用左侧空白，直至放不下才显示井号。
     pub(super) fn numeric_available(self, width: f32) -> f32 {
-        (width - self.right_pad - self.icon_shift - self.indent_px).max(0.0)
+        (self.right_edge(width) - self.icon_shift).max(0.0)
     }
 }

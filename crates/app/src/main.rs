@@ -14652,10 +14652,17 @@ impl SheetApp {
                 ) {
                     Ok(summary) => {
                         if summary.is_noop() {
-                            self.status = "未发现需要清理的冗余内容".into();
+                            self.status = crate::i18n::pick(
+                                "未发现需要清理的冗余内容",
+                                "No redundant items found to clean",
+                            )
+                            .into();
                         } else {
-                            self.status =
-                                "工作簿瘦身完成（可 Ctrl+Z 单步撤销，保存后释放磁盘体积）".into();
+                            self.status = crate::i18n::pick(
+                                "工作簿瘦身完成（可 Ctrl+Z 单步撤销，保存后释放磁盘体积）",
+                                "Workbook slimming complete (Ctrl+Z to undo; save to shrink file on disk)",
+                            )
+                            .into();
                         }
                         dlg.on_commit_succeeded(wb_slimmer::SlimCompletionReport {
                             summary,
@@ -24097,3 +24104,18 @@ mod m5p3b_backup_io_tests;
 
 #[cfg(test)]
 mod m5p3b_feedback_ui_tests;
+
+#[cfg(test)]
+mod m5p3c_print_split_tests;
+
+#[cfg(test)]
+mod m5p3c_grid_render_tests;
+
+#[cfg(test)]
+mod m5p3c_canvas_export_tests;
+
+#[cfg(test)]
+mod m5p3c_ai_backstage_tests;
+
+#[cfg(test)]
+mod m5p3c_ui_controls_tests;

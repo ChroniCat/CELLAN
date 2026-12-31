@@ -2898,10 +2898,8 @@ impl SheetApp {
             return false;
         };
         if self.object_edit_allowed("粘贴图片") {
-            let dr = pic.rect.2.saturating_sub(pic.rect.0).max(2);
-            let dc = pic.rect.3.saturating_sub(pic.rect.1).max(2);
-            let (r, c) = self.sel;
-            pic.rect = (r, c, r.saturating_add(dr), c.saturating_add(dc));
+            let target = self.sel;
+            pic.reposition_to_cell(self.wb.sheet(self.sheet_idx), target);
             let before = self.wb.sheet(self.sheet_idx).pictures.clone();
             pic.name = format!("图片 {}", before.len() + 1);
             let mut after = before.clone();

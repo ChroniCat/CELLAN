@@ -5511,7 +5511,7 @@ fn paint_radar(
                     cv.add(egui::Shape::line(line.filter_map(|k| pts[k]).collect(), Stroke::new(lw, col)));
                 }
             }
-            if !decimated && chart.radar_style != "filled" {
+            if !decimated && !matches!(chart.radar_style.as_str(), "standard" | "filled") {
                 let mrad = if is_focused { 3.3 } else { 2.8 };
                 for &p in &present {
                     cv.marker(p, mrad, MarkerStyle::Circle, col, rgb(th.bg));

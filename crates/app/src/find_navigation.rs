@@ -933,19 +933,60 @@ impl SheetApp {
         self.find_location_status(hit, rank, backwards, wrapped);
     }
 
+    /// 在查找结果中从 `start_idx` 沿指定方向最多遍历一圈，寻找首个位于可见工作表且允许选中的命中项。
+    fn find_next_selectable_hit(
+        &self,
+        hits: &[Hit],
+        start_idx: usize,
+        backwards: bool,
+        start_wrap: bool,
+    ) -> Option<(usize, bool)> {
+        let total = hits.len();
+        if total == 0 {
+            return None;
+        }
+        let mut wrap = start_wrap;
+        let mut idx = start_idx % total;
+        for step_n in 0..total {
+            if step_n > 0 {
+                if backwards {
+                    if idx == 0 {
+                        idx = total - 1;
+                        wrap = true;
+                    } else {
+                        idx -= 1;
+                    }
+                } else if idx + 1 >= total {
+                    idx = 0;
+                    wrap = true;
+                } else {
+                    idx += 1;
+                }
+            }
+            let h = hits[idx];
+            if h.sheet < self.wb.sheets.len()
+                && !self.wb.sheet(h.sheet).is_hidden()
+                && !self.sel_blocked_on(h.sheet, h.row, h.col)
+            {
+                return Some((idx, wrap));
+            }
+        }
+        None
+    }
+
     /// 从查找结果列表点击跳转到指定命中单元格；若处于选区查找且尚未锁定选区，先锁定再跳转，
-    /// 确保跳转后选区查找范围与结果列表保持完整。
-    pub(super) fn jump_to_find_hit(&mut self, hit: Hit, rank: Option<(usize, usize)>) {
+    /// 确保跳转后选区查找范围与结果列表保持完整。返回是否实际完成跳转。
+    pub(super) fn jump_to_find_hit(&mut self, hit: Hit, rank: Option<(usize, usize)>) -> bool {
         if self.find.scope == 2 && self.find.session_rects.is_empty() {
             self.lock_find_rects();
         }
         let target = hit.sheet.min(self.wb.sheets.len().saturating_sub(1));
         if self.sel_blocked_on(target, hit.row, hit.col) {
             self.block_selection();
-            return;
+            return false;
         }
         if target != self.sheet_idx && !self.switch_sheet_view(target) {
-            return;
+            return false;
         }
         self.sel = (hit.row, hit.col);
         self.sel_end = (hit.row, hit.col);
@@ -962,6 +1003,7 @@ impl SheetApp {
             self.status = format!("找到 {where_}!{name}（第 {}/{total} 处）", i + 1);
             self.note_truncated_navigation();
         }
+        true
     }
 
     /// 在内嵌查找结果列表中用键盘 `↑`/`↓` 逐条切换并定位到目标命中单元格。
@@ -981,20 +1023,25 @@ impl SheetApp {
             .as_ref()
             .map_or_else(|| self.search_order(), |nav| nav.query.order);
         let cur_idx = search::position(hits, cur, order);
-        let next_idx = match cur_idx {
+        let start_idx = match cur_idx {
             Some(i) if backwards => (i + total - 1) % total,
             Some(i) => (i + 1) % total,
             None if backwards => total - 1,
             None => 0,
         };
-        let Some((next_idx, _)) = visible_find_index(&self.wb, hits, next_idx, !backwards, false) else {
+        let Some((visible_idx, _)) = visible_find_index(&self.wb, hits, start_idx, !backwards, false) else {
             self.status = "可见工作表中没找到".into();
+            return;
+        };
+        let Some((next_idx, _)) = self.find_next_selectable_hit(hits, visible_idx, backwards, false) else {
+            self.block_selection();
             return;
         };
         let hit = hits[next_idx];
         self.find.record_history();
-        self.jump_to_find_hit(hit, Some((next_idx, total)));
-        self.find.scroll_to_hit = Some(hit);
+        if self.jump_to_find_hit(hit, Some((next_idx, total))) {
+            self.find.scroll_to_hit = Some(hit);
+        }
     }
 
     /// 一键全选当前工作表的全部查找命中单元格（上限 2000 格），方便批量标色/加粗/复制/清除。
@@ -1376,35 +1423,9 @@ impl SheetApp {
             {
                 let hits_arc = Arc::clone(&nav.hits);
                 let total = hits_arc.len();
-                let mut chosen: Option<(usize, bool)> = None;
-                let mut wrap = start_wrap;
-                let mut idx = start_i;
-                for step_n in 0..total {
-                    if step_n > 0 {
-                        if backwards {
-                            if idx == 0 {
-                                idx = total - 1;
-                                wrap = true;
-                            } else {
-                                idx -= 1;
-                            }
-                        } else if idx + 1 >= total {
-                            idx = 0;
-                            wrap = true;
-                        } else {
-                            idx += 1;
-                        }
-                    }
-                    let h = hits_arc[idx];
-                    if h.sheet < self.wb.sheets.len()
-                        && !self.wb.sheet(h.sheet).is_hidden()
-                        && !self.sel_blocked_on(h.sheet, h.row, h.col)
-                    {
-                        chosen = Some((idx, wrap));
-                        break;
-                    }
-                }
-                if let Some((i, w)) = chosen {
+                if let Some((i, w)) =
+                    self.find_next_selectable_hit(&hits_arc, start_i, backwards, start_wrap)
+                {
                     self.navigate_to_hit(hits_arc[i], Some((i, total)), backwards, w);
                 } else {
                     self.block_selection();
@@ -1515,23 +1536,24 @@ impl SheetApp {
             self.show_find_summary(list);
             return;
         }
+        let hits = Arc::clone(&nav.hits);
+        let order = nav.query.order;
         let Some(p) = nav.pending.take() else { return };
         if p.cursor != cur || p.selection_end != self.sel_end || p.extra_selection != self.doc.view.extra_sel
         {
             return;
         }
-        if nav.hits.is_empty() {
+        if hits.is_empty() {
             if p.status == self.status {
                 self.status = "没找到".into();
             }
             return;
         }
-        let order = nav.query.order;
         let mut hit = cur;
-        let mut rank = search::position(&nav.hits, hit, order);
+        let mut rank = search::position(&hits, hit, order);
         if p.steps.is_empty() {
             if let Some(i) = rank.filter(|_| p.status == self.status) {
-                let total = nav.hits.len();
+                let total = hits.len();
                 self.find_location_status(hit, Some((i, total)), false, false);
             }
             return;
@@ -1539,19 +1561,28 @@ impl SheetApp {
         let mut wrap = false;
         let mut backwards = false;
         for step in p.steps {
-            let Some((i, wrapped)) = step.index(&self.wb, &nav.hits, hit, order) else {
+            let Some((start_i, start_wrap)) = step.index(&self.wb, &hits, hit, order) else {
                 if self.status == p.status {
                     self.status = "可见工作表中没找到".into();
                 }
                 return;
             };
-            hit = nav.hits[i];
+            let step_backwards = !matches!(step, FindStep::Next);
+            let Some((i, wrapped)) =
+                self.find_next_selectable_hit(&hits, start_i, step_backwards, start_wrap)
+            else {
+                if self.status == p.status {
+                    self.block_selection();
+                }
+                return;
+            };
+            hit = hits[i];
             rank = Some(i);
             wrap = wrapped;
-            backwards = !matches!(step, FindStep::Next);
+            backwards = step_backwards;
         }
         if let Some(i) = rank {
-            let total = nav.hits.len();
+            let total = hits.len();
             let status = (self.status != p.status).then(|| self.status.clone());
             self.navigate_to_hit(hit, Some((i, total)), backwards, wrap);
             if let Some(status) = status {

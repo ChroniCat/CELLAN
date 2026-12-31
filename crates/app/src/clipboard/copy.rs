@@ -644,7 +644,7 @@ impl SheetApp {
             self.clipboard.clip_stamp = Some(tsv);
             self.clipboard.clip_seq = None;
             self.clipboard.clip_seq_pending_sync = true;
-            self.clipboard.clip_outline = super::CopyOutline::from_areas(&rects, same_cols);
+            self.clipboard.clip_outline = super::CopyOutline::from_grid_bands(&row_bands, &col_bands);
             self.clipboard.clip_outline.source = Some((self.doc_uid, self.wb.sheet(si).identity));
             self.clipboard.clip_copied_at = Some(std::time::Instant::now());
             self.clipboard.clip_pic = None;

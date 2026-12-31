@@ -1312,15 +1312,22 @@ pub(crate) fn compute_rotated_resize(
         }
     }
 
+    const MIN_W: f32 = 16.0;
+    const MIN_H: f32 = 12.0;
+
     let is_corner = matches!(mode, 1 | 3 | 5 | 7);
     if lock_aspect && is_corner {
         let ratio = (orig_rect.width() / orig_rect.height().max(1.0)).max(0.05);
-        let dw = (lx1 - lx0).abs().max(12.0);
-        let dh = (ly1 - ly0).abs().max(12.0);
+        let min_w = MIN_W.max(MIN_H * ratio);
+        let min_h = MIN_H.max(MIN_W / ratio);
+        let dw = (lx1 - lx0).abs();
+        let dh = (ly1 - ly0).abs();
         let (nw, nh) = if dw / ratio >= dh {
-            (dw, dw / ratio)
+            let w = dw.max(min_w);
+            (w, (w / ratio).max(MIN_H))
         } else {
-            (dh * ratio, dh)
+            let h = dh.max(min_h);
+            ((h * ratio).max(MIN_W), h)
         };
         if from_center {
             let sx = if lx1 >= lx0 { 1.0 } else { -1.0 };
@@ -1348,13 +1355,11 @@ pub(crate) fn compute_rotated_resize(
     let (mut min_x, mut max_x) = if flipped_h { (lx1, lx0) } else { (lx0, lx1) };
     let (mut min_y, mut max_y) = if flipped_v { (ly1, ly0) } else { (ly0, ly1) };
 
-    const MIN_W: f32 = 16.0;
-    const MIN_H: f32 = 12.0;
     if max_x - min_x < MIN_W {
         if from_center {
             min_x = -MIN_W * 0.5;
             max_x = MIN_W * 0.5;
-        } else if affects_left && !flipped_h {
+        } else if (affects_left && !flipped_h) || (affects_right && flipped_h) {
             min_x = max_x - MIN_W;
         } else {
             max_x = min_x + MIN_W;
@@ -1364,7 +1369,7 @@ pub(crate) fn compute_rotated_resize(
         if from_center {
             min_y = -MIN_H * 0.5;
             max_y = MIN_H * 0.5;
-        } else if affects_top && !flipped_v {
+        } else if (affects_top && !flipped_v) || (affects_bottom && flipped_v) {
             min_y = max_y - MIN_H;
         } else {
             max_y = min_y + MIN_H;

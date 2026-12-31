@@ -514,6 +514,128 @@ impl Picture {
             }
         }
     }
+
+    /// 按图片当前显示宽高将锚点重新定位到目标单元格 `target = (row, col)`，
+    /// 保持原锚点类型（`TwoCell` / `OneCell` / `Absolute`）并确保起止边界与尺寸严格落在工作表有效范围内。
+    pub fn reposition_to_cell(&mut self, sheet: &crate::model::Sheet, target: (u32, u32)) {
+        let tr = target.0.min(MAX_ROW_IDX);
+        let tc = target.1.min(MAX_COL_IDX);
+        let emu = |px: f64| (px * EMU_PER_PX).round() as i64;
+        let px = |e: i64| e as f64 / EMU_PER_PX;
+
+        let (width_emu, height_emu) = match self.placement {
+            PicturePlacement::TwoCell { .. } => {
+                let (r1, c1, r2, c2) = self.rect;
+                let r1 = r1.min(MAX_ROW_IDX);
+                let c1 = c1.min(MAX_COL_IDX);
+                let r2 = r2.min(MAX_ROW_IDX);
+                let c2 = c2.min(MAX_COL_IDX);
+                let x0 = sheet.cols.start_position(c1)
+                    + f64::from(clamp_cell_offset_px(self.off[0], sheet.cols.size(c1)));
+                let y0 = sheet.rows.start_position(r1)
+                    + f64::from(clamp_cell_offset_px(self.off[1], sheet.rows.size(r1)));
+                let x1 = sheet.cols.start_position(c2)
+                    + f64::from(clamp_cell_offset_px(self.off[2], sheet.cols.size(c2)));
+                let y1 = sheet.rows.start_position(r2)
+                    + f64::from(clamp_cell_offset_px(self.off[3], sheet.rows.size(r2)));
+                (
+                    emu((x1 - x0).max(0.0)).clamp(MIN_PICTURE_EMU, MAX_PICTURE_DIM_EMU),
+                    emu((y1 - y0).max(0.0)).clamp(MIN_PICTURE_EMU, MAX_PICTURE_DIM_EMU),
+                )
+            }
+            PicturePlacement::OneCell {
+                width_emu,
+                height_emu,
+            }
+            | PicturePlacement::Absolute {
+                width_emu,
+                height_emu,
+                ..
+            } => (
+                width_emu.clamp(MIN_PICTURE_EMU, MAX_PICTURE_DIM_EMU),
+                height_emu.clamp(MIN_PICTURE_EMU, MAX_PICTURE_DIM_EMU),
+            ),
+        };
+        let w_px = px(width_emu);
+        let h_px = px(height_emu);
+
+        match self.placement {
+            PicturePlacement::TwoCell { .. } => {
+                let sheet_right = sheet.cols.start_position(MAX_COL_IDX)
+                    + f64::from(sheet.cols.size(MAX_COL_IDX).max(0.0));
+                let sheet_bottom = sheet.rows.start_position(MAX_ROW_IDX)
+                    + f64::from(sheet.rows.size(MAX_ROW_IDX).max(0.0));
+                let max_x0 = (sheet_right - w_px).max(0.0);
+                let max_y0 = (sheet_bottom - h_px).max(0.0);
+                let x0 = sheet.cols.start_position(tc).min(max_x0).max(0.0);
+                let y0 = sheet.rows.start_position(tr).min(max_y0).max(0.0);
+                let x1 = (x0 + w_px).min(sheet_right);
+                let y1 = (y0 + h_px).min(sheet_bottom);
+                let (c1, dx1) = crate::picture_origin::locate(&sheet.cols, x0, MAX_COL_IDX);
+                let (r1, dy1) = crate::picture_origin::locate(&sheet.rows, y0, MAX_ROW_IDX);
+                let (c2, dx2) = crate::picture_origin::locate(&sheet.cols, x1, MAX_COL_IDX);
+                let (r2, dy2) = crate::picture_origin::locate(&sheet.rows, y1, MAX_ROW_IDX);
+                self.rect = (r1, c1, r2.max(r1), c2.max(c1));
+                self.off = [dx1, dy1, dx2, dy2];
+            }
+            PicturePlacement::OneCell { .. } => {
+                let sheet_right = sheet.cols.start_position(MAX_COL_IDX)
+                    + f64::from(sheet.cols.size(MAX_COL_IDX).max(0.0));
+                let sheet_bottom = sheet.rows.start_position(MAX_ROW_IDX)
+                    + f64::from(sheet.rows.size(MAX_ROW_IDX).max(0.0));
+                let max_x0 = (sheet_right - w_px).max(0.0);
+                let max_y0 = (sheet_bottom - h_px).max(0.0);
+                let x0 = sheet.cols.start_position(tc).min(max_x0).max(0.0);
+                let y0 = sheet.rows.start_position(tr).min(max_y0).max(0.0);
+                let x1 = (x0 + w_px).min(sheet_right);
+                let y1 = (y0 + h_px).min(sheet_bottom);
+                let (c1, dx1) = crate::picture_origin::locate(&sheet.cols, x0, MAX_COL_IDX);
+                let (r1, dy1) = crate::picture_origin::locate(&sheet.rows, y0, MAX_ROW_IDX);
+                let (c2, dx2) = crate::picture_origin::locate(&sheet.cols, x1, MAX_COL_IDX);
+                let (r2, dy2) = crate::picture_origin::locate(&sheet.rows, y1, MAX_ROW_IDX);
+                self.placement = PicturePlacement::OneCell {
+                    width_emu,
+                    height_emu,
+                };
+                self.rect = (r1, c1, r2.max(r1), c2.max(c1));
+                self.off = [dx1, dy1, dx2, dy2];
+            }
+            PicturePlacement::Absolute { .. } => {
+                let vis_cols = visible_axis_cow(&sheet.cols, &sheet.hidden_cols, None);
+                let vis_rows = visible_axis_cow(
+                    &sheet.rows,
+                    &sheet.hidden_rows,
+                    Some(&sheet.hidden_rows_user),
+                );
+                let sheet_right = vis_cols.start_position(MAX_COL_IDX)
+                    + f64::from(vis_cols.size(MAX_COL_IDX).max(0.0));
+                let sheet_bottom = vis_rows.start_position(MAX_ROW_IDX)
+                    + f64::from(vis_rows.size(MAX_ROW_IDX).max(0.0));
+                let max_x0 = (sheet_right - w_px).max(0.0);
+                let max_y0 = (sheet_bottom - h_px).max(0.0);
+                let x0 = vis_cols.start_position(tc).min(max_x0).max(0.0);
+                let y0 = vis_rows.start_position(tr).min(max_y0).max(0.0);
+                let x_emu = emu(x0).clamp(0, MAX_PICTURE_POS_EMU);
+                let y_emu = emu(y0).clamp(0, MAX_PICTURE_POS_EMU);
+                self.placement = PicturePlacement::Absolute {
+                    x_emu,
+                    y_emu,
+                    width_emu,
+                    height_emu,
+                };
+                let ax0 = px(x_emu);
+                let ay0 = px(y_emu);
+                let ax1 = (ax0 + w_px).min(sheet_right);
+                let ay1 = (ay0 + h_px).min(sheet_bottom);
+                let (c1, dx1) = crate::picture_origin::locate(&vis_cols, ax0, MAX_COL_IDX);
+                let (r1, dy1) = crate::picture_origin::locate(&vis_rows, ay0, MAX_ROW_IDX);
+                let (c2, dx2) = crate::picture_origin::locate(&vis_cols, ax1, MAX_COL_IDX);
+                let (r2, dy2) = crate::picture_origin::locate(&vis_rows, ay1, MAX_ROW_IDX);
+                self.rect = (r1, c1, r2.max(r1), c2.max(c1));
+                self.off = [dx1, dy1, dx2, dy2];
+            }
+        }
+    }
 }
 
 impl Default for Picture {

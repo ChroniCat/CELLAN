@@ -542,7 +542,6 @@ fn compact_ribbon_icon_btn(
     let resp = ui
         .add_enabled_ui(enabled, |ui| {
             let r = ui_kit::small_on(ui, icon, on, "");
-            ui_kit::focus_ring(ui, &r, r.rect, 3.0);
             if r.hovered() || r.contains_pointer() {
                 if let Some(dyn_tip) = st.tip.as_deref() {
                     let tr = crate::i18n::tr_dynamic_label(dyn_tip);
@@ -2520,13 +2519,12 @@ fn button_a11y(
                 let tw = galley.as_ref().map(|g| g.size().x).unwrap_or(0.0);
                 let w = c.width.unwrap_or(44.0).max(tw + 14.0);
                 let ic = icon.unwrap_or(Icon::Grid);
-                let r = ui_kit::big_sized_galley(ui, ic, galley, Vec2::new(w, 76.0));
+                let r = ui_kit::big_sized_on_galley(ui, ic, galley, Vec2::new(w, 76.0), on);
                 attach_lazy_tip(r, st.tip.as_deref(), c)
             }
             Size::Normal => {
                 if label.is_empty() {
                     let r = ui_kit::small_on(ui, icon.unwrap_or(Icon::Grid), on, "");
-                    ui_kit::focus_ring(ui, &r, r.rect, 3.0);
                     attach_lazy_tip(r, st.tip.as_deref(), c)
                 } else {
                     let galley = layout_text(ui, label, 12.0);

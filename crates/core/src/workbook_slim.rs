@@ -361,7 +361,9 @@ impl SlimAnalysis {
             .disk_file_bytes
             .unwrap_or(self.estimated_logical_bytes)
             .max(self.total_media_bytes);
-        let before_is_exact_disk = self.disk_file_bytes.is_some();
+        let before_is_exact_disk = self
+            .disk_file_bytes
+            .is_some_and(|disk| disk == before_bytes);
 
         // OOXML 压缩后保守估算：每个空样式格 ~14 B、行/列样式与尺寸 ~18 B
         let estimated_ghost_bytes = if opts.clean_ghost_ranges {
