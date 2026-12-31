@@ -12710,6 +12710,31 @@ mod tests {
             // Also verify Peer parity with overlay writes & Undo cell restores.
             lazy_peer.shift_structural_with_formulas(&names, *sh, op);
             eager_peer.shift_structural_with_formulas(&names, *sh, op);
+            // Eagerly materialize eager_peer's OWN cloned baseline after each step so we genuinely
+            // compare a lazy Peer baseline against an eagerly materialized Peer baseline!
+            eager_peer
+                .cells
+                .baseline
+                .as_mut()
+                .expect("eager_peer baseline")
+                .materialize();
+            assert_eq!(
+                eager_peer
+                    .cells
+                    .baseline()
+                    .unwrap()
+                    .pending_structural_len(),
+                0,
+                "step {step_idx}: eager_peer baseline must stay materialized"
+            );
+            assert!(
+                lazy_peer
+                    .cells
+                    .baseline()
+                    .unwrap()
+                    .has_pending_structural(),
+                "step {step_idx}: lazy_peer baseline must remain lazy below cap"
+            );
             if step_idx == 6 {
                 // Simulate Undo restoring cells onto newly inserted rows 3..5
                 for r in 3..5u32 {
@@ -12735,8 +12760,16 @@ mod tests {
         assert!(!lazy.has_cell(0, MAX_ROWS - 2, 0));
         assert!(!eager.has_cell(0, MAX_ROWS - 2, 0));
 
-        // Verify Peer::apply_all_to_workbook parity while still lazy!
+        // Verify Peer::apply_all_to_workbook parity while lazy_peer is still lazy and eager_peer is materialized!
         assert!(lazy_peer.cells.baseline().unwrap().has_pending_structural());
+        assert_eq!(
+            eager_peer
+                .cells
+                .baseline()
+                .unwrap()
+                .pending_structural_len(),
+            0
+        );
         let mut wb_lazy = crate::model::Workbook::new_blank();
         wb_lazy.sheets.push(Sheet::new("Ref"));
         wb_lazy.sheets.push(Sheet::new("Other"));
@@ -12778,9 +12811,77 @@ mod tests {
         assert_baseline_parity(&lazy_ren, &eager_ren, 22, 6, &probe_rows, "after-duplicate");
 
         let pre_order: Vec<String> = lazy_ren.sheets.iter().map(|s| s.name.clone()).collect();
-        lazy_ren.delete_sheet_with_formulas(2, "Ledger", &pre_order);
-        eager_ren.delete_sheet_with_formulas(2, "Ledger", &pre_order);
+        let ledger_idx = lazy_ren
+            .sheets
+            .iter()
+            .position(|s| s.name == "Ledger")
+            .expect("Ledger sheet must exist before deletion");
+        assert_eq!(
+            ledger_idx, 3,
+            "move+duplicate should place Ledger at index 3 (after ['', 'Ledger Copy', 'Ref']): {pre_order:?}"
+        );
+        assert_eq!(eager_ren.sheets[ledger_idx].name, "Ledger");
+        let other_before_idx = lazy_ren
+            .sheets
+            .iter()
+            .position(|s| s.name == "Other")
+            .expect("Other sheet before delete");
+        let other_3d_before = lazy_ren
+            .cell_value_wire(other_before_idx, 0, 0)
+            .and_then(|(_, f)| f)
+            .expect("Other!A1 3D formula before delete");
+        assert!(
+            other_3d_before.contains("Ledger:Ref!"),
+            "Other!A1 should reference Ledger:Ref! before deleting Ledger, got {other_3d_before}"
+        );
+
+        lazy_ren.delete_sheet_with_formulas(ledger_idx, "Ledger", &pre_order);
+        eager_ren.delete_sheet_with_formulas(ledger_idx, "Ledger", &pre_order);
+        assert!(
+            lazy_ren.sheets.iter().all(|s| s.name != "Ledger")
+                && eager_ren.sheets.iter().all(|s| s.name != "Ledger"),
+            "Ledger must actually be removed"
+        );
+        assert!(
+            lazy_ren.sheets.iter().any(|s| s.name == "Ref")
+                && eager_ren.sheets.iter().any(|s| s.name == "Ref"),
+            "Ref must NOT be accidentally deleted"
+        );
         assert_baseline_parity(&lazy_ren, &eager_ren, 22, 6, &probe_rows, "after-delete-sheet");
+
+        // Independently verify the 3D formula on Other!A1 shrunk cleanly from Ledger:Ref! -> Ref:Ref!
+        // and that Ref!A1/A2 references to deleted Ledger became #REF!.
+        let other_after_idx = lazy_ren
+            .sheets
+            .iter()
+            .position(|s| s.name == "Other")
+            .expect("Other sheet after delete");
+        let expected_3d_after = other_3d_before.replace("Ledger:Ref!", "Ref:Ref!");
+        let lazy_3d_after = lazy_ren
+            .cell_value_wire(other_after_idx, 0, 0)
+            .and_then(|(_, f)| f)
+            .expect("lazy Other!A1 formula after delete");
+        let eager_3d_after = eager_ren
+            .cell_value_wire(other_after_idx, 0, 0)
+            .and_then(|(_, f)| f)
+            .expect("eager Other!A1 formula after delete");
+        assert_eq!(lazy_3d_after.as_ref(), expected_3d_after);
+        assert_eq!(eager_3d_after.as_ref(), expected_3d_after);
+        assert!(!lazy_3d_after.contains("Ledger") && !lazy_3d_after.contains("#REF!"));
+
+        let ref_after_idx = lazy_ren
+            .sheets
+            .iter()
+            .position(|s| s.name == "Ref")
+            .expect("Ref sheet after delete");
+        let ref_a1 = lazy_ren
+            .cell_value_wire(ref_after_idx, 1, 0)
+            .and_then(|(_, f)| f)
+            .expect("Ref!A2 (shifted from A1) formula after deleting Ledger");
+        assert!(
+            ref_a1.contains("#REF!") && !ref_a1.contains("Ledger"),
+            "direct reference on Ref to deleted Ledger must become #REF!, got {ref_a1}"
+        );
 
         // Crossing cap (>32 interleaved ops) auto-materializes cleanly and matches eager.
         let mut lazy_cap = lazy.clone();

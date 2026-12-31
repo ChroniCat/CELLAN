@@ -554,9 +554,12 @@ fn inward_fill_handle_clear_respects_filter_pivot_cse_rich_and_selection_shrink(
     );
     assert_eq!(app.wb.sheet(0).value(2, 2), Value::text("PIVOT_VAL"));
 
-    // 4) Protected sheet locked tail: inward RawInput drag must reject AND NOT shrink selection
+    // 4) Protected sheet locked tail: make target row 2 visible (clear earlier filter-hidden state),
+    //    clear stale pivot status, verify protected inward RawInput drag rejects with protection status
+    //    and zero mutation, AND verify unprotected control with exact same drag DOES clear E2:E3.
     {
         let sh = app.wb.sheet_mut(0);
+        sh.hidden_rows.remove(&2);
         sh.set(0, 4, text("E1"));
         sh.set(1, 4, text("E2"));
         sh.set(2, 4, text("E3_LOCKED"));
@@ -565,10 +568,16 @@ fn inward_fill_handle_clear_respects_filter_pivot_cse_rich_and_selection_shrink(
             ..Default::default()
         });
     }
+    app.status.clear();
+    let undo_before_prot = app.undo.depth();
     app.sel = (0, 4);
     app.sel_end = (2, 4);
     run_grid_frame(&mut app, &ctx, Vec::new());
     let (cols, rows) = app.view_axes();
+    assert!(
+        !app.wb.sheet(0).hidden_rows.contains(&2) && rows.size(2) > 0.0,
+        "target locked row 2 must be visible before inward drag"
+    );
     let locked_handle = egui::pos2(
         HEAD_W + cols.pos(4) + cols.size(4),
         HEAD_H + rows.pos(2) + rows.size(2),
@@ -578,11 +587,66 @@ fn inward_fill_handle_clear_respects_filter_pivot_cse_rich_and_selection_shrink(
         HEAD_H + rows.pos(0) + rows.size(0) * 0.5,
     );
     drag_pos(&mut app, &ctx, locked_handle, locked_target);
+    assert_eq!(app.wb.sheet(0).value(0, 4), Value::text("E1"));
+    assert_eq!(app.wb.sheet(0).value(1, 4), Value::text("E2"));
     assert_eq!(app.wb.sheet(0).value(2, 4), Value::text("E3_LOCKED"));
+    assert_eq!(
+        app.undo.depth(),
+        undo_before_prot,
+        "rejected protected inward clear must not push undo history"
+    );
     assert_eq!(
         app.sel_rect(),
         (0, 4, 2, 4),
         "selection must NOT shrink when inward clear commit fails"
+    );
+    assert!(
+        app.status.contains("保护") || app.status.contains("锁定"),
+        "protected inward drag must report protection rejection, got: {}",
+        app.status
+    );
+    assert!(
+        !app.status.contains("透视表"),
+        "status must not retain stale pivot message: {}",
+        app.status
+    );
+
+    // Unprotected control: the exact same inward RawInput drag MUST clear E2:E3 and shrink selection.
+    app.wb.sheet_mut(0).protection = None;
+    app.status.clear();
+    app.sel = (0, 4);
+    app.sel_end = (2, 4);
+    run_grid_frame(&mut app, &ctx, Vec::new());
+    let (cols_u, rows_u) = app.view_axes();
+    let unlocked_handle = egui::pos2(
+        HEAD_W + cols_u.pos(4) + cols_u.size(4),
+        HEAD_H + rows_u.pos(2) + rows_u.size(2),
+    );
+    let unlocked_target = egui::pos2(
+        HEAD_W + cols_u.pos(4) + cols_u.size(4) * 0.5,
+        HEAD_H + rows_u.pos(0) + rows_u.size(0) * 0.5,
+    );
+    drag_pos(&mut app, &ctx, unlocked_handle, unlocked_target);
+    assert_eq!(app.wb.sheet(0).value(0, 4), Value::text("E1"));
+    assert_eq!(
+        app.wb.sheet(0).value(1, 4),
+        Value::Empty,
+        "unprotected inward drag control must clear E2"
+    );
+    assert_eq!(
+        app.wb.sheet(0).value(2, 4),
+        Value::Empty,
+        "unprotected inward drag control must clear E3"
+    );
+    assert_eq!(
+        app.sel_rect(),
+        (0, 4, 0, 4),
+        "unprotected inward drag control must shrink selection to E1"
+    );
+    assert_eq!(
+        app.undo.depth().0,
+        undo_before_prot.0 + 1,
+        "unprotected inward drag control must record one undo step"
     );
 }
 

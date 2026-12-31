@@ -167,14 +167,115 @@ impl Snapshots {
     }
 }
 
+#[cfg(test)]
+pub(crate) struct CompactionPauseGate {
+    state: Mutex<(bool, bool)>, // (worker_entered, released)
+    cv: Condvar,
+}
+
+#[cfg(test)]
+impl CompactionPauseGate {
+    fn new() -> Self {
+        Self {
+            state: Mutex::new((false, false)),
+            cv: Condvar::new(),
+        }
+    }
+
+    fn wait_until_released(&self) {
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        st.0 = true;
+        self.cv.notify_all();
+        let _guard = self
+            .cv
+            .wait_while(st, |s| !s.1)
+            .unwrap_or_else(|e| e.into_inner());
+    }
+
+    pub(crate) fn wait_worker_entered(&self) {
+        let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let _guard = self
+            .cv
+            .wait_while(st, |s| !s.0)
+            .unwrap_or_else(|e| e.into_inner());
+    }
+
+    pub(crate) fn release(&self) {
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        st.1 = true;
+        self.cv.notify_all();
+    }
+}
+
+#[cfg(test)]
+std::thread_local! {
+    static NEXT_JOB_PAUSE: std::cell::RefCell<Option<Arc<CompactionPauseGate>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+pub(crate) struct CompactionPauseGuard {
+    gate: Arc<CompactionPauseGate>,
+    _serial: std::sync::MutexGuard<'static, ()>,
+}
+
+#[cfg(test)]
+impl CompactionPauseGuard {
+    /// Deterministically pause the next background structural compaction job created on this thread
+    /// before it executes `Snapshots::compact()`, eliminating worker-vs-push scheduling races in tests.
+    pub(crate) fn arm() -> Self {
+        static SERIAL: OnceLock<Mutex<()>> = OnceLock::new();
+        let serial = SERIAL
+            .get_or_init(|| Mutex::new(()))
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let gate = Arc::new(CompactionPauseGate::new());
+        NEXT_JOB_PAUSE.with(|slot| {
+            *slot.borrow_mut() = Some(Arc::clone(&gate));
+        });
+        Self {
+            gate,
+            _serial: serial,
+        }
+    }
+
+    pub(crate) fn wait_worker_entered(&self) {
+        self.gate.wait_worker_entered();
+    }
+
+    pub(crate) fn release(&self) {
+        NEXT_JOB_PAUSE.with(|slot| {
+            let _ = slot.borrow_mut().take();
+        });
+        self.gate.release();
+    }
+}
+
+#[cfg(test)]
+impl Drop for CompactionPauseGuard {
+    fn drop(&mut self) {
+        self.release();
+    }
+}
+
 pub(crate) struct Job {
     snapshots: Mutex<Option<Box<Snapshots>>>,
     bytes: OnceLock<usize>,
     finished: Condvar,
+    #[cfg(test)]
+    pause_gate: Option<Arc<CompactionPauseGate>>,
 }
 
 impl Job {
     fn run(&self) {
+        #[cfg(test)]
+        if let Some(gate) = &self.pause_gate {
+            gate.wait_until_released();
+        }
+        self.run_inner();
+    }
+
+    fn run_inner(&self) {
         let mut slot = self.snapshots.lock().unwrap_or_else(|e| e.into_inner());
         // `Snapshots::compact` operates solely on owned in-memory stores with checked iteration
         // and saturating accounting, so it never relies on unwinding. Still guard the slot with
@@ -242,10 +343,14 @@ impl History {
                 .ok()
                 .map(|_| send)
         });
+        #[cfg(test)]
+        let pause_gate = NEXT_JOB_PAUSE.with(|slot| slot.borrow_mut().take());
         let job = Arc::new(Job {
             snapshots: Mutex::new(Some(snapshots)),
             bytes: OnceLock::new(),
             finished: Condvar::new(),
+            #[cfg(test)]
+            pause_gate,
         });
         // A burst beyond the bounded queue applies backpressure instead of retaining
         // indefinitely many large pre/post-edit grids. Evicted jobs have only weak tickets.
@@ -253,12 +358,23 @@ impl History {
             .as_ref()
             .is_some_and(|q| q.send(Arc::downgrade(&job)).is_ok())
         {
-            job.run(); // Also preserve undo if the OS cannot start a worker.
+            job.run_inner(); // Also preserve undo if the OS cannot start a worker (never deadlock on test gate).
             if let Some((snapshots, bytes)) = job.result(false) {
                 return (Self::Ready(snapshots), bytes);
             }
         }
         (Self::Pending(job), estimate)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn wait_worker_done(&self) {
+        if let Self::Pending(job) = self {
+            let slot = job.snapshots.lock().unwrap_or_else(|e| e.into_inner());
+            let _guard = job
+                .finished
+                .wait_while(slot, |_| job.bytes.get().is_none())
+                .unwrap_or_else(|e| e.into_inner());
+        }
     }
 
     pub fn pending(&self) -> bool {

@@ -800,8 +800,9 @@ pub(crate) const INCREMENTAL_RECALC_MAX_KEYS: usize = 500_000;
 pub(crate) const CONCURRENT_EDIT_REPLAY_MAX_KEYS: usize = sheetcore::formula::deps::SnapshotReads::MAX_EDIT_KEYS;
 
 /// Observe `tasks.last_edit` transitions for edits that defer to background recalculation.
-/// An isolated edit (gap >= 250ms since prior bg-recalc edit/dispatch) dispatches immediately;
-/// rapid consecutive edits (< 250ms apart) switch the current wave into burst debounce mode.
+/// An isolated edit (gap >= 100ms [`BG_RECALC_BURST_DEBOUNCE`] since prior bg-recalc edit/dispatch)
+/// dispatches immediately; rapid consecutive edits (< 100ms apart) switch the current wave into
+/// burst debounce mode.
 fn note_bg_recalc_edit_activity(tasks: &mut DocumentTasks) {
     let Some(edit_ts) = tasks.last_edit else {
         return;
@@ -1657,6 +1658,21 @@ pub(crate) fn spawn_silent_recalc_worker(
     });
 }
 
+#[cfg(test)]
+std::thread_local! {
+    static TEST_SILENT_RECALC_NOW: std::cell::Cell<Option<Instant>> =
+        const { std::cell::Cell::new(None) };
+}
+
+#[inline]
+fn silent_recalc_now() -> Instant {
+    #[cfg(test)]
+    if let Some(now) = TEST_SILENT_RECALC_NOW.with(std::cell::Cell::get) {
+        return now;
+    }
+    Instant::now()
+}
+
 pub(crate) fn start_silent_recalc(host: &mut impl RecalcSchedHost, egui_ctx: &egui::Context) {
     let (should_spawn, needs_flush_check, repaint_wait) = {
         let ctx = host.ctx_mut();
@@ -1673,7 +1689,7 @@ pub(crate) fn start_silent_recalc(host: &mut impl RecalcSchedHost, egui_ctx: &eg
             ctx.tasks.bg_recalc_debouncing = false;
             return;
         }
-        let now = Instant::now();
+        let now = silent_recalc_now();
         note_bg_recalc_edit_activity(ctx.tasks);
         if ctx.calc.bg_recalc_first_dirty.is_none() {
             ctx.calc.bg_recalc_first_dirty = Some(now);
@@ -3589,115 +3605,168 @@ mod tests {
     #[test]
     fn single_edit_dispatches_bg_recalc_immediately_while_rapid_burst_debounces_with_ceiling() {
         let ctx = egui::Context::default();
-        let mut host = MockRecalcHost::new();
-        host.wb.sheet_mut(0).set(
-            0,
-            0,
-            Cell {
-                value: Value::Number(5.0),
-                formula: None,
-            },
-        );
-        host.wb.sheet_mut(0).set(
-            1,
-            0,
-            Cell {
-                value: Value::Empty,
-                formula: Some("=A1*4".into()),
-            },
-        );
+        let make_host = |a1: f64| {
+            let mut h = MockRecalcHost::new();
+            h.wb.sheet_mut(0).set(
+                0,
+                0,
+                Cell {
+                    value: Value::Number(a1),
+                    formula: None,
+                },
+            );
+            h.wb.sheet_mut(0).set(
+                1,
+                0,
+                Cell {
+                    value: Value::Empty,
+                    formula: Some("=A1*4".into()),
+                },
+            );
+            h
+        };
+        let start_silent_recalc_at =
+            |h: &mut MockRecalcHost, c: &egui::Context, now: Instant| {
+                struct Reset;
+                impl Drop for Reset {
+                    fn drop(&mut self) {
+                        TEST_SILENT_RECALC_NOW.with(|cell| cell.set(None));
+                    }
+                }
+                TEST_SILENT_RECALC_NOW.with(|cell| cell.set(Some(now)));
+                let _reset = Reset;
+                start_silent_recalc(h, c);
+            };
+        let wait_bg_done = |h: &mut MockRecalcHost| {
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while (h.tasks.recalc_pending() || h.calc.bg_recalc_rx.is_some())
+                && Instant::now() < deadline
+            {
+                poll_silent_recalc(h);
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            assert!(
+                !h.tasks.recalc_pending() && h.calc.bg_recalc_rx.is_none(),
+                "background recalc worker did not complete before deadline"
+            );
+        };
 
-        // 1) First isolated committed edit dispatches immediately (no 250ms debounce wait).
-        let t0 = Instant::now();
-        host.tasks.last_edit = Some(t0);
-        host.tasks.needs_full = true;
-        start_silent_recalc(&mut host, &ctx);
-        assert!(
-            host.calc.bg_recalc_rx.is_some(),
-            "isolated first edit must dispatch background recalc immediately"
-        );
-        assert!(!host.tasks.bg_recalc_debouncing);
-
-        let deadline = Instant::now() + Duration::from_secs(10);
-        while (host.tasks.recalc_pending() || host.calc.bg_recalc_rx.is_some())
-            && Instant::now() < deadline
+        // 1) Isolated first-dispatch verification (decoupled from subsequent synthetic clock checks).
         {
-            poll_silent_recalc(&mut host);
-            std::thread::sleep(Duration::from_millis(1));
+            let mut first_host = make_host(5.0);
+            let t0 = Instant::now();
+            first_host.tasks.last_edit = Some(t0);
+            first_host.tasks.needs_full = true;
+            start_silent_recalc_at(&mut first_host, &ctx, t0);
+            assert!(
+                first_host.calc.bg_recalc_rx.is_some(),
+                "isolated first edit must dispatch background recalc immediately"
+            );
+            assert!(!first_host.tasks.bg_recalc_debouncing);
+            wait_bg_done(&mut first_host);
+            assert_eq!(first_host.wb.sheet(0).value(1, 0), Value::Number(20.0));
         }
-        assert_eq!(host.wb.sheet(0).value(1, 0), Value::Number(20.0));
 
-        // 2) Rapid follow-up edit (< 250ms after first) enters burst debounce mode and requests
-        //    only the remaining delay (not a hardcoded 260ms).
-        host.wb.sheet_mut(0).set(
-            0,
-            0,
-            Cell {
-                value: Value::Number(9.0),
-                formula: None,
-            },
-        );
-        host.tasks.last_edit = Some(Instant::now());
-        host.tasks.needs_full = true;
-        let out = ctx.run(egui::RawInput::default(), |c| {
-            start_silent_recalc(&mut host, c);
-        });
-        assert!(
-            host.calc.bg_recalc_rx.is_none(),
-            "rapid consecutive edit within 250ms must debounce"
-        );
-        assert!(host.tasks.bg_recalc_debouncing);
-        let delay = out.viewport_output[&egui::ViewportId::ROOT].repaint_delay;
-        assert!(
-            delay <= BG_RECALC_BURST_DEBOUNCE,
-            "repaint_delay ({delay:?}) must reflect exact remaining debounce, not hardcoded 260ms"
-        );
+        // 2) Deterministic synthetic-timestamp debounce boundaries (BG_RECALC_BURST_DEBOUNCE = 100ms):
+        //    gaps < 100ms (5ms, 99ms) must enter burst debounce mode and schedule exact remaining wait;
+        //    gaps >= 100ms (100ms, 120ms) must dispatch immediately without entering debounce.
+        let base = Instant::now();
+        for gap_ms in [5u64, 99u64] {
+            let mut h = make_host(9.0);
+            h.tasks.bg_recalc_prev_edit = Some(base);
+            h.tasks.bg_recalc_last_dispatch = Some(base);
+            let edit_ts = base + Duration::from_millis(gap_ms);
+            h.tasks.last_edit = Some(edit_ts);
+            h.tasks.needs_full = true;
+            let out = ctx.run(egui::RawInput::default(), |c| {
+                start_silent_recalc_at(&mut h, c, edit_ts);
+            });
+            assert!(
+                h.calc.bg_recalc_rx.is_none(),
+                "rapid consecutive edit at {gap_ms}ms (< 100ms) must debounce"
+            );
+            assert!(h.tasks.bg_recalc_debouncing);
+            let delay = out.viewport_output[&egui::ViewportId::ROOT].repaint_delay;
+            assert!(
+                delay <= BG_RECALC_BURST_DEBOUNCE,
+                "repaint_delay ({delay:?}) must reflect exact remaining 100ms debounce"
+            );
 
-        // 3) Approaching the anti-starvation ceiling shrinks repaint_delay to the ceiling gap.
-        let now = Instant::now();
-        host.tasks.last_edit = Some(now);
-        host.calc.bg_recalc_first_dirty =
-            Some(now - BG_RECALC_MAX_DEBOUNCE.saturating_sub(Duration::from_millis(50)));
+            // Still debounced at 99ms of quiet after edit_ts; flushes immediately at 100ms quiet.
+            let still_quiet = edit_ts + Duration::from_millis(99);
+            let out_quiet = ctx.run(egui::RawInput::default(), |c| {
+                start_silent_recalc_at(&mut h, c, still_quiet);
+            });
+            assert!(
+                h.calc.bg_recalc_rx.is_none(),
+                "debounce window must still hold at 99ms after rapid edit"
+            );
+            let rem_delay = out_quiet.viewport_output[&egui::ViewportId::ROOT].repaint_delay;
+            assert!(
+                rem_delay <= Duration::from_millis(5),
+                "remaining repaint_delay ({rem_delay:?}) at 99ms must be ~1ms"
+            );
+
+            let flush_ts = edit_ts + BG_RECALC_BURST_DEBOUNCE;
+            start_silent_recalc_at(&mut h, &ctx, flush_ts);
+            assert!(
+                h.calc.bg_recalc_rx.is_some(),
+                "quiet gap reaching 100ms must flush debounced edit immediately"
+            );
+            cancel_silent_recalc(&mut h);
+        }
+
+        for gap_ms in [100u64, 120u64] {
+            let mut h = make_host(9.0);
+            h.tasks.bg_recalc_prev_edit = Some(base);
+            h.tasks.bg_recalc_last_dispatch = Some(base);
+            let edit_ts = base + Duration::from_millis(gap_ms);
+            h.tasks.last_edit = Some(edit_ts);
+            h.tasks.needs_full = true;
+            start_silent_recalc_at(&mut h, &ctx, edit_ts);
+            assert!(
+                h.calc.bg_recalc_rx.is_some(),
+                "isolated edit at {gap_ms}ms (>= 100ms) must dispatch immediately"
+            );
+            assert!(!h.tasks.bg_recalc_debouncing);
+            cancel_silent_recalc(&mut h);
+        }
+
+        // 3) Anti-starvation ceiling with deterministic synthetic timestamps:
+        //    approaching BG_RECALC_MAX_DEBOUNCE clamps repaint_delay to the remaining ceiling gap,
+        //    and reaching the ceiling flushes continuous bursts immediately.
+        let mut cap_host = make_host(9.0);
+        cap_host.tasks.bg_recalc_prev_edit = Some(base);
+        cap_host.tasks.bg_recalc_last_dispatch = Some(base);
+        let t_first = base + Duration::from_millis(10);
+        cap_host.tasks.last_edit = Some(t_first);
+        cap_host.tasks.needs_full = true;
+        start_silent_recalc_at(&mut cap_host, &ctx, t_first);
+        assert!(cap_host.calc.bg_recalc_rx.is_none());
+        assert!(cap_host.tasks.bg_recalc_debouncing);
+        assert_eq!(cap_host.calc.bg_recalc_first_dirty, Some(t_first));
+
+        let near_cap = t_first + BG_RECALC_MAX_DEBOUNCE.saturating_sub(Duration::from_millis(50));
+        cap_host.tasks.last_edit = Some(near_cap);
         let out_near_cap = ctx.run(egui::RawInput::default(), |c| {
-            start_silent_recalc(&mut host, c);
+            start_silent_recalc_at(&mut cap_host, c, near_cap);
         });
-        assert!(host.calc.bg_recalc_rx.is_none());
+        assert!(cap_host.calc.bg_recalc_rx.is_none());
         let cap_delay = out_near_cap.viewport_output[&egui::ViewportId::ROOT].repaint_delay;
         assert!(
-            cap_delay <= Duration::from_millis(80),
-            "repaint_delay ({cap_delay:?}) must clamp to the remaining ceiling gap"
+            cap_delay <= Duration::from_millis(55),
+            "repaint_delay ({cap_delay:?}) must clamp to the remaining 50ms ceiling gap"
         );
 
-        // 4) Once the ceiling is reached, continuous edits still flush immediately.
-        let now2 = Instant::now();
-        host.tasks.last_edit = Some(now2);
-        host.calc.bg_recalc_first_dirty = Some(now2 - BG_RECALC_MAX_DEBOUNCE - Duration::from_millis(50));
-        start_silent_recalc(&mut host, &ctx);
+        let at_cap = t_first + BG_RECALC_MAX_DEBOUNCE;
+        cap_host.tasks.last_edit = Some(at_cap);
+        start_silent_recalc_at(&mut cap_host, &ctx, at_cap);
         assert!(
-            host.calc.bg_recalc_rx.is_some(),
+            cap_host.calc.bg_recalc_rx.is_some(),
             "anti-starvation ceiling must flush continuous edit bursts"
         );
-        let deadline = Instant::now() + Duration::from_secs(10);
-        while (host.tasks.recalc_pending() || host.calc.bg_recalc_rx.is_some())
-            && Instant::now() < deadline
-        {
-            poll_silent_recalc(&mut host);
-            std::thread::sleep(Duration::from_millis(1));
-        }
-        assert_eq!(host.wb.sheet(0).value(1, 0), Value::Number(36.0));
-
-        // 5) After an idle pause >= 250ms, the next single edit dispatches immediately again.
-        let past = Instant::now() - Duration::from_millis(300);
-        host.tasks.bg_recalc_prev_edit = Some(past);
-        host.tasks.bg_recalc_last_dispatch = Some(past);
-        host.tasks.last_edit = Some(Instant::now());
-        host.tasks.needs_full = true;
-        start_silent_recalc(&mut host, &ctx);
-        assert!(
-            host.calc.bg_recalc_rx.is_some(),
-            "isolated edit after >= 250ms pause must dispatch immediately"
-        );
-        cancel_silent_recalc(&mut host);
+        wait_bg_done(&mut cap_host);
+        assert_eq!(cap_host.wb.sheet(0).value(1, 0), Value::Number(36.0));
     }
 
     #[test]

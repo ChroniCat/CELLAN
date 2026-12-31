@@ -1,9 +1,10 @@
-//! Comprehensive multi-peer TCP room tests for Protocol Gen 6 Full Collaborative
-//! Worksheet Filtering: ordinary AutoFilter (enable/criteria/popup/right-click value & color/
+//! Comprehensive multi-peer TCP room tests for Collaborative Worksheet Filtering
+//! (introduced in Protocol Gen 6, active through current `PROTOCOL_GEN_CURRENT`):
+//! ordinary AutoFilter (enable/criteria/popup/right-click value & color/
 //! AI `set_filter`/clear/disable/reapply), in-place Advanced Filter, host CAS conflict rollback,
 //! `ProtOp::AutoFilter` protection, Undo/Redo, `SUBTOTAL`/`AGGREGATE` convergence,
 //! coexistence with `TableFilter` & `hidden_rows_user`, late-join/reconnect/failover,
-//! delegated save + `.xlsx` roundtrip, and Gen 8 <-> Gen 7 interop.
+//! delegated save + `.xlsx` roundtrip, and `PROTOCOL_GEN_CURRENT <-> PROTOCOL_GEN_MIN_SUPPORTED` interop.
 
 use std::io::{BufRead, BufReader, Write};
 use std::time::{Duration, Instant};
@@ -915,8 +916,10 @@ fn collab_sheet_filter_late_join_reconnect_failover_delegated_save_and_xlsx_roun
     assert!(rsh2.hidden_rows_user.contains(&7));
     assert_eq!(rsh2.value(8, 1), Value::Number(700.0));
 
-    // 5. Failover: Host closes cleanly, Guest1 promotes to Host, Guest2 joins promoted Host
-    //    and clears in-place Advanced Filter -> converges on promoted Host & Guest2!
+    // 5. Clean-shutdown reopen from saved `.xlsx`: all peers leave cleanly, Guest1 starts a fresh
+    //    host on the saved file, and Guest2 rejoins from disk and clears the in-place Advanced Filter.
+    //    (True online `promote_to_host` failover with unsaved edits is verified separately by
+    //    `m5p3d2_693_online_promote_to_host_failover_preserves_unsaved_filter_chart_hidden_rows_and_subtotal`.)
     host.leave_session();
     g2.leave_session();
     g1.leave_session();
@@ -1007,8 +1010,10 @@ fn collab_sheet_filter_gen6_gen5_interop_gates_live_edits_and_rejoin() {
         (stream, resp)
     };
 
-    // 1. Even complete Gen 4..6 handshakes are outside the Gen 8/7 window.
-    for generation in [4, 5, 6, 7] {
+    // 1. Even complete handshakes below `PROTOCOL_GEN_MIN_SUPPORTED` (including `min_gen - 1`)
+    //    are outside the current `PROTOCOL_GEN_CURRENT / PROTOCOL_GEN_MIN_SUPPORTED` window.
+    let min_gen = sheetcore::sync::PROTOCOL_GEN_MIN_SUPPORTED;
+    for generation in [4, 5, 6, 7, min_gen - 1] {
         let jh = std::thread::spawn({
             let f = handshake.clone();
             move || f(10, generation, true)
@@ -1019,26 +1024,26 @@ fn collab_sheet_filter_gen6_gen5_interop_gates_live_edits_and_rejoin() {
         assert!(denied["reason"].as_str().unwrap_or("").contains("升级客户端"));
     }
 
-    // 2. A regular N-1 member supports SheetFilter. A second peer lacks table_filter_sync.
-    let min_gen = sheetcore::sync::PROTOCOL_GEN_MIN_SUPPORTED;
+    // 2. A regular `PROTOCOL_GEN_MIN_SUPPORTED` (N-1) member supports SheetFilter.
+    //    A second N-1 peer without `table_filter_sync` gates SheetFilter without disabling CanvasObjects.
     let jh_full = std::thread::spawn({
         let f = handshake.clone();
         move || f(13, min_gen, true)
     });
-    poll_until(&mut [&mut host, &mut guest6], "wait full Gen 7 join", |_| jh_full.is_finished());
-    let (_gen7_stream, full) = jh_full.join().unwrap();
+    poll_until(&mut [&mut host, &mut guest6], "wait full N-1 peer join", |_| jh_full.is_finished());
+    let (_min_gen_stream, full) = jh_full.join().unwrap();
     assert_eq!(full["t"], "Welcome", "{full}");
     assert!(host.net.as_ref().unwrap().supports_sheet_filter_sync());
     let jh = std::thread::spawn({
         let f = handshake.clone();
         move || f(11, min_gen, false)
     });
-    poll_until(&mut [&mut host, &mut guest6], "wait limited Gen 7 join", |_| jh.is_finished());
+    poll_until(&mut [&mut host, &mut guest6], "wait limited N-1 peer join", |_| jh.is_finished());
     let (limited_stream, welcome) = jh.join().unwrap();
     assert_eq!(welcome["t"], "Welcome", "{welcome}");
     poll_until(
         &mut [&mut host, &mut guest6],
-        "host gates SheetFilter while limited Gen 7 peer is online",
+        "host gates SheetFilter while limited N-1 peer is online",
         |p| {
             let n = p[0].net.as_ref().unwrap();
             !n.supports_sheet_filter_sync() && n.supports_table_filters() && n.supports_canvas_object_tx()
@@ -1058,15 +1063,15 @@ fn collab_sheet_filter_gen6_gen5_interop_gates_live_edits_and_rejoin() {
     guest6.start_filter();
     poll_until(
         &mut [&mut host, &mut guest6],
-        "guest6 sheet filter rolled back while limited Gen 7 peer is online",
+        "guest6 sheet filter rolled back while limited N-1 peer is online",
         |p| p[1].wb.sheet(0).ordinary_filter().is_none() && p[1].status.contains("已恢复主持人"),
     );
 
-    // 3. limited Gen 7 peer leaves -> SheetFilter re-enables and Guest6 enables & filters cleanly!
+    // 3. Limited N-1 peer leaves -> SheetFilter re-enables and Guest6 enables & filters cleanly!
     drop(limited_stream);
     poll_until(
         &mut [&mut host, &mut guest6],
-        "host re-enables SheetFilter after limited Gen 7 peer leaves",
+        "host re-enables SheetFilter after limited N-1 peer leaves",
         |p| p[0].net.as_ref().unwrap().supports_sheet_filter_sync(),
     );
     guest6.sel = (1, 0);
@@ -1074,7 +1079,7 @@ fn collab_sheet_filter_gen6_gen5_interop_gates_live_edits_and_rejoin() {
     guest6.filter_by_cell_value();
     poll_until(
         &mut [&mut host, &mut guest6],
-        "guest6 filter_by_cell_value converges after limited Gen 7 peer leaves",
+        "guest6 filter_by_cell_value converges after limited N-1 peer leaves",
         |p| {
             p.iter().all(|a| {
                 a.wb.sheet(0).ordinary_filter().is_some()
@@ -1087,7 +1092,7 @@ fn collab_sheet_filter_gen6_gen5_interop_gates_live_edits_and_rejoin() {
     let jh_rejoin = std::thread::spawn(move || handshake(12, min_gen, false));
     poll_until(
         &mut [&mut host, &mut guest6],
-        "wait limited Gen 7 rejoin denial",
+        "wait limited N-1 rejoin denial",
         |_| jh_rejoin.is_finished(),
     );
     let (_, limited_denial) = jh_rejoin.join().unwrap();
@@ -1095,11 +1100,313 @@ fn collab_sheet_filter_gen6_gen5_interop_gates_live_edits_and_rejoin() {
     let reason = limited_denial["reason"].as_str().unwrap_or("");
     assert!(
         reason.contains("工作表筛选同步") && reason.contains("升级客户端"),
-        "unexpected limited Gen 7 rejoin denial reason: {reason}"
+        "unexpected limited N-1 rejoin denial reason: {reason}"
     );
 
     guest6.leave_session();
     host.leave_session();
+}
+
+#[test]
+fn m5p3d2_693_online_promote_to_host_failover_preserves_unsaved_filter_chart_hidden_rows_and_subtotal()
+{
+    let env = crate::test_env::TestEnv::new("m5p3d2-693-online-promote-failover");
+    env.sc("SC_HOST_ADDR", "127.0.0.1");
+    let xlsx_path = env.path("online_failover.xlsx");
+
+    let mut seed_wb = make_filter_workbook();
+    let mut summary = sheetcore::model::Sheet::new("Summary");
+    summary.set(0, 0, cell_text("Dept"));
+    summary.set(0, 1, cell_text("Cost"));
+    for (idx, (dept, cost)) in [
+        ("Ops", 100.0),
+        ("Ops", 250.0),
+        ("Sales", 400.0),
+        ("Sales", 150.0),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let r = (idx + 1) as u32;
+        summary.set(r, 0, cell_text(dept));
+        summary.set(r, 1, cell_num(cost));
+    }
+    seed_wb.sheets.push(summary);
+    sheetcore::formula::recalc_all(&mut seed_wb);
+    seed_wb.dirty = false;
+    sheetcore::xlsx::save_atomic(&xlsx_path, &seed_wb).unwrap();
+
+    let ctx = egui::Context::default();
+    let mut host = make_app_with_wb(sheetcore::xlsx::load(&xlsx_path).unwrap(), "OrigHost");
+    host.start_host();
+    let info = session_lock::read(&xlsx_path).expect("initial host lock card");
+    let orig_session = info.session.clone();
+
+    let mut guest1 = make_app_with_wb(sheetcore::xlsx::load(&xlsx_path).unwrap(), "SurvivorHost");
+    guest1.join_lock(&info);
+    let mut guest2 = make_app_with_wb(sheetcore::xlsx::load(&xlsx_path).unwrap(), "SurvivorPeer");
+    guest2.join_lock(&info);
+    poll_until(
+        &mut [&mut host, &mut guest1, &mut guest2],
+        "both surviving guests join initial room",
+        |p| {
+            p[1].doc.collab.joined_doc
+                && !p[1].doc.collab.in_snapshot
+                && p[2].doc.collab.joined_doc
+                && !p[2].doc.collab.in_snapshot
+        },
+    );
+    assert!(guest1.is_shared_client_source());
+    assert!(guest2.is_shared_client_source());
+
+    // 1. Unsaved ordinary AutoFilter on Sheet 0 ("East" -> SUBTOTAL(109, B2:B6) == 900).
+    guest1.sheet_idx = 0;
+    guest1.sel = (1, 0);
+    guest1.sel_end = (1, 0);
+    guest1.filter_by_cell_value();
+    poll_until(
+        &mut [&mut host, &mut guest1, &mut guest2],
+        "unsaved AutoFilter converges across all 3 peers",
+        |p| {
+            p.iter().all(|a| {
+                a.wb.sheet(0).ordinary_filter().is_some()
+                    && a.wb.sheet(0).value(8, 1) == Value::Number(900.0)
+            })
+        },
+    );
+
+    // 2. Unsaved Chart on Sheet 0.
+    let chart = sheetcore::chart_engine::build_smart_chart(
+        guest1.wb.sheet(0),
+        &guest1.wb.sheet(0).name,
+        (0, 0, 5, 1),
+        "未保存营收图",
+        sheetcore::charts::ChartKind::Column,
+        false,
+        Some(&guest1.wb.styles),
+        guest1.wb.date_system,
+    );
+    let chart_patch = sheetcore::tx::CanvasObjectsPatch::prepare_charts(
+        &guest1.wb,
+        0,
+        &[chart],
+        &[],
+        "插入未保存图表",
+    )
+    .expect("prepare chart patch");
+    guest1
+        .submit_canvas_objects_in_room(chart_patch)
+        .expect("submit chart patch");
+    poll_until(
+        &mut [&mut host, &mut guest1, &mut guest2],
+        "unsaved chart converges across all 3 peers",
+        |p| {
+            p.iter().all(|a| {
+                a.wb.sheet(0).charts.len() == 1
+                    && a.wb.sheet(0).charts[0].title == "未保存营收图"
+                    && !a.net.as_ref().unwrap().pending_structure()
+            })
+        },
+    );
+
+    // 3. Unsaved manually hidden row (row 6 in addition to pre-existing row 7) on Sheet 0.
+    guest1.sheet_idx = 0;
+    crate::structural_ops::set_rows_hidden_undoable(&mut *guest1, 6, 6, true);
+    poll_until(
+        &mut [&mut host, &mut guest1, &mut guest2],
+        "unsaved manual hidden row 6 converges across all 3 peers",
+        |p| {
+            p.iter().all(|a| {
+                a.wb.sheet(0).hidden_rows_user.contains(&6)
+                    && a.wb.sheet(0).hidden_rows_user.contains(&7)
+            })
+        },
+    );
+
+    // 4. Unsaved Subtotal outline edit on Sheet 1 ("Summary").
+    host.execute_subtotal_intent(sheetcore::room_tx::SubtotalIntent::Apply {
+        sheet: 1,
+        region: (0, 0, 4, 1),
+        key_col: 0,
+        value_cols: vec![1],
+        func: sheetcore::subtotal::SubFn::Sum,
+        opts: sheetcore::subtotal::SubtotalOpts::default(),
+    })
+    .expect("submit subtotal intent");
+    poll_until(
+        &mut [&mut host, &mut guest1, &mut guest2],
+        "unsaved subtotal edit converges across all 3 peers",
+        |p| {
+            p.iter().all(|a| {
+                a.wb.sheet(1).value(3, 1) == Value::Number(350.0)
+                    && a.wb.sheet(1).value(6, 1) == Value::Number(550.0)
+                    && a.wb.sheet(1).value(7, 1) == Value::Number(900.0)
+                    && !a.net.as_ref().unwrap().pending_structure()
+            })
+        },
+    );
+    assert!(guest1.host_receipt_covers_workbook());
+    assert!(guest2.host_receipt_covers_workbook());
+
+    // Confirm none of the 4 edits were persisted to disk before the host disconnects.
+    let pre_failover_disk = sheetcore::xlsx::load(&xlsx_path).unwrap();
+    assert!(pre_failover_disk.sheet(0).ordinary_filter().is_none());
+    assert!(pre_failover_disk.sheet(0).charts.is_empty());
+    assert!(!pre_failover_disk.sheet(0).hidden_rows_user.contains(&6));
+    assert_ne!(pre_failover_disk.sheet(1).value(7, 1), Value::Number(900.0));
+
+    // 5. True online failover: original host disconnects abruptly WITHOUT saving.
+    host.stop_host_heartbeat();
+    host.net.take().expect("orig host net").shutdown();
+    poll_until(
+        &mut [&mut guest1, &mut guest2],
+        "both surviving peers detect host loss",
+        |p| p[0].doc.collab.room_lost && p[1].doc.collab.room_lost,
+    );
+
+    // Surviving peer guest1 promotes online via `promote_to_host()` without leaving or reloading.
+    guest1.promote_to_host();
+    let promote_deadline = Instant::now() + Duration::from_secs(10);
+    while !guest1.net.as_ref().is_some_and(|n| n.hosting) {
+        guest1.tick_session_monitor(&ctx);
+        guest1.poll_net();
+        assert!(
+            Instant::now() < promote_deadline,
+            "guest1 online promote_to_host did not complete: status={}",
+            guest1.status
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    session_lock::flush_io_queue();
+    session_lock::invalidate_read_cache(&xlsx_path);
+    let promoted_session = guest1.net.as_ref().unwrap().session_id.clone();
+    assert_ne!(
+        promoted_session, orig_session,
+        "promoted host must establish a new session id"
+    );
+
+    // Remaining surviving peer guest2 reconnects online to promoted host via failover discovery
+    // without calling `leave_session()` or reloading from disk.
+    guest2.doc.collab.auto_share = true;
+    guest2.doc.collab.auto_tick = None;
+    guest2.auto_discovery_tick();
+    let rejoin_deadline = Instant::now() + Duration::from_secs(12);
+    while !(guest2.doc.collab.joined_doc
+        && !guest2.doc.collab.in_snapshot
+        && !guest2.doc.collab.room_lost
+        && guest2
+            .net
+            .as_ref()
+            .is_some_and(|n| n.connected_room_id() == promoted_session))
+    {
+        guest1.poll_net();
+        guest2.poll_net();
+        if guest2.doc.collab.room_lost {
+            session_lock::invalidate_read_cache(&xlsx_path);
+            guest2.doc.collab.auto_tick = None;
+            guest2.auto_discovery_tick();
+        }
+        assert!(
+            Instant::now() < rejoin_deadline,
+            "guest2 failed to reconnect to promoted host: g1_status={} g2_status={} lost={} joined={} snap={} room={:?}",
+            guest1.status,
+            guest2.status,
+            guest2.doc.collab.room_lost,
+            guest2.doc.collab.joined_doc,
+            guest2.doc.collab.in_snapshot,
+            guest2.net.as_ref().map(|n| n.connected_room_id()),
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+
+    // Verify all 4 unsaved pre-failover states survived intact on BOTH promoted host and guest2.
+    for (label, peer) in [("promoted_host", &guest1), ("reconnected_guest2", &guest2)] {
+        let s0 = peer.wb.sheet(0);
+        assert!(s0.ordinary_filter().is_some(), "{label}: filter lost after failover");
+        assert_eq!(s0.value(8, 1), Value::Number(900.0), "{label}: SUBTOTAL mismatch");
+        assert_eq!(s0.charts.len(), 1, "{label}: chart lost after failover");
+        assert_eq!(s0.charts[0].title, "未保存营收图", "{label}: chart title mismatch");
+        assert!(s0.hidden_rows_user.contains(&6), "{label}: manual hidden row 6 lost");
+        assert!(s0.hidden_rows_user.contains(&7), "{label}: manual hidden row 7 lost");
+        let s1 = peer.wb.sheet(1);
+        assert_eq!(s1.value(3, 1), Value::Number(350.0), "{label}: Ops subtotal lost");
+        assert_eq!(s1.value(6, 1), Value::Number(550.0), "{label}: Sales subtotal lost");
+        assert_eq!(s1.value(7, 1), Value::Number(900.0), "{label}: Grand subtotal lost");
+    }
+
+    // 6. Post-failover live edit from guest2 + delegated save completes against promoted host!
+    guest2.sheet_idx = 0;
+    guest2.sel = (7, 1);
+    guest2.sel_end = (7, 1);
+    guest2.begin_edit(Some("post-failover-ok".into()));
+    assert!(guest2.commit_edit(None), "{}", guest2.status);
+    poll_until(
+        &mut [&mut guest1, &mut guest2],
+        "post-failover edit converges on promoted host",
+        |p| {
+            p.iter()
+                .all(|a| a.wb.sheet(0).value(7, 1) == Value::Text("post-failover-ok".into()))
+        },
+    );
+    assert!(guest2.host_receipt_covers_workbook());
+    guest2.save(false);
+    assert!(
+        guest2.doc.collab.delegated_save_pending.is_some(),
+        "guest2 must initiate delegated save to promoted host: status={}",
+        guest2.status
+    );
+    poll_until(
+        &mut [&mut guest1, &mut guest2],
+        "delegated save against promoted host completes and clears dirty on both peers",
+        |p| {
+            !p[0].wb.dirty
+                && p[0].tasks.saving.is_none()
+                && !p[1].wb.dirty
+                && p[1].doc.collab.delegated_save_pending.is_none()
+        },
+    );
+
+    // 7. Reopen disk workbook and verify full parity with BOTH promoted host and guest2!
+    let mut reopened = sheetcore::xlsx::load(&xlsx_path).expect("reopen after failover save");
+    sheetcore::formula::recalc_all(&mut reopened);
+    for (label, wb) in [
+        ("promoted_host", &guest1.wb),
+        ("reconnected_guest2", &guest2.wb),
+    ] {
+        assert_eq!(
+            reopened.sheet(0).ordinary_filter(),
+            wb.sheet(0).ordinary_filter(),
+            "{label}: reopened filter mismatch"
+        );
+        assert_eq!(
+            reopened.sheet(0).hidden_rows,
+            wb.sheet(0).hidden_rows,
+            "{label}: reopened filter hidden_rows mismatch"
+        );
+        assert_eq!(
+            reopened.sheet(0).hidden_rows_user,
+            wb.sheet(0).hidden_rows_user,
+            "{label}: reopened hidden_rows_user mismatch"
+        );
+        assert_eq!(reopened.sheet(0).charts.len(), 1);
+        assert_eq!(reopened.sheet(0).charts[0].title, "未保存营收图");
+        assert_eq!(reopened.sheet(0).value(8, 1), Value::Number(900.0));
+        assert_eq!(
+            reopened.sheet(0).value(7, 1),
+            Value::Text("post-failover-ok".into())
+        );
+        assert_eq!(reopened.sheet(1).value(3, 1), Value::Number(350.0));
+        assert_eq!(reopened.sheet(1).value(6, 1), Value::Number(550.0));
+        assert_eq!(reopened.sheet(1).value(7, 1), Value::Number(900.0));
+        assert_eq!(
+            reopened.sheet(1).formula_of(7, 1),
+            wb.sheet(1).formula_of(7, 1),
+            "{label}: reopened subtotal formula mismatch"
+        );
+    }
+
+    guest2.leave_session();
+    guest1.leave_session();
 }
 
 #[test]

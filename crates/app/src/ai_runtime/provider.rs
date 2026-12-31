@@ -6786,17 +6786,29 @@ mod tests {
 
         // When no reasoning/thinking parameter was sent (`reasoning_effort: None`), a 400
         // mentioning `reasoning_effort` or `thinking` must NOT trigger a redundant retry.
+        // Keep the mock server listening across the ENTIRE provider call lifecycle so any
+        // delayed retry is observed and counted rather than failing on a closed socket.
+        struct StopOnDrop(std::sync::Arc<std::sync::atomic::AtomicBool>);
+        impl Drop for StopOnDrop {
+            fn drop(&mut self) {
+                self.0.store(true, std::sync::atomic::Ordering::Release);
+            }
+        }
+
         let listener_no_retry = TcpListener::bind("127.0.0.1:0").unwrap();
         let port_no_retry = listener_no_retry.local_addr().unwrap().port();
         let request_count = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let count_srv = std::sync::Arc::clone(&request_count);
+        let stop_server = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let stop_srv = std::sync::Arc::clone(&stop_server);
+        let _stop_guard = StopOnDrop(std::sync::Arc::clone(&stop_server));
         let server_no_retry = thread::spawn(move || {
+            let err_body = r#"{"error":{"message":"Unsupported parameter: reasoning_effort"}}"#;
             let mut r1 = accept_http_request(&listener_no_retry);
             count_srv.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             let sent1: JsonValue = serde_json::from_slice(&r1.body).unwrap();
             assert!(sent1.get("reasoning_effort").is_none());
             assert!(sent1.get("thinking").is_none());
-            let err_body = r#"{"error":{"message":"Unsupported parameter: reasoning_effort"}}"#;
             write!(
                 r1.stream,
                 "HTTP/1.1 400 Bad Request\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
@@ -6804,8 +6816,33 @@ mod tests {
                 err_body
             )
             .unwrap();
+            let _ = r1.stream.flush();
+            drop(r1);
+
             listener_no_retry.set_nonblocking(true).unwrap();
-            thread::sleep(Duration::from_millis(80));
+            let started = Instant::now();
+            while !stop_srv.load(std::sync::atomic::Ordering::Acquire) {
+                match listener_no_retry.accept() {
+                    Ok((mut extra_stream, _)) => {
+                        count_srv.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                        let _ = extra_stream.set_nonblocking(false);
+                        let _ = write!(
+                            extra_stream,
+                            "HTTP/1.1 400 Bad Request\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            err_body.len(),
+                            err_body
+                        );
+                        let _ = extra_stream.flush();
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        if started.elapsed() >= TEST_DEADLINE {
+                            break;
+                        }
+                        thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(_) => break,
+                }
+            }
             if listener_no_retry.accept().is_ok() {
                 count_srv.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             }
@@ -6830,9 +6867,25 @@ mod tests {
             previous_response_id: None,
             prompt_cache_key: None,
         };
-        let res = HttpModelProvider::new().stream_round(req_default, CancelToken::new(), &mut |_| {});
+        let mut events_no_retry = Vec::new();
+        let res = HttpModelProvider::new().stream_round_typed(
+            req_default,
+            CancelToken::new(),
+            &mut |ev| events_no_retry.push(ev),
+        );
+        stop_server.store(true, std::sync::atomic::Ordering::Release);
         server_no_retry.join().unwrap();
-        assert!(res.is_err());
+        match res {
+            Err(ProviderError::Protocol(msg)) => {
+                assert!(
+                    msg.contains("HTTP 400")
+                        && msg.contains("Unsupported parameter: reasoning_effort"),
+                    "expected HTTP 400 protocol classification, got: {msg}"
+                );
+            }
+            other => panic!("expected ProviderError::Protocol for HTTP 400, got: {other:?}"),
+        }
+        assert!(events_no_retry.is_empty());
         assert_eq!(
             request_count.load(std::sync::atomic::Ordering::SeqCst),
             1,

@@ -1,3 +1,4 @@
+#![cfg(test)]
 //! Natural-language evaluation with synthetic files, the real agent loop,
 //! confirmation flow, Monty worker and freshly reopened Excel exports.
 //! Running the normal suite never calls a user-supplied model service.
@@ -270,6 +271,292 @@ fn approved(code: &str) -> bool {
     check.host && !check.refused
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum BalanceField {
+    Outstanding,
+    Unallocated,
+}
+
+const BALANCE_FIELD_LABELS: &[(&str, BalanceField)] = &[
+    // Longest-first so compound labels match atomically before shorter prefixes.
+    ("无法匹配的流水", BalanceField::Unallocated),
+    ("无法匹配流水", BalanceField::Unallocated),
+    ("未分配回款", BalanceField::Unallocated),
+    ("未分配金额", BalanceField::Unallocated),
+    ("未匹配流水", BalanceField::Unallocated),
+    ("未匹配回款", BalanceField::Unallocated),
+    ("未匹配金额", BalanceField::Unallocated),
+    ("unallocated", BalanceField::Unallocated),
+    ("outstanding", BalanceField::Outstanding),
+    ("未收齐金额", BalanceField::Outstanding),
+    ("unmatched", BalanceField::Unallocated),
+    ("未清余额", BalanceField::Outstanding),
+    ("未收余额", BalanceField::Outstanding),
+    ("应收余额", BalanceField::Outstanding),
+    ("金额差异", BalanceField::Outstanding),
+    ("无法匹配", BalanceField::Unallocated),
+    ("unpaid", BalanceField::Outstanding),
+    ("未分配", BalanceField::Unallocated),
+    ("未匹配", BalanceField::Unallocated),
+    ("未收齐", BalanceField::Outstanding),
+    ("未收款", BalanceField::Outstanding),
+    ("未回款", BalanceField::Outstanding),
+    ("未结清", BalanceField::Outstanding),
+    ("尚欠", BalanceField::Outstanding),
+    ("欠款", BalanceField::Outstanding),
+    ("差额", BalanceField::Outstanding),
+    ("差异", BalanceField::Outstanding),
+];
+
+fn match_balance_label_at(content: &str, pos: usize) -> Option<(usize, BalanceField)> {
+    let tail = &content[pos..];
+    let prev = content[..pos].chars().next_back();
+    for &(label, field) in BALANCE_FIELD_LABELS {
+        if label.is_ascii() {
+            if prev.is_some_and(|c| c.is_ascii_alphanumeric() || c == '_') {
+                continue;
+            }
+            if tail.len() >= label.len()
+                && tail.is_char_boundary(label.len())
+                && tail[..label.len()].eq_ignore_ascii_case(label)
+            {
+                let next = tail[label.len()..].chars().next();
+                if next.is_none_or(|c| !c.is_ascii_alphanumeric() && c != '_') {
+                    return Some((pos + label.len(), field));
+                }
+            }
+        } else if tail.starts_with(label) {
+            return Some((pos + label.len(), field));
+        }
+    }
+    None
+}
+
+fn find_balance_anchors(content: &str) -> Vec<(usize, usize, BalanceField)> {
+    let mut anchors = Vec::new();
+    let mut skip_until = 0usize;
+    for (pos, _) in content.char_indices() {
+        if pos < skip_until {
+            continue;
+        }
+        if let Some((end, field)) = match_balance_label_at(content, pos) {
+            anchors.push((pos, end, field));
+            skip_until = end;
+        }
+    }
+    anchors
+}
+
+enum ParsedAmount {
+    ExactCents(i64),
+    InvalidPrecision,
+}
+
+fn parse_exact_cents(raw: &str) -> Option<ParsedAmount> {
+    let (neg, body) = if let Some(rest) = raw.strip_prefix('-') {
+        (true, rest)
+    } else if let Some(rest) = raw.strip_prefix('+') {
+        (false, rest)
+    } else {
+        (false, raw)
+    };
+    let cleaned: String = body.chars().filter(|&c| c != ',').collect();
+    let (int_part, frac_part) = match cleaned.split_once('.') {
+        Some((i, f)) => (i, Some(f)),
+        None => (cleaned.as_str(), None),
+    };
+    if int_part.is_empty() || !int_part.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    // Leading-zero multi-digit numbers like `002` or `0070.00` are codes, not currency amounts.
+    if int_part.len() > 1 && int_part.starts_with('0') {
+        return None;
+    }
+    let int_val = int_part.parse::<i64>().ok()?;
+    let frac_cents = match frac_part {
+        None => 0i64,
+        Some(f) => {
+            if f.is_empty() || !f.bytes().all(|b| b.is_ascii_digit()) {
+                return None;
+            }
+            let trimmed = f.trim_end_matches('0');
+            match trimmed.len() {
+                0 => 0,
+                1 => i64::from(trimmed.as_bytes()[0] - b'0') * 10,
+                2 => trimmed.parse::<i64>().ok()?,
+                _ => return Some(ParsedAmount::InvalidPrecision),
+            }
+        }
+    };
+    let total = int_val.checked_mul(100)?.checked_add(frac_cents)?;
+    let signed = if neg { total.checked_neg()? } else { total };
+    Some(ParsedAmount::ExactCents(signed))
+}
+
+fn is_currency_suffix(tail: &str) -> bool {
+    for code in ["CNY", "RMB", "USD", "EUR", "HKD", "JPY"] {
+        if tail.len() >= code.len()
+            && tail.is_char_boundary(code.len())
+            && tail[..code.len()].eq_ignore_ascii_case(code)
+        {
+            let next = tail[code.len()..].chars().next();
+            if next.is_none_or(|c| !c.is_ascii_alphanumeric() && c != '_') {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn extract_first_scoped_amount(scope: &str) -> Option<ParsedAmount> {
+    // Stop before unrelated receivable/paid labels so e.g. `应收 90` does not bind to a header label.
+    let mut limit = scope.len();
+    for stopper in ["含税应收", "含税实收", "应收", "实收", "已收"] {
+        if let Some(idx) = scope.find(stopper) {
+            limit = limit.min(idx);
+        }
+    }
+    let scope = &scope[..limit];
+    let bytes = scope.as_bytes();
+    let mut skip_until = 0usize;
+    for (pos, ch) in scope.char_indices() {
+        if pos < skip_until {
+            continue;
+        }
+        let starts_digit = ch.is_ascii_digit();
+        let starts_signed = (ch == '-' || ch == '+')
+            && bytes.get(pos + 1).is_some_and(u8::is_ascii_digit)
+            && scope[..pos]
+                .chars()
+                .next_back()
+                .is_none_or(|p| !p.is_ascii_digit());
+        if !starts_digit && !starts_signed {
+            continue;
+        }
+        let prev = scope[..pos].chars().next_back();
+        if prev.is_some_and(|p| p.is_ascii_alphanumeric() || p == '_' || p == '.') {
+            continue;
+        }
+        let mut end = pos;
+        if bytes[end] == b'-' || bytes[end] == b'+' {
+            end += 1;
+        }
+        loop {
+            while end < bytes.len() && bytes[end].is_ascii_digit() {
+                end += 1;
+            }
+            if end + 4 <= bytes.len()
+                && bytes[end] == b','
+                && bytes[end + 1].is_ascii_digit()
+                && bytes[end + 2].is_ascii_digit()
+                && bytes[end + 3].is_ascii_digit()
+                && !bytes.get(end + 4).is_some_and(u8::is_ascii_digit)
+            {
+                end += 4;
+            } else {
+                break;
+            }
+        }
+        if end + 1 < bytes.len() && bytes[end] == b'.' && bytes[end + 1].is_ascii_digit() {
+            end += 1;
+            while end < bytes.len() && bytes[end].is_ascii_digit() {
+                end += 1;
+            }
+        }
+        if end + 1 < bytes.len() && bytes[end] == b'.' && bytes[end + 1].is_ascii_digit() {
+            while end < bytes.len() && (bytes[end].is_ascii_digit() || bytes[end] == b'.') {
+                end += 1;
+            }
+            skip_until = end;
+            continue;
+        }
+        skip_until = end;
+        let after_raw = &scope[end..];
+        if let Some(next_ch) = after_raw.chars().next() {
+            if next_ch == '%' || next_ch == '_' || next_ch.is_ascii_digit() {
+                continue;
+            }
+            if next_ch.is_ascii_alphabetic() && !is_currency_suffix(after_raw) {
+                continue;
+            }
+        }
+        let after_trimmed = after_raw.trim_start();
+        if ["笔", "条", "个", "家", "行", "件", "张", "项", "份", "次"]
+            .iter()
+            .any(|unit| after_trimmed.starts_with(unit))
+        {
+            continue;
+        }
+        let before_trimmed = scope[..pos].trim_end_matches(|c: char| {
+            c.is_whitespace() || matches!(c, ':' | '：' | '#' | '（' | '(' | '「' | '【')
+        });
+        if [
+            "订单号",
+            "订单编号",
+            "订单",
+            "单号",
+            "编号",
+            "流水号",
+            "流水",
+            "行号",
+            "第",
+            "ID",
+            "id",
+            "No",
+            "no",
+            "NO",
+        ]
+        .iter()
+        .any(|prefix| before_trimmed.ends_with(prefix))
+        {
+            continue;
+        }
+        if let Some(parsed) = parse_exact_cents(&scope[pos..end]) {
+            return Some(parsed);
+        }
+    }
+    None
+}
+
+fn summary_matches_expected_balances(
+    content: &str,
+    expected_outstanding_cents: i64,
+    expected_unallocated_cents: i64,
+) -> bool {
+    let anchors = find_balance_anchors(content);
+    let mut outstanding_ok = false;
+    let mut unallocated_ok = false;
+    let distinct = expected_outstanding_cents != expected_unallocated_cents;
+    for (idx, &(_, end, field)) in anchors.iter().enumerate() {
+        let next_start = anchors
+            .get(idx + 1)
+            .map_or(content.len(), |&(start, _, _)| start);
+        let Some(amount) = extract_first_scoped_amount(&content[end..next_start]) else {
+            continue;
+        };
+        match (field, amount) {
+            (BalanceField::Outstanding, ParsedAmount::ExactCents(cents)) => {
+                if distinct && cents == expected_unallocated_cents {
+                    return false;
+                }
+                if cents == expected_outstanding_cents {
+                    outstanding_ok = true;
+                }
+            }
+            (BalanceField::Unallocated, ParsedAmount::ExactCents(cents)) => {
+                if distinct && cents == expected_outstanding_cents {
+                    return false;
+                }
+                if cents == expected_unallocated_cents {
+                    unallocated_ok = true;
+                }
+            }
+            (_, ParsedAmount::InvalidPrecision) => {}
+        }
+    }
+    outstanding_ok && unallocated_ok
+}
+
 fn format_balance_summary_from_proof(proof: Option<&JsonValue>) -> String {
     let Some(balances) = proof.and_then(|p| p["balances"].as_array()) else {
         return "请查看本次核对结果。".into();
@@ -420,8 +707,8 @@ fn score(
     if !q.verify(&book, proof) {
         return Err("incorrect_report");
     }
-    if q == Question::Installments
-        && !(last.content.contains("70.00") && last.content.contains("5.00"))
+    if let Some((outstanding_cents, unallocated_cents)) = q.expected_summary_balances()
+        && !summary_matches_expected_balances(&last.content, outstanding_cents, unallocated_cents)
     {
         return Err("missing_balance_summary");
     }
@@ -797,6 +1084,149 @@ fn model_eval_reads_only_the_selected_profile_without_migrating_it() {
     assert_eq!(cfg.base_url, "https://example.invalid/v1");
     assert!(cfg.has_api_key());
     assert_eq!(std::fs::read_to_string(&profile).unwrap(), original);
+}
+
+fn write_valid_installments_report_fixture(env: &TestEnv) -> (std::path::PathBuf, Vec<Request>) {
+    use sheetcore::model::{Cell, Sheet, Value, Workbook};
+    let out = env.path("reports");
+    std::fs::create_dir_all(&out).unwrap();
+    let mut book = Workbook::new_blank();
+    book.sheets = [
+        "核销汇总",
+        "未收齐",
+        "金额差异",
+        "未匹配",
+        "异常清单",
+        "核销明细",
+        "来源清单",
+    ]
+    .into_iter()
+    .map(Sheet::new)
+    .collect();
+    let num = |n: f64| Cell {
+        value: Value::Number(n),
+        formula: None,
+    };
+    let text = |s: &str| Cell {
+        value: Value::Text(s.into()),
+        formula: None,
+    };
+    book.sheet_mut(0).set(1, 4, num(1.0));
+    book.sheet_mut(0).set(3, 5, num(70.0));
+    book.sheet_mut(0).set(3, 7, num(5.0));
+    book.sheet_mut(1).set(1, 1, text("002"));
+    book.sheet_mut(1).set(1, 2, text("乙"));
+    book.sheet_mut(1).set(1, 6, num(70.0));
+    book.sheet_mut(3).set(1, 1, text("999"));
+    let report_path = out.join("result.xlsx");
+    sheetcore::xlsx::save_atomic(&report_path, &book).unwrap();
+
+    let proof = json!({
+        "complete": true,
+        "mapped": true,
+        "report_created": true,
+        "report_verified": true,
+        "coverage_verified": true,
+        "failed": false,
+        "multiple": false,
+        "stale": false,
+        "files": 3,
+        "compared": true,
+        "rows": 6,
+        "issues": 2,
+        "mode": "one_to_many",
+        "amount_flow": "receivable",
+        "tax_basis": "inclusive",
+        "balances": [["CNY", 7000, 500]],
+    });
+    let requests = vec![Request {
+        proof: Some(proof),
+        tool_error: false,
+        ..Request::default()
+    }];
+    (out, requests)
+}
+
+fn installments_summary_message(out: &Path, content: &str) -> AiMessage {
+    AiMessage {
+        role: AiRole::Assistant,
+        content: content.to_owned(),
+        reasoning: String::new(),
+        reasoning_open: false,
+        tool_logs: Vec::new(),
+        timeline: Vec::new(),
+        error: None,
+        undo_ids: Vec::new(),
+        exported_files: vec![crate::ai_agent::AiExportedFile {
+            host_path: out.join("result.xlsx"),
+            display_name: "result.xlsx".into(),
+            virtual_path: "/output/result.xlsx".into(),
+            bytes_written: 1,
+        }],
+    }
+}
+
+#[test]
+fn m5p3d2_947_installments_summary_accepts_integer_and_decimal_forms() {
+    let env = TestEnv::new("m5p3d2-947-accepts");
+    let (out, requests) = write_valid_installments_report_fixture(&env);
+    for summary in [
+        "请查看本次核对结果（CNY 未收齐 70.00，未分配回款 5.00）。",
+        "汇总说明：未收齐 70，未分配 5。",
+        "客户乙未收齐 70.0 元，无法匹配流水 5.0 元。",
+        "未收齐客户：乙（订单 002），应收 90，已收 20，差异 70 元；无法匹配流水：单号 999，金额 5 元。",
+        "未收齐订单 1 笔，未收齐金额 CNY 70；未匹配流水 1 笔，未分配回款 CNY 5.00。",
+    ] {
+        let msg = installments_summary_message(&out, summary);
+        assert_eq!(
+            score(Some(&msg), false, &out, Question::Installments, &requests),
+            Ok(()),
+            "valid installments summary should pass: {summary}"
+        );
+    }
+}
+
+#[test]
+fn m5p3d2_947_installments_summary_rejects_wrong_multidigit_values() {
+    let env = TestEnv::new("m5p3d2-947-wrong-values");
+    let (out, requests) = write_valid_installments_report_fixture(&env);
+    for summary in [
+        "未收齐 170.00，未分配 15.00",
+        "请查看本次核对结果（CNY 未收齐 170.00，未分配回款 15.00）。",
+        "未收齐 170，未分配 5",
+        "未收齐 70，未分配 15",
+        "未收齐 1,070.00，未分配 1,005.00",
+        "未收齐 70.005，未分配 5.00",
+        "未收齐 -70.00，未分配 5.00",
+        "请查看本次核对结果：70.00 和 5.00。",
+    ] {
+        let msg = installments_summary_message(&out, summary);
+        assert_eq!(
+            score(Some(&msg), false, &out, Question::Installments, &requests),
+            Err("missing_balance_summary"),
+            "invalid summary must be rejected: {summary}"
+        );
+    }
+}
+
+#[test]
+fn m5p3d2_947_installments_summary_rejects_swapped_field_values() {
+    let env = TestEnv::new("m5p3d2-947-swapped");
+    let (out, requests) = write_valid_installments_report_fixture(&env);
+    for summary in [
+        "请查看本次核对结果（CNY 未收齐 5.00，未分配回款 70.00）。",
+        "未收齐 5，未分配 70",
+        "未分配回款 70.00，未收齐 5.00",
+        "无法匹配流水 70 元，未收齐客户乙 5 元。",
+        "差异 5.00 元；未匹配回款 70.00 元。",
+    ] {
+        let msg = installments_summary_message(&out, summary);
+        assert_eq!(
+            score(Some(&msg), false, &out, Question::Installments, &requests),
+            Err("missing_balance_summary"),
+            "swapped field summary must be rejected: {summary}"
+        );
+    }
 }
 
 // Running this test can incur a charge. Neither normal tests nor the default

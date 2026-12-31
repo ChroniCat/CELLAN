@@ -279,6 +279,171 @@ fn h3_portable_chart_validates_and_compares_title_ref_and_extra_refs() {
     assert!(!PortableChart::from_chart(&ch4).valid());
 }
 
+fn read_zip_utf8(path: &std::path::Path, entry: &str) -> String {
+    use std::io::Read;
+    let f = std::fs::File::open(path).expect("open xlsx");
+    let mut zip = zip::ZipArchive::new(f).expect("read zip");
+    let mut file = zip
+        .by_name(entry)
+        .unwrap_or_else(|e| panic!("missing zip entry {entry}: {e}"));
+    let mut s = String::new();
+    file.read_to_string(&mut s).expect("utf8");
+    s
+}
+
+fn write_real_chartex_roundtrip_xlsx(path: &std::path::Path) {
+    let mut wb = Workbook::new_blank();
+    {
+        let sh = wb.sheet_mut(0);
+        sh.set(0, 0, val_cell(Value::text("OldTitle")));
+        sh.set(1, 0, val_cell(Value::text("NewTitle")));
+        sh.set(0, 1, val_cell(Value::Number(10.0)));
+        sh.set(1, 1, val_cell(Value::Number(20.0)));
+        sh.set(2, 1, val_cell(Value::Number(25.0)));
+        sh.set(0, 2, val_cell(Value::Number(30.0)));
+        sh.set(1, 2, val_cell(Value::Number(40.0)));
+        sh.set(2, 2, val_cell(Value::Number(50.0)));
+        sh.set(0, 3, val_cell(Value::text("OldXAxis")));
+        sh.set(1, 3, val_cell(Value::text("NewXAxis")));
+        sh.set(0, 4, val_cell(Value::text("OldYAxis")));
+        sh.set(1, 4, val_cell(Value::text("NewYAxis")));
+        sh.set(0, 5, val_cell(Value::text("Cat1")));
+        sh.set(1, 5, val_cell(Value::text("Cat2")));
+        sh.set(2, 5, val_cell(Value::text("Cat3")));
+    }
+    sheetcore::xlsx::save_atomic(path, &wb).unwrap();
+
+    let drawing_xml = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<xdr:wsDr xmlns:xdr="http://schemas.openxmlformats.org/drawingml/2006/spreadsheetDrawing"
+          xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main"
+          xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"
+          xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006"
+          xmlns:cx="http://schemas.microsoft.com/office/drawing/2014/chartex">
+  <mc:AlternateContent>
+    <mc:Choice Requires="cx1" xmlns:cx1="http://schemas.microsoft.com/office/drawing/2015/9/8/chartex">
+      <xdr:twoCellAnchor>
+        <xdr:from><xdr:col>6</xdr:col><xdr:colOff>0</xdr:colOff><xdr:row>1</xdr:row><xdr:rowOff>0</xdr:rowOff></xdr:from>
+        <xdr:to><xdr:col>12</xdr:col><xdr:colOff>0</xdr:colOff><xdr:row>12</xdr:row><xdr:rowOff>0</xdr:rowOff></xdr:to>
+        <xdr:graphicFrame macro="">
+          <xdr:nvGraphicFramePr><xdr:cNvPr id="2" name="Waterfall 1"/><xdr:cNvGraphicFramePr/></xdr:nvGraphicFramePr>
+          <xdr:xfrm><a:off x="0" y="0"/><a:ext cx="0" cy="0"/></xdr:xfrm>
+          <a:graphic><a:graphicData uri="http://schemas.microsoft.com/office/drawing/2014/chartex"><cx:chart r:id="rId1"/></a:graphicData></a:graphic>
+        </xdr:graphicFrame>
+        <xdr:clientData/>
+      </xdr:twoCellAnchor>
+    </mc:Choice>
+    <mc:Fallback>
+      <xdr:twoCellAnchor>
+        <xdr:from><xdr:col>6</xdr:col><xdr:colOff>0</xdr:colOff><xdr:row>1</xdr:row><xdr:rowOff>0</xdr:rowOff></xdr:from>
+        <xdr:to><xdr:col>12</xdr:col><xdr:colOff>0</xdr:colOff><xdr:row>12</xdr:row><xdr:rowOff>0</xdr:rowOff></xdr:to>
+        <xdr:sp><xdr:nvSpPr><xdr:cNvPr id="3" name="Fallback1"/><xdr:cNvSpPr/></xdr:nvSpPr><xdr:spPr/></xdr:sp>
+        <xdr:clientData/>
+      </xdr:twoCellAnchor>
+    </mc:Fallback>
+  </mc:AlternateContent>
+  <mc:AlternateContent>
+    <mc:Choice Requires="cx1" xmlns:cx1="http://schemas.microsoft.com/office/drawing/2015/9/8/chartex">
+      <xdr:twoCellAnchor>
+        <xdr:from><xdr:col>13</xdr:col><xdr:colOff>0</xdr:colOff><xdr:row>1</xdr:row><xdr:rowOff>0</xdr:rowOff></xdr:from>
+        <xdr:to><xdr:col>19</xdr:col><xdr:colOff>0</xdr:colOff><xdr:row>12</xdr:row><xdr:rowOff>0</xdr:rowOff></xdr:to>
+        <xdr:graphicFrame macro="">
+          <xdr:nvGraphicFramePr><xdr:cNvPr id="4" name="RegionMap 1"/><xdr:cNvGraphicFramePr/></xdr:nvGraphicFramePr>
+          <xdr:xfrm><a:off x="0" y="0"/><a:ext cx="0" cy="0"/></xdr:xfrm>
+          <a:graphic><a:graphicData uri="http://schemas.microsoft.com/office/drawing/2014/chartex"><cx:chart r:id="rId2"/></a:graphicData></a:graphic>
+        </xdr:graphicFrame>
+        <xdr:clientData/>
+      </xdr:twoCellAnchor>
+    </mc:Choice>
+    <mc:Fallback>
+      <xdr:twoCellAnchor>
+        <xdr:from><xdr:col>13</xdr:col><xdr:colOff>0</xdr:colOff><xdr:row>1</xdr:row><xdr:rowOff>0</xdr:rowOff></xdr:from>
+        <xdr:to><xdr:col>19</xdr:col><xdr:colOff>0</xdr:colOff><xdr:row>12</xdr:row><xdr:rowOff>0</xdr:rowOff></xdr:to>
+        <xdr:sp><xdr:nvSpPr><xdr:cNvPr id="5" name="Fallback2"/><xdr:cNvSpPr/></xdr:nvSpPr><xdr:spPr/></xdr:sp>
+        <xdr:clientData/>
+      </xdr:twoCellAnchor>
+    </mc:Fallback>
+  </mc:AlternateContent>
+</xdr:wsDr>"#;
+
+    let chartex_waterfall = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<cx:chartSpace xmlns:cx="http://schemas.microsoft.com/office/drawing/2014/chartex">
+  <cx:chartData><cx:data id="0">
+    <cx:strDim type="cat"><cx:f>Sheet1!$F$1:$F$2</cx:f><cx:lvl ptCount="2"><cx:pt idx="0">Cat1</cx:pt><cx:pt idx="1">Cat2</cx:pt></cx:lvl></cx:strDim>
+    <cx:numDim type="val"><cx:f>Sheet1!$B$1:$B$2</cx:f><cx:lvl ptCount="2"><cx:pt idx="0">10</cx:pt><cx:pt idx="1">20</cx:pt></cx:lvl></cx:numDim>
+    <cx:numDim type="val"><cx:f>Sheet1!$C$1:$C$2</cx:f><cx:lvl ptCount="2"><cx:pt idx="0">30</cx:pt><cx:pt idx="1">40</cx:pt></cx:lvl></cx:numDim>
+  </cx:data></cx:chartData>
+  <cx:chart>
+    <cx:title><cx:tx><cx:txData><cx:f>Sheet1!$A$1</cx:f><cx:v>OldTitle</cx:v></cx:txData></cx:tx></cx:title>
+    <cx:plotArea>
+      <cx:plotAreaRegion><cx:series layoutId="waterfall"><cx:dataId val="0"/></cx:series></cx:plotAreaRegion>
+      <cx:axis id="0"><cx:title><cx:tx><cx:txData><cx:f>Sheet1!$D$1</cx:f><cx:v>OldXAxis</cx:v></cx:txData></cx:tx></cx:title></cx:axis>
+      <cx:axis id="1"><cx:title><cx:tx><cx:txData><cx:f>Sheet1!$E$1</cx:f><cx:v>OldYAxis</cx:v></cx:txData></cx:tx></cx:title></cx:axis>
+    </cx:plotArea>
+  </cx:chart>
+</cx:chartSpace>"#;
+
+    let chartex_unknown = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<cx:chartSpace xmlns:cx="http://schemas.microsoft.com/office/drawing/2014/chartex">
+  <cx:chartData><cx:data id="0">
+    <cx:strDim type="cat"><cx:f>Sheet1!$F$1:$F$2</cx:f><cx:lvl ptCount="2"><cx:pt idx="0">Cat1</cx:pt><cx:pt idx="1">Cat2</cx:pt></cx:lvl></cx:strDim>
+    <cx:numDim type="val"><cx:f>Sheet1!$C$1:$C$2</cx:f><cx:lvl ptCount="2"><cx:pt idx="0">30</cx:pt><cx:pt idx="1">40</cx:pt></cx:lvl></cx:numDim>
+  </cx:data></cx:chartData>
+  <cx:chart>
+    <cx:title><cx:tx><cx:txData><cx:f>Sheet1!$A$1</cx:f><cx:v>OldTitle</cx:v></cx:txData></cx:tx></cx:title>
+    <cx:plotArea><cx:plotAreaRegion><cx:series layoutId="regionMap"><cx:dataId val="0"/></cx:series></cx:plotAreaRegion></cx:plotArea>
+  </cx:chart>
+</cx:chartSpace>"#;
+
+    let drawing_rels = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+  <Relationship Id="rId1" Type="http://schemas.microsoft.com/office/2014/relationships/chartEx" Target="../charts/chartEx1.xml"/>
+  <Relationship Id="rId2" Type="http://schemas.microsoft.com/office/2014/relationships/chartEx" Target="../charts/chartEx2.xml"/>
+</Relationships>"#;
+    let sheet_rels = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+  <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/drawing" Target="../drawings/drawing1.xml"/>
+</Relationships>"#;
+    let sheet_xml = read_zip_utf8(path, "xl/worksheets/sheet1.xml")
+        .replace("</worksheet>", r#"<drawing r:id="rId1"/></worksheet>"#);
+    let ct_xml = read_zip_utf8(path, "[Content_Types].xml").replace(
+        "</Types>",
+        concat!(
+            r#"<Override PartName="/xl/drawings/drawing1.xml" ContentType="application/vnd.openxmlformats-officedocument.drawing+xml"/>"#,
+            r#"<Override PartName="/xl/charts/chartEx1.xml" ContentType="application/vnd.ms-office.chartex+xml"/>"#,
+            r#"<Override PartName="/xl/charts/chartEx2.xml" ContentType="application/vnd.ms-office.chartex+xml"/>"#,
+            "</Types>",
+        ),
+    );
+    sheetcore::patch::append_entries(
+        path,
+        &[
+            ("xl/worksheets/sheet1.xml".into(), sheet_xml.into_bytes()),
+            ("xl/worksheets/_rels/sheet1.xml.rels".into(), sheet_rels.as_bytes().to_vec()),
+            ("xl/drawings/drawing1.xml".into(), drawing_xml.as_bytes().to_vec()),
+            ("xl/drawings/_rels/drawing1.xml.rels".into(), drawing_rels.as_bytes().to_vec()),
+            ("xl/charts/chartEx1.xml".into(), chartex_waterfall.as_bytes().to_vec()),
+            ("xl/charts/chartEx2.xml".into(), chartex_unknown.as_bytes().to_vec()),
+            ("[Content_Types].xml".into(), ct_xml.into_bytes()),
+        ],
+    )
+    .unwrap();
+}
+
+fn chartex_formula_texts(xml: &str) -> Vec<String> {
+    let doc = roxmltree::Document::parse(xml).expect("valid chartEx XML");
+    doc.descendants()
+        .filter(|n| n.is_element() && n.tag_name().name() == "f")
+        .map(|n| {
+            n.children()
+                .filter(|c| c.is_text())
+                .filter_map(|c| c.text())
+                .collect::<String>()
+                .trim()
+                .to_owned()
+        })
+        .collect()
+}
+
 #[test]
 fn h3_canvas_chart_diff_synthesizes_ref_fixes_on_persisted_chartex_and_unknown_and_roundtrips_xlsx()
 {
@@ -361,6 +526,139 @@ fn h3_canvas_chart_diff_synthesizes_ref_fixes_on_persisted_chartex_and_unknown_a
             .contains(&("Sheet1!$A$2".into(), "Sheet1!$A$1".into())),
         "undo must synthesize reverse ref_fix: {:?}",
         undone.ref_fixes
+    );
+
+    // Real XLSX roundtrip with genuine ChartEx XML parts (both known Waterfall & Unknown RegionMap).
+    let dir = tempfile::tempdir().unwrap();
+    let seed = dir.path().join("h3_chartex_seed.xlsx");
+    write_real_chartex_roundtrip_xlsx(&seed);
+
+    let mut real_wb = sheetcore::xlsx::load(&seed).unwrap();
+    assert_eq!(real_wb.sheets[0].charts.len(), 2);
+    let before_charts = real_wb.sheets[0].charts.to_vec();
+    assert!(before_charts[0].is_chartex && before_charts[0].kind == ChartKind::Waterfall);
+    assert!(before_charts[1].is_chartex && before_charts[1].kind == ChartKind::Unknown);
+
+    let mut after_charts = before_charts.clone();
+    after_charts[0].title_ref = "Sheet1!$A$2".into();
+    after_charts[0].x_axis.title_ref = "Sheet1!$D$2".into();
+    after_charts[0].y_axis.title_ref = "Sheet1!$E$2".into();
+    after_charts[0].series[0].cat_ref = "Sheet1!$F$2:$F$3".into();
+    after_charts[0].series[0].val_ref = "Sheet1!$B$2:$B$3".into();
+    after_charts[0].extra_refs = vec!["Sheet1!$C$2:$C$3".into()];
+    after_charts[1].extra_refs = vec![
+        "Sheet1!$F$2:$F$3".into(),
+        "Sheet1!$C$2:$C$3".into(),
+        "Sheet1!$A$2".into(),
+    ];
+
+    let real_diff = CanvasChartDiff::from_slices(&before_charts, &after_charts, &[], &[])
+        .expect("real chartEx diff");
+    assert!(real_diff.wire_valid());
+
+    // Forward -> Save -> Verify real <cx:f> XML + Reopen!
+    real_diff.apply_committed(&mut real_wb, 0, true);
+    let fwd_path = dir.path().join("h3_chartex_fwd.xlsx");
+    sheetcore::xlsx::save_atomic(&fwd_path, &real_wb).unwrap();
+    assert_eq!(
+        chartex_formula_texts(&read_zip_utf8(&fwd_path, "xl/charts/chartEx1.xml")),
+        vec![
+            "Sheet1!$F$2:$F$3",
+            "Sheet1!$B$2:$B$3",
+            "Sheet1!$C$2:$C$3",
+            "Sheet1!$A$2",
+            "Sheet1!$D$2",
+            "Sheet1!$E$2",
+        ]
+    );
+    assert_eq!(
+        chartex_formula_texts(&read_zip_utf8(&fwd_path, "xl/charts/chartEx2.xml")),
+        vec!["Sheet1!$F$2:$F$3", "Sheet1!$C$2:$C$3", "Sheet1!$A$2"]
+    );
+    let mut reopened_fwd = sheetcore::xlsx::load(&fwd_path).unwrap();
+    assert_eq!(reopened_fwd.sheets[0].charts[0].title_ref, "Sheet1!$A$2");
+    assert_eq!(reopened_fwd.sheets[0].charts[0].x_axis.title_ref, "Sheet1!$D$2");
+    assert_eq!(reopened_fwd.sheets[0].charts[0].y_axis.title_ref, "Sheet1!$E$2");
+    assert_eq!(reopened_fwd.sheets[0].charts[0].series[0].cat_ref, "Sheet1!$F$2:$F$3");
+    assert_eq!(reopened_fwd.sheets[0].charts[0].series[0].val_ref, "Sheet1!$B$2:$B$3");
+    assert_eq!(reopened_fwd.sheets[0].charts[0].extra_refs, vec!["Sheet1!$C$2:$C$3".to_string()]);
+    assert_eq!(
+        reopened_fwd.sheets[0].charts[1].extra_refs,
+        vec![
+            "Sheet1!$F$2:$F$3".to_string(),
+            "Sheet1!$C$2:$C$3".to_string(),
+            "Sheet1!$A$2".to_string(),
+        ]
+    );
+
+    // Undo ON reopened_fwd -> Save -> Verify real <cx:f> XML reverts + Reopen!
+    real_diff.apply_committed(&mut reopened_fwd, 0, false);
+    let undo_path = dir.path().join("h3_chartex_undo.xlsx");
+    sheetcore::xlsx::save_atomic(&undo_path, &reopened_fwd).unwrap();
+    assert_eq!(
+        chartex_formula_texts(&read_zip_utf8(&undo_path, "xl/charts/chartEx1.xml")),
+        vec![
+            "Sheet1!$F$1:$F$2",
+            "Sheet1!$B$1:$B$2",
+            "Sheet1!$C$1:$C$2",
+            "Sheet1!$A$1",
+            "Sheet1!$D$1",
+            "Sheet1!$E$1",
+        ]
+    );
+    assert_eq!(
+        chartex_formula_texts(&read_zip_utf8(&undo_path, "xl/charts/chartEx2.xml")),
+        vec!["Sheet1!$F$1:$F$2", "Sheet1!$C$1:$C$2", "Sheet1!$A$1"]
+    );
+    let mut reopened_undo = sheetcore::xlsx::load(&undo_path).unwrap();
+    assert_eq!(reopened_undo.sheets[0].charts[0].title_ref, "Sheet1!$A$1");
+    assert_eq!(reopened_undo.sheets[0].charts[0].x_axis.title_ref, "Sheet1!$D$1");
+    assert_eq!(reopened_undo.sheets[0].charts[0].y_axis.title_ref, "Sheet1!$E$1");
+    assert_eq!(reopened_undo.sheets[0].charts[0].series[0].cat_ref, "Sheet1!$F$1:$F$2");
+    assert_eq!(reopened_undo.sheets[0].charts[0].series[0].val_ref, "Sheet1!$B$1:$B$2");
+    assert_eq!(reopened_undo.sheets[0].charts[0].extra_refs, vec!["Sheet1!$C$1:$C$2".to_string()]);
+    assert_eq!(
+        reopened_undo.sheets[0].charts[1].extra_refs,
+        vec![
+            "Sheet1!$F$1:$F$2".to_string(),
+            "Sheet1!$C$1:$C$2".to_string(),
+            "Sheet1!$A$1".to_string(),
+        ]
+    );
+
+    // Redo ON reopened_undo -> Save -> Verify real <cx:f> XML re-applies + Reopen!
+    real_diff.apply_committed(&mut reopened_undo, 0, true);
+    let redo_path = dir.path().join("h3_chartex_redo.xlsx");
+    sheetcore::xlsx::save_atomic(&redo_path, &reopened_undo).unwrap();
+    assert_eq!(
+        chartex_formula_texts(&read_zip_utf8(&redo_path, "xl/charts/chartEx1.xml")),
+        vec![
+            "Sheet1!$F$2:$F$3",
+            "Sheet1!$B$2:$B$3",
+            "Sheet1!$C$2:$C$3",
+            "Sheet1!$A$2",
+            "Sheet1!$D$2",
+            "Sheet1!$E$2",
+        ]
+    );
+    assert_eq!(
+        chartex_formula_texts(&read_zip_utf8(&redo_path, "xl/charts/chartEx2.xml")),
+        vec!["Sheet1!$F$2:$F$3", "Sheet1!$C$2:$C$3", "Sheet1!$A$2"]
+    );
+    let reopened_redo = sheetcore::xlsx::load(&redo_path).unwrap();
+    assert_eq!(reopened_redo.sheets[0].charts[0].title_ref, "Sheet1!$A$2");
+    assert_eq!(reopened_redo.sheets[0].charts[0].x_axis.title_ref, "Sheet1!$D$2");
+    assert_eq!(reopened_redo.sheets[0].charts[0].y_axis.title_ref, "Sheet1!$E$2");
+    assert_eq!(reopened_redo.sheets[0].charts[0].series[0].cat_ref, "Sheet1!$F$2:$F$3");
+    assert_eq!(reopened_redo.sheets[0].charts[0].series[0].val_ref, "Sheet1!$B$2:$B$3");
+    assert_eq!(reopened_redo.sheets[0].charts[0].extra_refs, vec!["Sheet1!$C$2:$C$3".to_string()]);
+    assert_eq!(
+        reopened_redo.sheets[0].charts[1].extra_refs,
+        vec![
+            "Sheet1!$F$2:$F$3".to_string(),
+            "Sheet1!$C$2:$C$3".to_string(),
+            "Sheet1!$A$2".to_string(),
+        ]
     );
 }
 

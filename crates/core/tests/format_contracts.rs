@@ -150,6 +150,32 @@ fn tiny_png() -> Vec<u8> {
     out
 }
 
+fn tiny_png_red() -> Vec<u8> {
+    vec![
+        0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, 0x49, 0x48, 0x44, 0x52,
+        0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x06, 0x00, 0x00, 0x00, 0x1F, 0x15, 0xC4,
+        0x89, 0x00, 0x00, 0x00, 0x01, 0x73, 0x52, 0x47, 0x42, 0x00, 0xAE, 0xCE, 0x1C, 0xE9, 0x00, 0x00,
+        0x00, 0x04, 0x67, 0x41, 0x4D, 0x41, 0x00, 0x00, 0xB1, 0x8F, 0x0B, 0xFC, 0x61, 0x05, 0x00, 0x00,
+        0x00, 0x09, 0x70, 0x48, 0x59, 0x73, 0x00, 0x00, 0x0E, 0xC3, 0x00, 0x00, 0x0E, 0xC3, 0x01, 0xC7,
+        0x6F, 0xA8, 0x64, 0x00, 0x00, 0x00, 0x0D, 0x49, 0x44, 0x41, 0x54, 0x18, 0x57, 0x63, 0xF8, 0xCF,
+        0xC0, 0xF0, 0x1F, 0x00, 0x05, 0x00, 0x01, 0xFF, 0xA6, 0x5C, 0x9B, 0x5D, 0x00, 0x00, 0x00, 0x00,
+        0x49, 0x45, 0x4E, 0x44, 0xAE, 0x42, 0x60, 0x82,
+    ]
+}
+
+fn tiny_png_blue() -> Vec<u8> {
+    vec![
+        0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, 0x49, 0x48, 0x44, 0x52,
+        0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x06, 0x00, 0x00, 0x00, 0x1F, 0x15, 0xC4,
+        0x89, 0x00, 0x00, 0x00, 0x01, 0x73, 0x52, 0x47, 0x42, 0x00, 0xAE, 0xCE, 0x1C, 0xE9, 0x00, 0x00,
+        0x00, 0x04, 0x67, 0x41, 0x4D, 0x41, 0x00, 0x00, 0xB1, 0x8F, 0x0B, 0xFC, 0x61, 0x05, 0x00, 0x00,
+        0x00, 0x09, 0x70, 0x48, 0x59, 0x73, 0x00, 0x00, 0x0E, 0xC3, 0x00, 0x00, 0x0E, 0xC3, 0x01, 0xC7,
+        0x6F, 0xA8, 0x64, 0x00, 0x00, 0x00, 0x0D, 0x49, 0x44, 0x41, 0x54, 0x18, 0x57, 0x63, 0x60, 0x60,
+        0xF8, 0xFF, 0x1F, 0x00, 0x03, 0x02, 0x01, 0xFF, 0xC9, 0xB2, 0xAD, 0xEE, 0x00, 0x00, 0x00, 0x00,
+        0x49, 0x45, 0x4E, 0x44, 0xAE, 0x42, 0x60, 0x82,
+    ]
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum SemanticCompareMode {
     /// Full in-memory semantic equivalence (strict `-0.0` bits, all OOXML + BIFF metadata).
@@ -311,6 +337,91 @@ fn normalize_size_against_default(size: f32, default_size: f32) -> i32 {
 }
 
 impl SemanticStyle {
+    /// Capture workbook default style (style 0 + implicit OOXML xf[0] display font/size)
+    /// explicitly without erasing its own font/size via self-normalization.
+    fn from_default(wb: &Workbook, mode: SemanticCompareMode) -> Self {
+        let raw = wb.styles.get(0);
+        let disp = wb.styles.for_display(0);
+        let eff_font_raw = if !raw.font.is_empty() {
+            raw.font.as_str()
+        } else {
+            disp.font.as_str()
+        };
+        let norm_font = sheetcore::style::normalize_font(eff_font_raw);
+        let font = match mode {
+            SemanticCompareMode::StrictMemory => norm_font,
+            SemanticCompareMode::StrictOoxml => {
+                if norm_font.is_empty() {
+                    "Calibri".to_string()
+                } else {
+                    norm_font
+                }
+            }
+            SemanticCompareMode::Biff8Common => {
+                if norm_font.is_empty()
+                    || norm_font == "宋体"
+                    || norm_font.eq_ignore_ascii_case("Calibri")
+                {
+                    String::new()
+                } else {
+                    norm_font
+                }
+            }
+        };
+        let eff_size = if raw.size > 0.0 && (raw.size - 11.0).abs() > 1e-4 {
+            raw.size
+        } else if disp.size > 0.0 {
+            disp.size
+        } else if raw.size > 0.0 {
+            raw.size
+        } else {
+            11.0
+        };
+        let include_ooxml_ext = mode != SemanticCompareMode::Biff8Common;
+        let valign = if raw.valign == 3 { 0 } else { raw.valign };
+        let pattern = if include_ooxml_ext {
+            wb.styles.pattern_of(0).cloned().filter(|p| {
+                !(p.kind == "solid"
+                    && p.fg == raw.fill
+                    && p.bg.is_none()
+                    && p.fg_theme.is_none()
+                    && p.bg_theme.is_none()
+                    && p.fg_indexed.is_none()
+                    && p.bg_indexed.is_none())
+            })
+        } else {
+            None
+        };
+        Self {
+            bold: raw.bold,
+            italic: raw.italic,
+            underline: raw.underline,
+            double_underline: raw.double_underline,
+            accounting_underline: raw.accounting_underline,
+            vertical_text: raw.vertical_text,
+            strikethrough: raw.strikethrough,
+            vert_align: raw.vert_align,
+            rotation: if raw.vertical_text { 0 } else { raw.rotation },
+            font,
+            size_hundredths: (eff_size * 100.0).round() as i32,
+            color: raw.color,
+            fill: raw.fill,
+            halign: raw.halign,
+            valign,
+            wrap: raw.wrap,
+            shrink_to_fit: raw.shrink_to_fit,
+            indent: raw.indent,
+            hidden: raw.hidden,
+            locked: raw.locked,
+            format: normalize_num_format(&raw.format),
+            border: raw.border,
+            diagonal: raw.diagonal.clone(),
+            theme: include_ooxml_ext.then(|| wb.styles.theme_of(0)),
+            pattern,
+            quote: include_ooxml_ext && wb.styles.quote_of(0),
+        }
+    }
+
     fn from_id(wb: &Workbook, id: u16, mode: SemanticCompareMode) -> Self {
         let base = wb.styles.get(0);
         let base_font_empty = base.font.is_empty();
@@ -562,16 +673,35 @@ impl SemanticChart {
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct SemanticPicture {
     rect: (u32, u32, u32, u32),
+    off: [i64; 4],
+    placement: sheetcore::pic::PicturePlacement,
+    part: String,
+    media_sha256: Option<[u8; 32]>,
+    media_len: Option<usize>,
     ext: String,
     name: String,
+    rot_deg_millideg: i32,
+    flip_h: bool,
+    flip_v: bool,
+    crop_permyriad: [i32; 4],
 }
 
 impl SemanticPicture {
-    fn from_pic(p: &Picture) -> Self {
+    fn from_pic(wb: &Workbook, p: &Picture) -> Self {
+        let media = wb.read_picture_bytes(p);
         Self {
             rect: p.rect,
+            off: p.off,
+            placement: p.placement,
+            part: p.part.clone(),
+            media_sha256: media.as_deref().map(sha256_bytes),
+            media_len: media.as_ref().map(Vec::len),
             ext: p.ext.to_ascii_lowercase(),
             name: p.name.clone(),
+            rot_deg_millideg: (p.rot_deg * 1000.0).round() as i32,
+            flip_h: p.flip_h,
+            flip_v: p.flip_v,
+            crop_permyriad: p.crop.map(|v| (v * 10000.0).round() as i32),
         }
     }
 }
@@ -643,6 +773,8 @@ struct SemanticSheet {
     hidden_rows: Vec<(u32, u32)>,
     hidden_rows_user: Vec<(u32, u32)>,
     effective_hidden_rows: BTreeSet<u32>,
+    default_row_height: f32,
+    default_col_width: f32,
     custom_row_heights: BTreeMap<u32, f32>,
     custom_col_widths: BTreeMap<u32, f32>,
     notes: BTreeMap<(u32, u32), Note>,
@@ -665,6 +797,7 @@ struct SemanticSheet {
 
 #[derive(Clone, Debug, PartialEq)]
 struct SemanticWorkbook {
+    default_style: SemanticStyle,
     date_system: DateSystem,
     calc_manual: bool,
     precision_as_displayed: bool,
@@ -682,6 +815,7 @@ impl SemanticWorkbook {
     fn capture(wb: &Workbook, mode: SemanticCompareMode) -> Self {
         let normalize_neg_zero = mode == SemanticCompareMode::StrictOoxml;
         let is_ooxml_or_mem = mode != SemanticCompareMode::Biff8Common;
+        let default_style_explicit = SemanticStyle::from_default(wb, mode);
         let default_style = SemanticStyle::from_id(wb, 0, mode);
 
         let sheets = wb
@@ -819,11 +953,17 @@ impl SemanticWorkbook {
                 charts.sort_by(|a, b| (a.anchor, &a.title).cmp(&(b.anchor, &b.title)));
 
                 let mut pictures: Vec<SemanticPicture> = if is_ooxml_or_mem {
-                    sh.pictures.iter().map(SemanticPicture::from_pic).collect()
+                    sh.pictures
+                        .iter()
+                        .map(|p| SemanticPicture::from_pic(wb, p))
+                        .collect()
                 } else {
                     Vec::new()
                 };
-                pictures.sort_by(|a, b| (a.rect, &a.name).cmp(&(b.rect, &b.name)));
+                pictures.sort_by(|a, b| {
+                    (a.rect, a.off, &a.name, &a.part, a.media_sha256)
+                        .cmp(&(b.rect, b.off, &b.name, &b.part, b.media_sha256))
+                });
 
                 let mut dv = sh.dv.clone();
                 // MS-XLSX stores cross-sheet data validations in `<extLst><x14:dataValidations>`
@@ -856,6 +996,8 @@ impl SemanticWorkbook {
                         Vec::new()
                     },
                     effective_hidden_rows,
+                    default_row_height: sh.rows.default_size(),
+                    default_col_width: sh.cols.default_size(),
                     custom_row_heights,
                     custom_col_widths,
                     notes,
@@ -966,6 +1108,7 @@ impl SemanticWorkbook {
         pivots.sort_by(|a, b| (a.target_sheet, a.anchor, &a.name).cmp(&(b.target_sheet, b.anchor, &b.name)));
 
         Self {
+            default_style: default_style_explicit,
             date_system: wb.date_system,
             calc_manual: wb.calc_manual,
             precision_as_displayed: wb.precision_as_displayed,
@@ -1005,6 +1148,7 @@ impl SemanticWorkbook {
                 }
             };
         }
+        cmp_wb!(default_style);
         cmp_wb!(date_system);
         cmp_wb!(calc_manual);
         cmp_wb!(precision_as_displayed);
@@ -1072,6 +1216,19 @@ impl SemanticWorkbook {
             cmp_sh!(sparklines);
             cmp_sh!(charts);
             cmp_sh!(pictures);
+
+            if (a.default_row_height - b.default_row_height).abs() > axis_tol {
+                diffs.push(format!(
+                    "{pfx}.default_row_height: expected {}, actual {} (tol={axis_tol})",
+                    a.default_row_height, b.default_row_height
+                ));
+            }
+            if (a.default_col_width - b.default_col_width).abs() > axis_tol {
+                diffs.push(format!(
+                    "{pfx}.default_col_width: expected {}, actual {} (tol={axis_tol})",
+                    a.default_col_width, b.default_col_width
+                ));
+            }
 
             for (label, ma, mb) in [
                 ("custom_row_heights", &a.custom_row_heights, &b.custom_row_heights),
@@ -2377,15 +2534,27 @@ fn cat2_xlsx_pivot_threads_sparklines_charts_pictures_cell_images_cf_s0_s1_s2_s3
         });
         sh.cf_dirty = true;
 
-        // Floating Picture
-        let png = tiny_png();
+        // Floating Pictures: two distinct same-size same-format PNGs with non-zero EMU offsets
+        let png_a = tiny_png_red();
+        let png_b = tiny_png_blue();
+        assert_eq!(png_a.len(), png_b.len());
+        assert_ne!(png_a, png_b);
         sh.pictures.push(Picture {
             rect: (1, 6, 5, 9),
-            off: [0; 4],
-            part: sheetcore::pic_write::memory_part(&png, "png"),
-            data: Some(Arc::new(png.clone())),
+            off: [19_050, 9_525, 28_575, 19_050],
+            part: sheetcore::pic_write::memory_part(&png_a, "png"),
+            data: Some(Arc::new(png_a.clone())),
             ext: "png".into(),
             name: "财务徽标".into(),
+            ..Default::default()
+        });
+        sh.pictures.push(Picture {
+            rect: (1, 10, 5, 13),
+            off: [9_525, 19_050, 38_100, 9_525],
+            part: sheetcore::pic_write::memory_part(&png_b, "png"),
+            data: Some(Arc::new(png_b.clone())),
+            ext: "png".into(),
+            name: "审计印章".into(),
             ..Default::default()
         });
         sh.pictures_dirty = true;
@@ -2466,7 +2635,7 @@ fn cat2_xlsx_pivot_threads_sparklines_charts_pictures_cell_images_cf_s0_s1_s2_s3
     assert!(!diag.has_fatal(), "seed load fatal: {}", diag.summary());
     assert_eq!(wb.pivots.len(), 1);
     assert_eq!(wb.sheets[0].charts.len(), 1);
-    assert_eq!(wb.sheets[0].pictures.len(), 1);
+    assert_eq!(wb.sheets[0].pictures.len(), 2);
     assert_eq!(wb.cell_images.len(), 1);
     assert_eq!(wb.sheets[0].sparklines.len(), 3);
     assert_eq!(wb.sheets[0].threads.len(), 1);
@@ -2474,6 +2643,26 @@ fn cat2_xlsx_pivot_threads_sparklines_charts_pictures_cell_images_cf_s0_s1_s2_s3
 
     let s0 = wb.clone();
     let s0_reopened = roundtrip_xlsx(&s0, dir.path(), "cat2_rich_s0");
+    assert_eq!(
+        s0_reopened.sheets[0].pictures[0].off,
+        [19_050, 9_525, 28_575, 19_050]
+    );
+    assert_eq!(
+        s0_reopened.sheets[0].pictures[1].off,
+        [9_525, 19_050, 38_100, 9_525]
+    );
+    assert_ne!(
+        s0_reopened.sheets[0].pictures[0].part,
+        s0_reopened.sheets[0].pictures[1].part
+    );
+    assert_eq!(
+        s0_reopened.read_picture_bytes(&s0_reopened.sheets[0].pictures[0]).as_deref(),
+        Some(tiny_png_red().as_slice())
+    );
+    assert_eq!(
+        s0_reopened.read_picture_bytes(&s0_reopened.sheets[0].pictures[1]).as_deref(),
+        Some(tiny_png_blue().as_slice())
+    );
     // Verify XML parts exist for pivot, chart, drawing, media, cellimages, threadedComments
     let s0_parts = zip_parts(&dir.path().join("cat2_rich_s0.xlsx"));
     assert!(s0_parts.keys().any(|k| k.starts_with("xl/pivotTables/")));
@@ -2515,6 +2704,9 @@ fn cat2_xlsx_pivot_threads_sparklines_charts_pictures_cell_images_cf_s0_s1_s2_s3
     assert_eq!(s1.pivots[0].spec.source, (0, 0, 5, 3));
     assert!(s1.sheets[0].threads.contains_key(&CellRef::new(2, 0)));
     assert_eq!(s1.sheets[0].pictures[0].rect.0, 2);
+    assert_eq!(s1.sheets[0].pictures[1].rect.0, 2);
+    assert_eq!(s1.sheets[0].pictures[0].off, [19_050, 9_525, 28_575, 19_050]);
+    assert_eq!(s1.sheets[0].pictures[1].off, [9_525, 19_050, 38_100, 9_525]);
     let s1_reopened = roundtrip_xlsx(&s1, dir.path(), "cat2_rich_s1");
 
     // S2: Undo ≡ S0
@@ -3913,4 +4105,211 @@ fn cat2_xlsx_imported_pivot_structural_location_sync_and_page_fields_s0_s1_s2_s3
         "external_pivots part must be deduplicated against sync_imported_pivot_locations"
     );
     assert_no_saving_leftovers(dir.path(), "cat2 imported pivot location sync");
+}
+
+#[test]
+fn m5p3d2_176_floating_picture_snapshot_detects_zeroed_offsets_and_swapped_bytes() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("two_pics.xlsx");
+
+    let png_a = tiny_png_red();
+    let png_b = tiny_png_blue();
+    assert_eq!(png_a.len(), png_b.len(), "two test PNGs must share identical byte length");
+    assert_ne!(png_a, png_b, "two test PNGs must have distinct bytes");
+
+    let mut wb = Workbook::new_blank();
+    wb.sheets[0].pictures.push(Picture {
+        rect: (1, 1, 4, 4),
+        off: [19_050, 9_525, 28_575, 19_050],
+        part: sheetcore::pic_write::memory_part(&png_a, "png"),
+        data: Some(Arc::new(png_a.clone())),
+        ext: "png".into(),
+        name: "LogoA".into(),
+        ..Default::default()
+    });
+    wb.sheets[0].pictures.push(Picture {
+        rect: (1, 5, 4, 8),
+        off: [9_525, 19_050, 38_100, 9_525],
+        part: sheetcore::pic_write::memory_part(&png_b, "png"),
+        data: Some(Arc::new(png_b.clone())),
+        ext: "png".into(),
+        name: "LogoB".into(),
+        ..Default::default()
+    });
+    wb.sheets[0].pictures_dirty = true;
+    xlsx::save_atomic(&path, &wb).unwrap();
+
+    let reopened = xlsx::load(&path).unwrap();
+    assert_workbook_semantic_eq(
+        &wb,
+        &reopened,
+        SemanticCompareMode::StrictOoxml,
+        "m5p3d2_176 clean two-pic roundtrip",
+    );
+
+    // Negative check 1: zeroing EMU anchor offsets must be reported as a semantic diff.
+    let mut zero_off = reopened.clone();
+    zero_off.sheets[0].pictures[0].off = [0; 4];
+    for mode in [SemanticCompareMode::StrictMemory, SemanticCompareMode::StrictOoxml] {
+        let diffs = SemanticWorkbook::capture(&reopened, mode)
+            .diff(&SemanticWorkbook::capture(&zero_off, mode), mode);
+        assert!(
+            !diffs.is_empty() && diffs.iter().any(|d| d.contains(".pictures")),
+            "zeroed picture offsets must produce a diff in {mode:?}: {diffs:?}"
+        );
+    }
+
+    // Negative check 2: swapping media bytes between two same-size same-format pictures on disk
+    // (keeping identical rect/ext/name/off/part names!) must be reported as a semantic diff!
+    let swapped_path = dir.path().join("two_pics_swapped.xlsx");
+    std::fs::copy(&path, &swapped_path).unwrap();
+    let part0 = reopened.sheets[0].pictures[0].part.clone();
+    let part1 = reopened.sheets[0].pictures[1].part.clone();
+    assert_ne!(part0, part1);
+    sheetcore::fixups::write_parts(
+        &swapped_path,
+        &[
+            (part0.clone(), png_b.clone()),
+            (part1.clone(), png_a.clone()),
+        ],
+    )
+    .unwrap();
+    let swapped_reopened = xlsx::load(&swapped_path).unwrap();
+    for mode in [SemanticCompareMode::StrictMemory, SemanticCompareMode::StrictOoxml] {
+        let diffs = SemanticWorkbook::capture(&reopened, mode)
+            .diff(&SemanticWorkbook::capture(&swapped_reopened, mode), mode);
+        assert!(
+            !diffs.is_empty() && diffs.iter().any(|d| d.contains(".pictures")),
+            "swapped media bytes between same-size PNGs must produce a diff in {mode:?}: {diffs:?}"
+        );
+    }
+
+    // Negative check 3: changing placement mode must be detected.
+    let mut changed_place = reopened.clone();
+    changed_place.sheets[0].pictures[0].placement = sheetcore::pic::PicturePlacement::OneCell {
+        width_emu: 952_500,
+        height_emu: 952_500,
+    };
+    let diffs = SemanticWorkbook::capture(&reopened, SemanticCompareMode::StrictOoxml)
+        .diff(&SemanticWorkbook::capture(&changed_place, SemanticCompareMode::StrictOoxml), SemanticCompareMode::StrictOoxml);
+    assert!(
+        !diffs.is_empty() && diffs.iter().any(|d| d.contains(".pictures")),
+        "picture placement mutation must produce a diff: {diffs:?}"
+    );
+}
+
+#[test]
+fn m5p3d2_178_implicit_default_style_and_sheet_defaults_mutations_detected() {
+    let dir = tempfile::tempdir().unwrap();
+    let base_path = dir.path().join("defaults_base.xlsx");
+
+    let mut wb = Workbook::new_blank();
+    wb.sheets[0].set(0, 0, txt_cell("Normal"));
+    xlsx::save_atomic(&base_path, &wb).unwrap();
+    let wb_base = xlsx::load(&base_path).unwrap();
+    assert_workbook_semantic_eq(
+        &wb,
+        &wb_base,
+        SemanticCompareMode::StrictOoxml,
+        "m5p3d2_178 clean default roundtrip",
+    );
+
+    // 1. Mutating workbook default font in xl/styles.xml (Calibri -> Arial) must be detected!
+    let font_path = dir.path().join("defaults_font_mut.xlsx");
+    std::fs::copy(&base_path, &font_path).unwrap();
+    let styles_xml = String::from_utf8(
+        sheetcore::fixups::read_part_file(&font_path, "xl/styles.xml").unwrap(),
+    )
+    .unwrap();
+    assert!(styles_xml.contains(r#"name val="Calibri""#), "{styles_xml}");
+    let styles_arial = styles_xml.replace(r#"name val="Calibri""#, r#"name val="Arial""#);
+    sheetcore::fixups::write_parts(&font_path, &[("xl/styles.xml".into(), styles_arial.into_bytes())])
+        .unwrap();
+    let wb_font = xlsx::load(&font_path).unwrap();
+    for mode in [SemanticCompareMode::StrictMemory, SemanticCompareMode::StrictOoxml] {
+        let diffs = SemanticWorkbook::capture(&wb_base, mode)
+            .diff(&SemanticWorkbook::capture(&wb_font, mode), mode);
+        assert!(
+            diffs.iter().any(|d| d.contains("wb.default_style")),
+            "mutating workbook default font must trigger wb.default_style diff in {mode:?}: {diffs:?}"
+        );
+    }
+
+    // 2. Mutating workbook default font size in xl/styles.xml (11 -> 14) must be detected!
+    let size_path = dir.path().join("defaults_size_mut.xlsx");
+    std::fs::copy(&base_path, &size_path).unwrap();
+    let styles_14 = styles_xml.replace(r#"sz val="11""#, r#"sz val="14""#);
+    sheetcore::fixups::write_parts(&size_path, &[("xl/styles.xml".into(), styles_14.into_bytes())])
+        .unwrap();
+    let wb_size = xlsx::load(&size_path).unwrap();
+    for mode in [
+        SemanticCompareMode::StrictMemory,
+        SemanticCompareMode::StrictOoxml,
+        SemanticCompareMode::Biff8Common,
+    ] {
+        let diffs = SemanticWorkbook::capture(&wb_base, mode)
+            .diff(&SemanticWorkbook::capture(&wb_size, mode), mode);
+        assert!(
+            diffs.iter().any(|d| d.contains("wb.default_style")),
+            "mutating workbook default font size must trigger wb.default_style diff in {mode:?}: {diffs:?}"
+        );
+    }
+
+    // 3. Mutating style 0 attributes (font/size/bold/color) in memory must be detected!
+    let mut wb_st0 = wb.clone();
+    let mut custom_styles = sheetcore::style::StyleTable::default();
+    custom_styles.intern(CellStyle {
+        font: "Georgia".into(),
+        size: 13.0,
+        bold: true,
+        color: [10, 20, 30],
+        ..CellStyle::default_dark()
+    });
+    wb_st0.styles = custom_styles;
+    for mode in [
+        SemanticCompareMode::StrictMemory,
+        SemanticCompareMode::StrictOoxml,
+        SemanticCompareMode::Biff8Common,
+    ] {
+        let diffs = SemanticWorkbook::capture(&wb, mode)
+            .diff(&SemanticWorkbook::capture(&wb_st0, mode), mode);
+        assert!(
+            diffs.iter().any(|d| d.contains("wb.default_style")),
+            "mutating style 0 attrs must trigger wb.default_style diff in {mode:?}: {diffs:?}"
+        );
+    }
+
+    // 4. Mutating per-sheet default row height must be detected (and valid custom default roundtrips cleanly)!
+    let mut wb_rh = wb.clone();
+    wb_rh.sheets[0].rows.set_default(28.0);
+    for mode in [
+        SemanticCompareMode::StrictMemory,
+        SemanticCompareMode::StrictOoxml,
+        SemanticCompareMode::Biff8Common,
+    ] {
+        let diffs = SemanticWorkbook::capture(&wb, mode)
+            .diff(&SemanticWorkbook::capture(&wb_rh, mode), mode);
+        assert!(
+            diffs.iter().any(|d| d.contains(".default_row_height")),
+            "mutating sheet default_row_height must produce diff in {mode:?}: {diffs:?}"
+        );
+    }
+    let _ = roundtrip_dual_format(&wb_rh, dir.path(), "m5p3d2_178_custom_def_rh");
+
+    // 5. Mutating per-sheet default col width must be detected (and valid custom default roundtrips cleanly)!
+    let mut wb_cw = wb.clone();
+    wb_cw.sheets[0].cols.set_default(104.0);
+    for mode in [
+        SemanticCompareMode::StrictMemory,
+        SemanticCompareMode::StrictOoxml,
+        SemanticCompareMode::Biff8Common,
+    ] {
+        let diffs = SemanticWorkbook::capture(&wb, mode)
+            .diff(&SemanticWorkbook::capture(&wb_cw, mode), mode);
+        assert!(
+            diffs.iter().any(|d| d.contains(".default_col_width")),
+            "mutating sheet default_col_width must produce diff in {mode:?}: {diffs:?}"
+        );
+    }
+    let _ = roundtrip_dual_format(&wb_cw, dir.path(), "m5p3d2_178_custom_def_cw");
 }

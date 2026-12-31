@@ -15198,7 +15198,7 @@ mod tests {
         let updated_cached = app.pivot_ui.source_expand_cache.get(&77).copied().unwrap();
         assert_eq!(updated_cached.4, 2, "源表新增 2 行后扩展缓存必须更新为 2");
 
-        // Hover over data cell (row 1, col 5) of pivot -> binary search must produce tooltip text
+        // Hover over data cell (row 1, col 5) of pivot -> verify negative controls first, then hover popup
         let (gx0, gy0, scale, _) = app.pivot_ui.last_grid_origin.expect("last_grid_origin");
         let (cols, rows) = app.view_axes();
         let data_r = app.wb.pivots[0].rect.0
@@ -15209,27 +15209,70 @@ mod tests {
             gx0 + (cols.pos(data_c) + cols.size(data_c) * 0.5) * scale,
             gy0 + (rows.pos(data_r) + rows.size(data_r) * 0.5) * scale,
         );
-        let out = run_hover(&mut app, Some(pt));
-        let mut texts = Vec::new();
-        fn gather(shapes: &[egui::epaint::ClippedShape], out: &mut Vec<String>) {
-            for s in shapes {
-                match &s.shape {
+        fn gather_texts(shapes: &[egui::epaint::ClippedShape]) -> Vec<String> {
+            fn walk(shape: &egui::Shape, out: &mut Vec<String>) {
+                match shape {
                     egui::Shape::Text(t) => out.push(t.galley.text().to_owned()),
                     egui::Shape::Vec(v) => {
                         for inner in v {
-                            if let egui::Shape::Text(t) = inner {
-                                out.push(t.galley.text().to_owned());
-                            }
+                            walk(inner, out);
                         }
                     }
                     _ => {}
                 }
             }
+            let mut out = Vec::new();
+            for s in shapes {
+                walk(&s.shape, &mut out);
+            }
+            out
         }
-        gather(&out.shapes, &mut texts);
+        let is_pivot_tooltip_text = |t: &str| {
+            t.contains("金额") && t.contains("100") && t.contains("行:") && t.contains("区域") && t.contains("R1")
+        };
+
+        // Negative control 1: no hover pointer -> tooltip popup text must be absent
+        let out_no_hover = run_hover(&mut app, None);
+        let texts_no_hover = gather_texts(&out_no_hover.shapes);
         assert!(
-            texts.iter().any(|t| t.contains("值：") || t.contains("R1")),
-            "二分命中透视数据格后必须展示悬停提示，实际文本：{texts:?}"
+            !texts_no_hover.iter().any(|t| is_pivot_tooltip_text(t) || t.contains("行: 区域")),
+            "未悬停时不应渲染透视悬停提示框：{texts_no_hover:?}"
+        );
+
+        // Negative control 2: hovering over data cell with show_tooltips=false -> tooltip popup must stay absent
+        app.wb.pivots[0].options.show_tooltips = false;
+        let _ = run_hover(&mut app, Some(pt));
+        let out_disabled = run_hover(&mut app, Some(pt));
+        let texts_disabled = gather_texts(&out_disabled.shapes);
+        assert!(
+            !texts_disabled.iter().any(|t| is_pivot_tooltip_text(t) || t.contains("行: 区域")),
+            "关闭 show_tooltips 时即使悬停数据格也不得渲染提示框：{texts_disabled:?}"
+        );
+
+        // Positive case: enable show_tooltips and hover until popup renders; assert newly added popup text
+        // contains field name, value 100, AND hierarchy path ("行: 区域: R1")
+        app.wb.pivots[0].options.show_tooltips = true;
+        let mut hover_texts = Vec::new();
+        let mut added_popup_texts = Vec::new();
+        for _ in 0..4 {
+            let out = run_hover(&mut app, Some(pt));
+            hover_texts = gather_texts(&out.shapes);
+            added_popup_texts = hover_texts
+                .iter()
+                .filter(|t| !texts_no_hover.contains(t) && !texts_disabled.contains(t))
+                .cloned()
+                .collect();
+            if added_popup_texts.iter().any(|t| is_pivot_tooltip_text(t)) {
+                break;
+            }
+        }
+        assert!(
+            added_popup_texts.iter().any(|t| is_pivot_tooltip_text(t)),
+            "悬停透视数据格后新增提示框文本必须同时包含字段名「金额」、数值「100」与层级路径「行: 区域: R1」，新增文本：{added_popup_texts:?}，全部文本：{hover_texts:?}"
+        );
+        assert!(
+            ctx.memory(|m| m.area_rect(egui::Id::new(("pivot_cell_tooltip", 77u64)))).is_some(),
+            "透视悬停提示 Area 必须实际完成渲染"
         );
     }
 

@@ -398,6 +398,42 @@ fn audit_3_10_and_3_11_cross_sheet_trace_eval_formula_and_date_color_filter() {
     app.recalc_filter_hidden();
     assert!(app.wb.sheet(0).hidden_rows.contains(&1));
     assert!(!app.wb.sheet(0).hidden_rows.contains(&2));
+
+    // 按单元格填充色筛选（[255, 240, 200] 仅保留第 1 行；切换 [200, 230, 255] 仅保留第 2 行；清除恢复全部）
+    {
+        let f = app.wb.sheet_mut(0).filter.as_mut().unwrap();
+        f.date_groups.clear();
+        f.color_filters
+            .insert(3, sheetcore::sort_filter::ColorFilter::Fill(Some([255, 240, 200])));
+    }
+    app.recalc_filter_hidden();
+    assert!(
+        !app.wb.sheet(0).hidden_rows.contains(&1),
+        "填充色 [255, 240, 200] 命中第 1 行，应可见"
+    );
+    assert!(
+        app.wb.sheet(0).hidden_rows.contains(&2),
+        "填充色 [255, 240, 200] 未命中第 2 行，应隐藏"
+    );
+    {
+        let f = app.wb.sheet_mut(0).filter.as_mut().unwrap();
+        f.color_filters
+            .insert(3, sheetcore::sort_filter::ColorFilter::Fill(Some([200, 230, 255])));
+    }
+    app.recalc_filter_hidden();
+    assert!(
+        app.wb.sheet(0).hidden_rows.contains(&1),
+        "切换填充色 [200, 230, 255] 后第 1 行应隐藏"
+    );
+    assert!(
+        !app.wb.sheet(0).hidden_rows.contains(&2),
+        "切换填充色 [200, 230, 255] 后第 2 行应可见"
+    );
+    assert!(app.clear_filter_criteria());
+    assert!(
+        !app.wb.sheet(0).hidden_rows.contains(&1) && !app.wb.sheet(0).hidden_rows.contains(&2),
+        "清除颜色筛选后两行都应恢复可见"
+    );
 }
 
 #[test]
@@ -972,6 +1008,7 @@ fn reg_m7_m8_l4_l7_ctrl_enter_cse_undo_merge_across_chart_filter_and_shortcuts()
     assert_eq!(app.wb.sheet(0).value(6, 1), Value::Empty);
 
     // M8: 插入图表前若存在未完成重算，不得写出过期的公式缓存与高 calcId
+    // M8a: 自动重算模式 -> 写盘前先收口重算，写出最新缓存 (21.0) 与最新 calcId="191029"（不带 fullCalcOnLoad）
     let chart_path = env.path("chart_stale.xlsx");
     app.wb.path = Some(chart_path.clone());
     app.wb.sheet_mut(0).set(10, 0, Cell { value: Value::Number(7.0), formula: None });
@@ -994,6 +1031,49 @@ fn reg_m7_m8_l4_l7_ctrl_enter_cse_undo_merge_across_chart_filter_and_shortcuts()
     app.commit_chart(ch);
     let reloaded = sheetcore::xlsx::load(&chart_path).unwrap();
     assert_eq!(reloaded.sheet(0).value(10, 1), Value::Number(21.0));
+    let chart_wb_xml = String::from_utf8(
+        sheetcore::fixups::read_part_file(&chart_path, "xl/workbook.xml").unwrap(),
+    )
+    .unwrap();
+    assert!(
+        chart_wb_xml.contains("calcId=\"191029\"")
+            && !chart_wb_xml.contains("fullCalcOnLoad=\"1\""),
+        "自动重算收口后应写出最新 calcId=\"191029\" 且不强迫全算，实际：{chart_wb_xml}"
+    );
+
+    // M8b: 无法立即重算时（如手动计算开关未算完）必须写 calcId="0" fullCalcOnLoad="1"，绝不得写高 calcId="191029"
+    let pending_chart_path = env.path("chart_pending_calcid.xlsx");
+    let mut app_m8b = new_app(&ctx);
+    app_m8b.wb.path = Some(pending_chart_path.clone());
+    app_m8b.wb.sheet_mut(0).set(10, 0, Cell { value: Value::Number(7.0), formula: None });
+    app_m8b.wb.sheet_mut(0).set(
+        10,
+        1,
+        Cell {
+            value: Value::Number(0.0), // 过期缓存
+            formula: Some("=A11*3".into()),
+        },
+    );
+    app_m8b.doc.calc.manual_calc = true;
+    app_m8b.tasks.needs_full = true;
+    let ch_pending = sheetcore::chart_write::chart_from_selection(
+        app_m8b.wb.sheet(0),
+        &app_m8b.wb.sheet(0).name,
+        (10, 0, 10, 1),
+        "未算完图",
+        sheetcore::charts::ChartKind::Column,
+    );
+    app_m8b.commit_chart(ch_pending);
+    let pending_wb_xml = String::from_utf8(
+        sheetcore::fixups::read_part_file(&pending_chart_path, "xl/workbook.xml").unwrap(),
+    )
+    .unwrap();
+    assert!(
+        pending_wb_xml.contains("calcId=\"0\"")
+            && pending_wb_xml.contains("fullCalcOnLoad=\"1\"")
+            && !pending_wb_xml.contains("calcId=\"191029\""),
+        "存在过期公式缓存且未能重算时必须写出 calcId=\"0\" fullCalcOnLoad=\"1\"，实际：{pending_wb_xml}"
+    );
 
     // L4: clear_filter_criteria 同时清掉日期和颜色筛选
     {
@@ -1011,12 +1091,95 @@ fn reg_m7_m8_l4_l7_ctrl_enter_cse_undo_merge_across_chart_filter_and_shortcuts()
     let f = app.wb.sheet(0).filter.as_ref().unwrap();
     assert!(f.date_groups.is_empty() && f.color_filters.is_empty());
 
-    // L7: 单格 Ctrl+D、Ctrl+5、Shift+Alt+→ 与独立 Help 窗口
-    app.wb.sheet_mut(0).set(20, 0, Cell { value: Value::Number(88.0), formula: None });
+    // L7: 经整窗真实键盘事件验证单格 Ctrl+D（填充 57）、Ctrl+5（删除线切换）、
+    //     Shift+Alt+→ / Shift+Alt+←（大纲分级组合/取消组合）与独立 Help 窗口
+    let send_key = |app: &mut SheetApp, key: egui::Key, modifiers: egui::Modifiers| {
+        for pressed in [true, false] {
+            let raw = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::pos2(0.0, 0.0),
+                    egui::vec2(1280.0, 800.0),
+                )),
+                modifiers,
+                events: vec![egui::Event::Key {
+                    key,
+                    physical_key: None,
+                    pressed,
+                    repeat: false,
+                    modifiers,
+                }],
+                ..Default::default()
+            };
+            let mut frame = eframe::Frame::_new_kittest();
+            let _ = ctx.run(raw, |ctx| eframe::App::update(app, ctx, &mut frame));
+        }
+    };
+    let ctrl_mod = egui::Modifiers {
+        ctrl: true,
+        command: true,
+        ..Default::default()
+    };
+    let shift_alt_mod = egui::Modifiers {
+        shift: true,
+        alt: true,
+        ..Default::default()
+    };
+    run_frame(&mut app, &ctx);
+
+    // 1) 单格 Ctrl+D 向下填充 57
+    app.wb.sheet_mut(0).set(20, 0, Cell { value: Value::Number(57.0), formula: None });
     app.sel = (21, 0);
     app.sel_end = (21, 0);
-    app.fill_cmd(true);
-    assert_eq!(app.wb.sheet(0).value(21, 0), Value::Number(88.0));
+    send_key(&mut app, egui::Key::D, ctrl_mod);
+    assert_eq!(app.wb.sheet(0).value(21, 0), Value::Number(57.0), "真实 Ctrl+D 应将上方 57 向下填充到 A22");
+    assert_eq!(app.sel_rect(), (21, 0, 21, 0), "Ctrl+D 后选区应保持在 A22");
+
+    // 2) Ctrl+5 切换删除线（开 -> 关）
+    assert!(
+        !app.wb.styles.get(app.wb.sheet(0).style_of(21, 0)).strikethrough,
+        "A22 初始不应有删除线"
+    );
+    send_key(&mut app, egui::Key::Num5, ctrl_mod);
+    assert!(
+        app.wb.styles.get(app.wb.sheet(0).style_of(21, 0)).strikethrough,
+        "真实 Ctrl+5 应为 A22 开启删除线"
+    );
+    assert_eq!(app.sel_rect(), (21, 0, 21, 0), "Ctrl+5 后选区应保持在 A22");
+    send_key(&mut app, egui::Key::Num5, ctrl_mod);
+    assert!(
+        !app.wb.styles.get(app.wb.sheet(0).style_of(21, 0)).strikethrough,
+        "再次按真实 Ctrl+5 应关闭 A22 删除线"
+    );
+
+    // 3) Shift+Alt+ArrowRight 组合行大纲，Shift+Alt+ArrowLeft 取消组合
+    app.sel = (22, 0);
+    app.sel_end = (23, 0);
+    assert_eq!(app.wb.sheet(0).row_levels.get(&22).copied().unwrap_or(0), 0);
+    assert_eq!(app.wb.sheet(0).row_levels.get(&23).copied().unwrap_or(0), 0);
+    send_key(&mut app, egui::Key::ArrowRight, shift_alt_mod);
+    assert_eq!(
+        app.wb.sheet(0).row_levels.get(&22).copied(),
+        Some(1),
+        "真实 Shift+Alt+ArrowRight 应将第 23 行分级提升至 1"
+    );
+    assert_eq!(
+        app.wb.sheet(0).row_levels.get(&23).copied(),
+        Some(1),
+        "真实 Shift+Alt+ArrowRight 应将第 24 行分级提升至 1"
+    );
+    assert_eq!(app.sel_rect(), (22, 0, 23, 0), "组合后选区应保持在 A23:A24");
+    send_key(&mut app, egui::Key::ArrowLeft, shift_alt_mod);
+    assert_eq!(
+        app.wb.sheet(0).row_levels.get(&22).copied().unwrap_or(0),
+        0,
+        "真实 Shift+Alt+ArrowLeft 应取消第 23 行组合"
+    );
+    assert_eq!(
+        app.wb.sheet(0).row_levels.get(&23).copied().unwrap_or(0),
+        0,
+        "真实 Shift+Alt+ArrowLeft 应取消第 24 行组合"
+    );
+    assert_eq!(app.sel_rect(), (22, 0, 23, 0), "取消组合后选区应保持在 A23:A24");
 
     app.ribbon_action("Help", &ctx);
     assert!(app.dialogs.collab_chart_app.help_open && !app.dialogs.collab_chart_app.about_open);

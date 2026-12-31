@@ -74,6 +74,175 @@ struct CellSnap {
 }
 
 #[derive(Clone, Debug, PartialEq)]
+enum CfKindSnap {
+    CellIs {
+        op: CfOp,
+        a: String,
+        b: String,
+        dxf: Option<Dxf>,
+    },
+    Text {
+        contains: String,
+        dxf: Option<Dxf>,
+    },
+    TextMatch {
+        op: sheetcore::cf::TextOp,
+        text: String,
+        dxf: Option<Dxf>,
+    },
+    TimePeriod {
+        period: sheetcore::cf::TimePeriod,
+        dxf: Option<Dxf>,
+    },
+    Blanks {
+        blank: bool,
+        dxf: Option<Dxf>,
+    },
+    Errors {
+        error: bool,
+        dxf: Option<Dxf>,
+    },
+    Dup {
+        unique: bool,
+        dxf: Option<Dxf>,
+    },
+    Top {
+        top: bool,
+        n: u32,
+        percent: bool,
+        dxf: Option<Dxf>,
+    },
+    Avg {
+        above: bool,
+        equal: bool,
+        std_dev: i32,
+        dxf: Option<Dxf>,
+    },
+    Expr {
+        formula: String,
+        dxf: Option<Dxf>,
+    },
+    Scale {
+        points: Vec<(sheetcore::cf::Cfvo, [u8; 3])>,
+    },
+    Bar {
+        color: [u8; 3],
+        neg_color: Option<[u8; 3]>,
+        min: sheetcore::cf::Cfvo,
+        max: sheetcore::cf::Cfvo,
+        show_value: bool,
+    },
+    IconSet {
+        set: String,
+        reverse: bool,
+        thresholds: Vec<sheetcore::cf::Cfvo>,
+        show_value: bool,
+    },
+}
+
+impl CfKindSnap {
+    fn capture(kind: &CfKind, dxfs: &[Dxf]) -> Self {
+        let resolve = |idx: usize| dxfs.get(idx).cloned();
+        let norm_expr = |s: &str| s.strip_prefix('=').unwrap_or(s).to_owned();
+        match kind {
+            CfKind::CellIs { op, a, b, dxf } => Self::CellIs {
+                op: *op,
+                a: norm_expr(a),
+                b: norm_expr(b),
+                dxf: resolve(*dxf),
+            },
+            CfKind::Text { contains, dxf } => Self::Text {
+                contains: contains.clone(),
+                dxf: resolve(*dxf),
+            },
+            CfKind::TextMatch { op, text, dxf } => Self::TextMatch {
+                op: *op,
+                text: text.clone(),
+                dxf: resolve(*dxf),
+            },
+            CfKind::TimePeriod { period, dxf } => Self::TimePeriod {
+                period: *period,
+                dxf: resolve(*dxf),
+            },
+            CfKind::Blanks { blank, dxf } => Self::Blanks {
+                blank: *blank,
+                dxf: resolve(*dxf),
+            },
+            CfKind::Errors { error, dxf } => Self::Errors {
+                error: *error,
+                dxf: resolve(*dxf),
+            },
+            CfKind::Dup { unique, dxf } => Self::Dup {
+                unique: *unique,
+                dxf: resolve(*dxf),
+            },
+            CfKind::Top { top, n, percent, dxf } => Self::Top {
+                top: *top,
+                n: *n,
+                percent: *percent,
+                dxf: resolve(*dxf),
+            },
+            CfKind::Avg {
+                above,
+                dxf,
+                equal,
+                std_dev,
+            } => Self::Avg {
+                above: *above,
+                equal: *equal,
+                std_dev: *std_dev,
+                dxf: resolve(*dxf),
+            },
+            CfKind::Expr { formula, dxf } => Self::Expr {
+                formula: norm_expr(formula),
+                dxf: resolve(*dxf),
+            },
+            CfKind::Scale { points } => Self::Scale {
+                points: points.clone(),
+            },
+            CfKind::Bar {
+                color,
+                neg_color,
+                min,
+                max,
+                show_value,
+            } => Self::Bar {
+                color: *color,
+                neg_color: *neg_color,
+                min: min.clone(),
+                max: max.clone(),
+                show_value: *show_value,
+            },
+            CfKind::IconSet {
+                set,
+                reverse,
+                thresholds,
+                show_value,
+            } => Self::IconSet {
+                set: set.clone(),
+                reverse: *reverse,
+                thresholds: thresholds.clone(),
+                show_value: *show_value,
+            },
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+struct CfRuleSnap {
+    priority: u32,
+    stop: bool,
+    kind: CfKindSnap,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+struct CfBlockSnap {
+    ranges: Vec<(u32, u32, u32, u32)>,
+    pivot: bool,
+    rules: Vec<CfRuleSnap>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
 struct SheetSnap {
     name: String,
     cells: BTreeMap<(u32, u32), CellSnap>,
@@ -82,6 +251,7 @@ struct SheetSnap {
     hyperlinks: BTreeMap<(u32, u32), Hyperlink>,
     merges: Vec<(u32, u32, u32, u32)>,
     dv: Vec<DataValidation>,
+    cf: Vec<CfBlockSnap>,
     tables: Vec<Table>,
     spilled: BTreeSet<CellRef>,
 }
@@ -159,6 +329,38 @@ impl WorkbookSnap {
                 for d in &mut dv {
                     d.ranges.sort_unstable();
                 }
+                let mut cf: Vec<CfBlockSnap> = sh
+                    .cf
+                    .blocks
+                    .iter()
+                    .map(|b| {
+                        let mut ranges: Vec<(u32, u32, u32, u32)> = b
+                            .ranges
+                            .iter()
+                            .map(|&(r1, c1, r2, c2)| {
+                                (r1.min(r2), c1.min(c2), r1.max(r2), c1.max(c2))
+                            })
+                            .collect();
+                        ranges.sort_unstable();
+                        ranges.dedup();
+                        let mut rules: Vec<CfRuleSnap> = b
+                            .rules
+                            .iter()
+                            .map(|r| CfRuleSnap {
+                                priority: r.priority,
+                                stop: r.stop,
+                                kind: CfKindSnap::capture(&r.kind, &sh.cf.dxfs),
+                            })
+                            .collect();
+                        rules.sort_by_key(|r| r.priority);
+                        CfBlockSnap {
+                            ranges,
+                            pivot: b.pivot,
+                            rules,
+                        }
+                    })
+                    .collect();
+                cf.sort_by(|a, b| a.ranges.cmp(&b.ranges).then_with(|| a.pivot.cmp(&b.pivot)));
                 let mut tables = sh.tables.clone();
                 tables.sort_by(|a, b| a.name.cmp(&b.name));
                 SheetSnap {
@@ -169,6 +371,7 @@ impl WorkbookSnap {
                     hyperlinks,
                     merges,
                     dv,
+                    cf,
                     tables,
                     spilled: sh.spilled.iter().copied().collect(),
                 }
@@ -203,6 +406,7 @@ fn assert_wb_semantic_eq(expected: &Workbook, actual: &Workbook, label: &str) {
             );
             assert_eq!(sa.merges, sb.merges, "{label}: sheet[{i}:{}] merges", sa.name);
             assert_eq!(sa.dv, sb.dv, "{label}: sheet[{i}:{}] dv", sa.name);
+            assert_eq!(sa.cf, sb.cf, "{label}: sheet[{i}:{}] cf", sa.name);
             assert_eq!(sa.tables, sb.tables, "{label}: sheet[{i}:{}] tables", sa.name);
             assert_eq!(sa.spilled, sb.spilled, "{label}: sheet[{i}:{}] spilled", sa.name);
         }
@@ -1365,4 +1569,145 @@ fn m4_e2e_collab_five_roles_convergence_and_m3c_protocol_generation_rejection() 
     online_peer.leave_session();
     initiator.leave_session();
     host.leave_session();
+}
+
+#[test]
+fn m4_cf_semantic_snapshot_detects_missing_rule_and_normalizes_dxf_indices() {
+    let base = build_e2e_xlsx_fixture();
+    assert!(!base.sheets[0].cf.blocks.is_empty(), "fixture must include CF rules");
+
+    // (a) Removing or altering CF rules must be caught as a semantic mismatch.
+    let mut wiped = base.clone();
+    wiped.sheets[0].cf.blocks.clear();
+    assert_ne!(
+        WorkbookSnap::capture(&base),
+        WorkbookSnap::capture(&wiped),
+        "wiping all CF rules must fail semantic workbook equality"
+    );
+
+    let mut mutated_rule = base.clone();
+    mutated_rule.sheets[0].cf.blocks[0].rules[0].priority = 9;
+    assert_ne!(
+        WorkbookSnap::capture(&base),
+        WorkbookSnap::capture(&mutated_rule),
+        "mutating CF rule priority must fail semantic workbook equality"
+    );
+
+    let mut mutated_dxf = base.clone();
+    mutated_dxf.sheets[0].cf.dxfs[0].fill = Some([180, 220, 255]);
+    assert_ne!(
+        WorkbookSnap::capture(&base),
+        WorkbookSnap::capture(&mutated_dxf),
+        "mutating resolved CF dxf style content must fail semantic workbook equality"
+    );
+
+    // (b) Renumbering equivalent dxf indices (e.g. prepending unused dxfs) must still compare equal.
+    let mut renumbered = base.clone();
+    let orig_dxf = renumbered.sheets[0].cf.dxfs[0].clone();
+    renumbered.sheets[0].cf.dxfs = vec![
+        Dxf {
+            italic: true,
+            ..Dxf::default()
+        },
+        Dxf {
+            color: Some([10, 20, 30]),
+            ..Dxf::default()
+        },
+        orig_dxf,
+    ];
+    match &mut renumbered.sheets[0].cf.blocks[0].rules[0].kind {
+        CfKind::CellIs { dxf, .. } => *dxf = 2,
+        other => panic!("expected CellIs CF rule in fixture, got {other:?}"),
+    }
+    assert_wb_semantic_eq(&base, &renumbered, "renumbered_equivalent_dxf_indices");
+}
+
+#[test]
+fn m5p3d2_1687_mixed_locked_unlocked_batch_edit_rejected_atomically() {
+    use sheetcore::protection::SheetProtection;
+    use sheetcore::tx::TxError;
+
+    let _env = TestEnv::new("m5p3d2-1687-mixed-lock-batch");
+    clear_test_clipboard();
+    let ctx = egui::Context::default();
+    let mut app = SheetApp::new_with_context(&ctx, None);
+    let unlocked_sid = app.wb.styles.intern(CellStyle {
+        locked: false,
+        ..Default::default()
+    });
+    {
+        let sh = app.wb.sheet_mut(0);
+        sh.set(0, 0, txt("UNLOCKED_ORIG"));
+        sh.set_style(0, 0, unlocked_sid);
+        sh.set(1, 0, txt("LOCKED_ORIG"));
+        // Copy source B1:B2 for paste-path check
+        sh.set(0, 1, txt("PASTE_1"));
+        sh.set(1, 1, txt("PASTE_2"));
+        sh.protection = Some(SheetProtection {
+            sheet: true,
+            ..Default::default()
+        });
+    }
+    app.undo = sheetcore::undo::UndoStack::new();
+    app.wb.dirty = false;
+    let gen_before = app.doc_gen;
+
+    // 1) Direct execute_cell_batch_edit spanning unlocked A1 + locked A2 -> atomic rejection
+    let mixed_intent = CellBatchIntent::new(
+        0,
+        vec![
+            CellWrite::cell(0, 0, txt("MUTATED_UNLOCKED")),
+            CellWrite::cell(1, 0, txt("MUTATED_LOCKED")),
+        ],
+    );
+    let err = app
+        .execute_cell_batch_edit(mixed_intent, "混合锁批改", (0, 0, 0))
+        .expect_err("batch spanning unlocked A1 and locked A2 must be rejected atomically");
+    assert_eq!(err, TxError::WriteBlocked);
+    assert_eq!(
+        app.wb.sheet(0).value(0, 0),
+        Value::Text("UNLOCKED_ORIG".into()),
+        "unlocked A1 must receive zero mutation when sibling A2 is locked"
+    );
+    assert_eq!(
+        app.wb.sheet(0).value(1, 0),
+        Value::Text("LOCKED_ORIG".into()),
+        "locked A2 must remain unchanged"
+    );
+    assert_eq!(app.undo.depth(), (0, 0), "rejected batch must not touch undo history");
+    assert!(!app.wb.dirty, "rejected batch must not mark workbook dirty");
+    assert_eq!(app.doc_gen, gen_before, "rejected batch must not advance doc_gen");
+
+    // 2) Real app-layer paste (Paste Values B1:B2 -> A1:A2 spanning unlocked A1 + locked A2) -> atomic rejection
+    app.sel = (0, 1);
+    app.sel_end = (1, 1);
+    app.clip_copy(false, &ctx);
+    app.sel = (0, 0);
+    app.sel_end = (1, 0);
+    app.clip_paste(true, app.clipboard.clip_stamp.clone());
+    assert_eq!(
+        app.wb.sheet(0).value(0, 0),
+        Value::Text("UNLOCKED_ORIG".into()),
+        "mixed unlocked+locked paste must not partially mutate unlocked A1"
+    );
+    assert_eq!(
+        app.wb.sheet(0).value(1, 0),
+        Value::Text("LOCKED_ORIG".into()),
+        "mixed unlocked+locked paste must leave locked A2 intact"
+    );
+    assert_eq!(app.undo.depth(), (0, 0), "rejected paste must not push undo history");
+    assert!(!app.wb.dirty, "rejected paste must not mark workbook dirty");
+    assert_eq!(app.doc_gen, gen_before, "rejected paste must not advance doc_gen");
+
+    // 3) Positive control: batch targeting ONLY unlocked A1 succeeds cleanly
+    let unlocked_only = CellBatchIntent::new(0, vec![CellWrite::cell(0, 0, txt("ONLY_UNLOCKED"))]);
+    assert!(
+        app.execute_cell_batch_edit(unlocked_only, "仅解锁格批改", (0, 0, 0))
+            .is_ok(),
+        "batch targeting only unlocked A1 must succeed"
+    );
+    assert_eq!(app.wb.sheet(0).value(0, 0), Value::Text("ONLY_UNLOCKED".into()));
+    assert_eq!(app.wb.sheet(0).value(1, 0), Value::Text("LOCKED_ORIG".into()));
+    assert_eq!(app.undo.depth(), (1, 0));
+    assert!(app.wb.dirty);
 }

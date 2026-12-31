@@ -2370,6 +2370,286 @@ pub(crate) fn compute_effective_ppp(
     base * (pct as f32 / 100.0)
 }
 
+/// 解析 `SC_SEL_STEP="毫秒:r,c;r,c;…"`；步长最小钳制为 1ms，空序列返回 `None`。
+pub(crate) fn parse_sel_step_spec(spec: &str) -> Option<(u64, Vec<(u32, u32)>)> {
+    let (ms_str, rest) = spec.split_once(':')?;
+    let ms = ms_str.trim().parse::<u64>().ok()?;
+    let path: Vec<(u32, u32)> = rest
+        .split(';')
+        .filter_map(|p| p.split_once(','))
+        .filter_map(|(a, b)| Some((a.trim().parse().ok()?, b.trim().parse().ok()?)))
+        .collect();
+    if path.is_empty() {
+        return None;
+    }
+    Some((ms.max(1), path))
+}
+
+/// 推进 `SC_SEL_STEP` 定时选区状态机：
+/// - 首次初始化立即落到 `path[0]`（不再跳过非 A1 起点）；
+/// - 步间返回精确的剩余等待时长供 `ctx.request_repaint_after(...)` 调度；
+/// - 最后一步落定后转入持久终态 `A11yStep::Done`，后续帧不再重复初始化。
+pub(crate) fn advance_a11y_step(
+    slot: &mut Option<A11yStep>,
+    sel: &mut (u32, u32),
+    sel_end: &mut (u32, u32),
+    nav_rect: &mut Option<(u32, u32, u32, u32)>,
+    spec: Option<&str>,
+    now: Instant,
+) -> Option<Duration> {
+    if slot.is_none() {
+        let (ms, path) = spec.and_then(parse_sel_step_spec)?;
+        let (r, c) = path[0];
+        *sel = (r, c);
+        *sel_end = (r, c);
+        *nav_rect = None;
+        if path.len() <= 1 {
+            *slot = Some(A11yStep::Done);
+            return None;
+        }
+        *slot = Some(A11yStep::Running {
+            t0: now,
+            idx: 0,
+            path,
+            ms,
+        });
+        return Some(Duration::from_millis(ms));
+    }
+
+    let transition_done = match slot.as_mut() {
+        Some(A11yStep::Done) | None => return None,
+        Some(A11yStep::Running { t0, idx, path, ms }) => {
+            if path.is_empty() {
+                true
+            } else {
+                let step_ms = (*ms).max(1);
+                let elapsed_ms = now.saturating_duration_since(*t0).as_millis() as u64;
+                let want = (elapsed_ms / step_ms) as usize;
+                let last = path.len() - 1;
+                if want > *idx {
+                    let target_idx = want.min(last);
+                    let (r, c) = path[target_idx];
+                    *sel = (r, c);
+                    *sel_end = (r, c);
+                    *nav_rect = None;
+                    *idx = target_idx;
+                }
+                if *idx >= last {
+                    true
+                } else {
+                    let next_ms = ((*idx + 1) as u64).saturating_mul(step_ms);
+                    let rem_ms = next_ms.saturating_sub(elapsed_ms).max(1);
+                    return Some(Duration::from_millis(rem_ms));
+                }
+            }
+        }
+    };
+    if transition_done {
+        *slot = Some(A11yStep::Done);
+    }
+    None
+}
+
+#[derive(Clone, Default)]
+struct ProbePointerInjectState {
+    ptr_spec: Option<String>,
+    ptr_down_sent: bool,
+    drag_spec: Option<String>,
+    drag_step: u32,
+    drag_last_step: Option<u32>,
+    dbl_spec: Option<String>,
+    dbl_step: u32,
+}
+
+fn probe_pointer_inject_id() -> egui::Id {
+    egui::Id::new("cellan_probe_pointer_inject")
+}
+
+fn parse_sc_ptr(spec: &str) -> Option<(egui::Pos2, bool)> {
+    let parts: Vec<&str> = spec.split(',').collect();
+    if parts.len() < 2 {
+        return None;
+    }
+    let x = parts[0].trim().parse::<f32>().ok()?;
+    let y = parts[1].trim().parse::<f32>().ok()?;
+    if !x.is_finite() || !y.is_finite() {
+        return None;
+    }
+    let down = parts.get(2).map(|d| d.trim() == "1").unwrap_or(false);
+    Some((egui::pos2(x, y), down))
+}
+
+fn parse_sc_drag_sel(spec: &str) -> Option<(egui::Pos2, egui::Pos2)> {
+    let v: Vec<f32> = spec
+        .split(',')
+        .filter_map(|x| x.trim().parse::<f32>().ok())
+        .filter(|x| x.is_finite())
+        .collect();
+    if v.len() != 4 {
+        return None;
+    }
+    Some((egui::pos2(v[0], v[1]), egui::pos2(v[2], v[3])))
+}
+
+fn parse_sc_dblclick(spec: &str) -> Option<egui::Pos2> {
+    let (a, b) = spec.split_once(',')?;
+    let x = a.trim().parse::<f32>().ok()?;
+    let y = b.trim().parse::<f32>().ok()?;
+    (x.is_finite() && y.is_finite()).then_some(egui::pos2(x, y))
+}
+
+/// 在 egui 处理 `RawInput` 之前（`eframe::App::raw_input_hook`）注入合成指针探针事件，
+/// 确保 `SC_PTR`、`SC_DRAG_SEL`、`SC_DBLCLICK` 完整驱动 `PointerState`、命中测试与网格交互。
+pub(crate) fn inject_probe_raw_input(
+    host: &impl FramePipelineHost,
+    ctx: &egui::Context,
+    raw_input: &mut egui::RawInput,
+) {
+    if !debug_flags::has_any_sc() || raw_input.viewport_id != egui::ViewportId::ROOT {
+        return;
+    }
+
+    // QA-05.3：SC_PTR="x,y[,down]" 注入合成指针事件（测 hover / pressed 状态配色）
+    if let Some(spec) = debug_flags::var("SC_PTR") {
+        if let Some((pos, down)) = parse_sc_ptr(&spec) {
+            let ready_for_press = ctx.cumulative_pass_nr() >= 1;
+            let (emit_press, emit_release) = ctx.data_mut(|d| {
+                let id = probe_pointer_inject_id();
+                let mut st = d
+                    .get_temp::<ProbePointerInjectState>(id)
+                    .unwrap_or_default();
+                if st.ptr_spec.as_deref() != Some(spec.as_str()) {
+                    let was_down = st.ptr_down_sent;
+                    st.ptr_spec = Some(spec.clone());
+                    if !down {
+                        st.ptr_down_sent = false;
+                        d.insert_temp(id, st);
+                        return (false, was_down);
+                    }
+                    st.ptr_down_sent = false;
+                }
+                let press_now = down && ready_for_press && !st.ptr_down_sent;
+                if press_now {
+                    st.ptr_down_sent = true;
+                }
+                d.insert_temp(id, st);
+                (press_now, false)
+            });
+            raw_input.events.push(egui::Event::PointerMoved(pos));
+            if emit_press {
+                raw_input.events.push(egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: egui::Modifiers::NONE,
+                });
+            } else if emit_release {
+                raw_input.events.push(egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: false,
+                    modifiers: egui::Modifiers::NONE,
+                });
+            }
+        }
+    }
+
+    // 无界面验收：SC_DRAG_SEL="x1,y1,x2,y2" 在 RawInput 阶段注入真实的按下→拖动→松开
+    if let Some(spec) = debug_flags::var("SC_DRAG_SEL") {
+        if let Some((p1, p2)) = parse_sc_drag_sel(&spec) {
+            let r = host.ctx();
+            let ready = r.tasks.open_rx.is_none() && !r.workspace.show_start;
+            if ready {
+                let n = ctx.data_mut(|d| {
+                    let id = probe_pointer_inject_id();
+                    let mut st = d
+                        .get_temp::<ProbePointerInjectState>(id)
+                        .unwrap_or_default();
+                    if st.drag_spec.as_deref() != Some(spec.as_str()) {
+                        st.drag_spec = Some(spec.clone());
+                        st.drag_step = 0;
+                    }
+                    let cur = st.drag_step;
+                    st.drag_step = st.drag_step.saturating_add(1);
+                    st.drag_last_step = Some(cur);
+                    d.insert_temp(id, st);
+                    cur
+                });
+                match n {
+                    2 => {
+                        raw_input.events.push(egui::Event::PointerMoved(p1));
+                        raw_input.events.push(egui::Event::PointerButton {
+                            pos: p1,
+                            button: egui::PointerButton::Primary,
+                            pressed: true,
+                            modifiers: egui::Modifiers::NONE,
+                        });
+                    }
+                    3 => {
+                        raw_input.events.push(egui::Event::PointerMoved(p2));
+                    }
+                    6 => {
+                        raw_input.events.push(egui::Event::PointerMoved(p2));
+                        raw_input.events.push(egui::Event::PointerButton {
+                            pos: p2,
+                            button: egui::PointerButton::Primary,
+                            pressed: false,
+                            modifiers: egui::Modifiers::NONE,
+                        });
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    // 无界面验收：SC_DBLCLICK="x,y" 在 RawInput 阶段注入两次点击，走真实的双击判定
+    if let Some(spec) = debug_flags::var("SC_DBLCLICK") {
+        if let Some(pos) = parse_sc_dblclick(&spec) {
+            let r = host.ctx();
+            let ready = r.tasks.open_rx.is_none() && !r.workspace.show_start;
+            if ready {
+                let n = ctx.data_mut(|d| {
+                    let id = probe_pointer_inject_id();
+                    let mut st = d
+                        .get_temp::<ProbePointerInjectState>(id)
+                        .unwrap_or_default();
+                    if st.dbl_spec.as_deref() != Some(spec.as_str()) {
+                        st.dbl_spec = Some(spec.clone());
+                        st.dbl_step = 0;
+                    }
+                    let cur = st.dbl_step;
+                    st.dbl_step = st.dbl_step.saturating_add(1);
+                    d.insert_temp(id, st);
+                    cur
+                });
+                if n == 6 || n == 7 {
+                    let m = egui::Modifiers::NONE;
+                    raw_input.events.push(egui::Event::PointerMoved(pos));
+                    raw_input.events.push(egui::Event::PointerButton {
+                        pos,
+                        button: egui::PointerButton::Primary,
+                        pressed: true,
+                        modifiers: m,
+                    });
+                    raw_input.events.push(egui::Event::PointerButton {
+                        pos,
+                        button: egui::PointerButton::Primary,
+                        pressed: false,
+                        modifiers: m,
+                    });
+                    eprintln!(
+                        "[dbl] 注入第 {} 次点击 ({:.0},{:.0})",
+                        if n == 6 { 1 } else { 2 },
+                        pos.x,
+                        pos.y
+                    );
+                }
+            }
+        }
+    }
+}
+
 /// 帧阶段 1：首帧主题/窗口几何防抖、撤销压缩、异步任务/网络/重算轮询与模态门禁初值。
 pub(crate) fn update_phase1_frame_init_and_async_polls(
     host: &mut impl FramePipelineHost,
@@ -2656,73 +2936,35 @@ pub(crate) fn update_phase1_frame_init_and_async_polls(
                 // 没有输入时 egui 会休眠，帧间隔会把休眠算进去；压测必须连续重绘
                 ctx.request_repaint();
             }
-            // UI-24.3 无界面验收：SC_SEL_STEP=毫秒:r,c;r,c;… 定时移动选区
-            if st.probes.a11y_step.is_none() {
-                if let Some(v) = debug_flags::var("SC_SEL_STEP") {
-                    if let Some((ms, rest)) = v.split_once(':') {
-                        if let Ok(ms) = ms.trim().parse::<u64>() {
-                            let path: Vec<(u32, u32)> = rest
-                                .split(';')
-                                .filter_map(|p| p.split_once(','))
-                                .filter_map(|(a, b)| {
-                                    Some((a.trim().parse().ok()?, b.trim().parse().ok()?))
-                                })
-                                .collect();
-                            if !path.is_empty() {
-                                st.probes.a11y_step = Some(A11yStep {
-                                    t0: Instant::now(),
-                                    idx: 0,
-                                    path,
-                                    ms,
-                                });
-                                ctx.request_repaint();
-                            }
-                        }
-                    }
-                }
-            }
         }
-        if let Some(step) = st.probes.a11y_step.as_mut() {
-            let want = (step.t0.elapsed().as_millis() as u64 / step.ms.max(1)) as usize;
-            if want >= step.path.len() {
-                st.probes.a11y_step = None;
-            } else if want > step.idx {
-                let (r, c) = step.path[want];
-                *st.sel = (r, c);
-                *st.sel_end = (r, c);
-                st.interaction.nav_rect = None;
-                step.idx = want;
-                ctx.request_repaint();
+        // UI-24.3 无界面验收：SC_SEL_STEP=毫秒:r,c;r,c;… 定时移动选区
+        let sel_step_spec = if debug_flags::has_any_sc() && st.probes.a11y_step.is_none() {
+            debug_flags::var("SC_SEL_STEP")
+        } else {
+            None
+        };
+        if sel_step_spec.is_some() || st.probes.a11y_step.is_some() {
+            if let Some(delay) = advance_a11y_step(
+                &mut st.probes.a11y_step,
+                st.sel,
+                st.sel_end,
+                &mut st.interaction.nav_rect,
+                sel_step_spec.as_deref(),
+                Instant::now(),
+            ) {
+                ctx.request_repaint_after(delay);
             }
         }
 
         if debug_flags::has_any_sc() {
-            // QA-05.3：SC_PTR="x,y[,down]" 注入合成指针事件（测 hover / pressed 状态配色）
+            // QA-05.3：SC_PTR="x,y[,down]" 的事件已在 raw_input_hook 注入；这里保持重绘与日志输出
             if let Some(v) = debug_flags::var("SC_PTR") {
-                let parts: Vec<&str> = v.split(',').collect();
-                if parts.len() >= 2 {
-                    if let (Ok(x), Ok(y)) = (
-                        parts[0].trim().parse::<f32>(),
-                        parts[1].trim().parse::<f32>(),
-                    ) {
-                        let down = parts.get(2).map(|d| d.trim() == "1").unwrap_or(false);
-                        ctx.input_mut(|i| {
-                            i.events.push(egui::Event::PointerMoved(egui::pos2(x, y)));
-                            if down {
-                                i.events.push(egui::Event::PointerButton {
-                                    pos: egui::pos2(x, y),
-                                    button: egui::PointerButton::Primary,
-                                    pressed: true,
-                                    modifiers: egui::Modifiers::NONE,
-                                });
-                            }
-                        });
-                        ctx.request_repaint();
-                        if debug_flags::is_set("SC_PTR_LOG") {
-                            let hp = ctx.input(|i| i.pointer.hover_pos());
-                            let down = ctx.input(|i| i.pointer.primary_down());
-                            eprintln!("[ptr] hover={hp:?} down={down}");
-                        }
+                if parse_sc_ptr(&v).is_some() {
+                    ctx.request_repaint();
+                    if debug_flags::is_set("SC_PTR_LOG") {
+                        let hp = ctx.input(|i| i.pointer.hover_pos());
+                        let down = ctx.input(|i| i.pointer.primary_down());
+                        eprintln!("[ptr] hover={hp:?} down={down}");
                     }
                 }
             }
@@ -3034,45 +3276,32 @@ pub(crate) fn update_phase1_frame_init_and_async_polls(
         );
     }
     if debug_flags::has_any_sc() {
-        // 无界面验收：SC_DRAG_SEL="x1,y1,x2,y2" 注入真实的按下→拖动→松开，验证「按下即落锚点」
+        // 无界面验收：SC_DRAG_SEL="x1,y1,x2,y2" 的指针事件已由 raw_input_hook 注入，此处记录观测日志并驱动后续帧
         if let Some(spec) = debug_flags::var("SC_DRAG_SEL") {
-            static STEP: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
-            let v: Vec<f32> = spec
-                .split(',')
-                .filter_map(|x| x.trim().parse().ok())
-                .collect();
-            let r = host.ctx();
-            let ready = r.tasks.open_rx.is_none() && v.len() == 4;
-            if ready {
-                // 只有文件装好之后才开始计数，否则步数在装载期间就耗光了
-                let n = STEP.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                let p1 = egui::pos2(v[0], v[1]);
-                let p2 = egui::pos2(v[2], v[3]);
-                match n {
-                    2 => ctx.input_mut(|i| {
-                        i.events.push(egui::Event::PointerMoved(p1));
-                        i.events.push(egui::Event::PointerButton {
-                            pos: p1,
-                            button: egui::PointerButton::Primary,
-                            pressed: true,
-                            modifiers: Default::default(),
-                        });
-                    }),
-                    3 => ctx.input_mut(|i| i.events.push(egui::Event::PointerMoved(p2))),
-                    4 => eprintln!(
-                        "[drag] 第 4 帧 sel={:?} sel_end={:?}（按下 ({:.0},{:.0}) → 拖到 ({:.0},{:.0})）",
-                        r.sel, r.sel_end, p1.x, p1.y, p2.x, p2.y
-                    ),
-                    6 => ctx.input_mut(|i| {
-                        i.events.push(egui::Event::PointerButton {
-                            pos: p2,
-                            button: egui::PointerButton::Primary,
-                            pressed: false,
-                            modifiers: Default::default(),
-                        })
-                    }),
-                    8 => eprintln!("[drag] 松开后 sel={:?} sel_end={:?}", r.sel, r.sel_end),
-                    _ => {}
+            if let Some((p1, p2)) = parse_sc_drag_sel(&spec) {
+                let r = host.ctx();
+                if r.tasks.open_rx.is_none() && !r.workspace.show_start {
+                    let step = ctx.data(|d| {
+                        d.get_temp::<ProbePointerInjectState>(probe_pointer_inject_id())
+                            .and_then(|st| {
+                                (st.drag_spec.as_deref() == Some(spec.as_str()))
+                                    .then_some(st.drag_last_step)
+                                    .flatten()
+                            })
+                    });
+                    if let Some(n) = step {
+                        match n {
+                            4 => eprintln!(
+                                "[drag] 第 4 帧 sel={:?} sel_end={:?}（按下 ({:.0},{:.0}) → 拖到 ({:.0},{:.0})）",
+                                r.sel, r.sel_end, p1.x, p1.y, p2.x, p2.y
+                            ),
+                            8 => eprintln!("[drag] 松开后 sel={:?} sel_end={:?}", r.sel, r.sel_end),
+                            _ => {}
+                        }
+                        if n < 8 {
+                            ctx.request_repaint();
+                        }
+                    }
                 }
             }
         }
@@ -3369,37 +3598,19 @@ pub(crate) fn update_phase1_frame_init_and_async_polls(
                 );
             }
         }
-        // 无界面验收：SC_DBLCLICK="x,y" 在应用内注入两次点击，走真实的双击判定
+        // 无界面验收：SC_DBLCLICK="x,y" 的两次点击已由 raw_input_hook 注入，此处在序列完成前维持连续帧推进
         if let Some(spec) = debug_flags::var("SC_DBLCLICK") {
-            static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
-            let n = N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            let at = spec.split_once(',').and_then(|(a, b)| {
-                Some(egui::pos2(a.trim().parse().ok()?, b.trim().parse().ok()?))
-            });
-            if let Some(pos) = at {
-                if n == 6 || n == 8 {
-                    let m = egui::Modifiers::default();
-                    ctx.input_mut(|i| {
-                        i.events.push(egui::Event::PointerMoved(pos));
-                        i.events.push(egui::Event::PointerButton {
-                            pos,
-                            button: egui::PointerButton::Primary,
-                            pressed: true,
-                            modifiers: m,
-                        });
-                        i.events.push(egui::Event::PointerButton {
-                            pos,
-                            button: egui::PointerButton::Primary,
-                            pressed: false,
-                            modifiers: m,
-                        });
+            if parse_sc_dblclick(&spec).is_some() {
+                let r = host.ctx();
+                if r.tasks.open_rx.is_none() && !r.workspace.show_start {
+                    let next_step = ctx.data(|d| {
+                        d.get_temp::<ProbePointerInjectState>(probe_pointer_inject_id())
+                            .filter(|st| st.dbl_spec.as_deref() == Some(spec.as_str()))
+                            .map(|st| st.dbl_step)
                     });
-                    eprintln!(
-                        "[dbl] 注入第 {} 次点击 ({:.0},{:.0})",
-                        if n == 6 { 1 } else { 2 },
-                        pos.x,
-                        pos.y
-                    );
+                    if next_step.is_some_and(|s| s <= 8) {
+                        ctx.request_repaint();
+                    }
                 }
             }
         }

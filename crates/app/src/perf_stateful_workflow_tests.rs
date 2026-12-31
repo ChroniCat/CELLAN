@@ -2680,7 +2680,24 @@ fn perf_stateful_chain_d_pivot_charts_shapes_ime_combo() {
     // ------------------------------------------------------------------
     // Step D(a): Pivot filter dropdown (open / wildcard search / invert / value & date rules / manual sort dialog) + refresh
     // ------------------------------------------------------------------
-    // 1) Store field (250 items): open -> wildcard search "*01*" -> invert -> OK
+    let drain_pivot_bg = |h: &mut StatefulHarness| -> f64 {
+        if h.app.pivot_ui.bg_rx.is_none() {
+            return 0.0_f64;
+        }
+        let tb = Instant::now();
+        let dl_p = Instant::now() + Duration::from_secs(30);
+        while h.app.pivot_ui.bg_rx.is_some() && Instant::now() < dl_p {
+            let _ = h.run_frame_only(vec![], Modifiers::NONE);
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert!(
+            h.app.pivot_ui.bg_rx.is_none(),
+            "pivot background refresh must drain cleanly"
+        );
+        dur_ms(tb.elapsed())
+    };
+
+    // 1) Store field (250 items): open -> wait ready -> wildcard search "*01*" -> uncheck ST-001 -> invert -> OK
     let t_pf_open = Instant::now();
     h.app.open_pivot_grid_filter(
         pid,
@@ -2689,8 +2706,22 @@ fn perf_stateful_chain_d_pivot_charts_shapes_ime_combo() {
     );
     let pf_store_open_ms = dur_ms(t_pf_open.elapsed());
     let mut pf_store_frames = Vec::new();
-    let (pf1, _) = h.run_frame_measured(vec![], Modifiers::NONE);
-    pf_store_frames.push(pf1);
+    let mut store_ready = false;
+    {
+        let dl_scope = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < dl_scope {
+            let (fm, out) = h.run_frame_measured(vec![], Modifiers::NONE);
+            pf_store_frames.push(fm);
+            if find_text_rect(&out.shapes, "反选", true).is_some()
+                && find_text_rect(&out.shapes, "ST-001", true).is_some()
+            {
+                store_ready = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+    assert!(store_ready, "store filter popup must finish loading checklist items");
     // Wildcard search "*01*" across 5 frames
     let mut out_wild = h
         .run_frame_measured(vec![egui::Event::Text("*01*".into())], Modifiers::NONE)
@@ -2700,27 +2731,57 @@ fn perf_stateful_chain_d_pivot_charts_shapes_ime_combo() {
         pf_store_frames.push(fm);
         out_wild = out;
     }
-    if let Some(inv_r) = find_text_rect(&out_wild.shapes, "反选", true) {
-        let _ = h.click_pos(
-            inv_r.center(),
-            PointerButton::Primary,
-            Modifiers::NONE,
-            &mut pf_store_frames,
-        );
-    }
+    assert!(
+        find_text_rect(&out_wild.shapes, "仅选结果", true).is_some()
+            && find_text_rect(&out_wild.shapes, "ST-002", true).is_none(),
+        "wildcard query *01* must actively filter store checklist (hiding ST-002 and showing 仅选结果)"
+    );
+    // Uncheck ST-001 first so inverting the 13 matched items leaves ST-001 checked (1 > 0 -> OK enabled)
+    let st001_r = find_text_rect(&out_wild.shapes, "ST-001", true)
+        .expect("ST-001 must be visible under wildcard *01* search");
+    let out_after_uncheck = h.click_pos(
+        st001_r.center(),
+        PointerButton::Primary,
+        Modifiers::NONE,
+        &mut pf_store_frames,
+    );
+    let inv_r = find_text_rect(&out_after_uncheck.shapes, "反选", true)
+        .or_else(|| find_text_rect(&out_wild.shapes, "反选", true))
+        .expect("store filter 反选 button must be found and clickable");
+    let _ = h.click_pos(
+        inv_r.center(),
+        PointerButton::Primary,
+        Modifiers::NONE,
+        &mut pf_store_frames,
+    );
     let (_, out_store_ok) = h.run_frame_measured(vec![], Modifiers::NONE);
     let t_store_apply = Instant::now();
-    if let Some(ok_r) = find_text_rect(&out_store_ok.shapes, "确定", true) {
-        let _ = h.click_pos(
-            ok_r.center(),
-            PointerButton::Primary,
-            Modifiers::NONE,
-            &mut pf_store_frames,
-        );
-    } else {
-        h.app.pivot_ui.grid_filter = None;
-    }
+    let ok_r = find_text_rect(&out_store_ok.shapes, "确定", true)
+        .expect("store filter 确定 button must be found and clickable");
+    let _ = h.click_pos(
+        ok_r.center(),
+        PointerButton::Primary,
+        Modifiers::NONE,
+        &mut pf_store_frames,
+    );
     let pf_store_apply_ms = dur_ms(t_store_apply.elapsed());
+    assert!(
+        h.app.pivot_ui.grid_filter.is_none(),
+        "clicking store filter 确定 must commit and close popup without manual fallback"
+    );
+    let _ = drain_pivot_bg(&mut h);
+    assert_eq!(
+        h.app.wb.pivots[0].options.row_ext[1].hidden_items.len(),
+        249,
+        "wildcard *01* + uncheck ST-001 + 反选 + 确定 must hide 249/250 stores"
+    );
+    assert!(
+        !h.app.wb.pivots[0].options.row_ext[1]
+            .hidden_items
+            .iter()
+            .any(|s| s == "ST-001"),
+        "ST-001 must remain the single kept store after invert"
+    );
 
     // 2) Value rule (Top 10 direct dialog via mode=1 -> OK)
     let t_val_open = Instant::now();
@@ -2737,33 +2798,27 @@ fn perf_stateful_chain_d_pivot_charts_shapes_ime_combo() {
     let (vf2, out_vf2) = h.run_frame_measured(vec![], Modifiers::NONE);
     val_frames.push(vf2);
     let t_val_apply = Instant::now();
-    if let Some(ok_r) = find_text_rect(&out_vf2.shapes, "确定", true)
+    let val_ok_r = find_text_rect(&out_vf2.shapes, "确定", true)
         .or_else(|| find_text_rect(&out_vf1.shapes, "确定", true))
-    {
-        let _ = h.click_pos(
-            ok_r.center(),
-            PointerButton::Primary,
-            Modifiers::NONE,
-            &mut val_frames,
-        );
-    }
-    // Also close/apply parent filter popup if still open
-    if h.app.pivot_ui.grid_filter.is_some() {
-        let (_, out_p) = h.run_frame_measured(vec![], Modifiers::NONE);
-        if let Some(ok_r) = find_text_rect(&out_p.shapes, "确定", true) {
-            let _ = h.click_pos(
-                ok_r.center(),
-                PointerButton::Primary,
-                Modifiers::NONE,
-                &mut val_frames,
-            );
-        } else {
-            h.app.pivot_ui.grid_filter = None;
-        }
-    }
+        .expect("Top 10 value rule dialog 确定 button must be found and clickable");
+    let _ = h.click_pos(
+        val_ok_r.center(),
+        PointerButton::Primary,
+        Modifiers::NONE,
+        &mut val_frames,
+    );
     let val_apply_ms = dur_ms(t_val_apply.elapsed());
+    assert!(
+        h.app.pivot_ui.grid_filter.is_none(),
+        "clicking Top 10 确定 must immediately commit and close pivot filter popup"
+    );
+    let _ = drain_pivot_bg(&mut h);
+    assert!(
+        h.app.wb.pivots[0].options.row_ext[1].top_n.is_some(),
+        "Top 10 value rule must be persisted on store row field"
+    );
 
-    // 3) Date field (365 dates!): open date-tree popup + render 10 frames + open Date Filters submenu
+    // 3) Date field (365 dates!): open date-tree popup + render 8 frames + open Date Filters submenu -> apply relative date rule
     let t_date_open = Instant::now();
     h.app.open_pivot_grid_filter(
         pid,
@@ -2773,59 +2828,78 @@ fn perf_stateful_chain_d_pivot_charts_shapes_ime_combo() {
     let date_open_ms = dur_ms(t_date_open.elapsed());
     let mut date_frames = Vec::new();
     let mut last_date_out = None;
-    for _ in 0..8 {
-        let (fm, out) = h.run_frame_measured(vec![], Modifiers::NONE);
-        date_frames.push(fm);
-        last_date_out = Some(out);
-    }
-    let mut date_rule_ms = 0.0_f64;
-    if let Some(ref out_d) = last_date_out
-        && let Some(df_r) = find_text_rect(&out_d.shapes, "日期筛选", false)
     {
-        let td = Instant::now();
-        let (fm_h, out_sub) = h.run_frame_measured(
-            vec![egui::Event::PointerMoved(df_r.center())],
-            Modifiers::NONE,
-        );
-        date_frames.push(fm_h);
-        if let Some(yr_r) = find_text_rect(&out_sub.shapes, "今年", false)
-            .or_else(|| find_text_rect(&out_sub.shapes, "本月", false))
-        {
-            let _ = h.click_pos(
-                yr_r.center(),
-                PointerButton::Primary,
-                Modifiers::NONE,
-                &mut date_frames,
-            );
+        let dl_date = Instant::now() + Duration::from_secs(5);
+        for i in 0..40 {
+            let (fm, out) = h.run_frame_measured(vec![], Modifiers::NONE);
+            date_frames.push(fm);
+            let ready = find_text_rect(&out.shapes, "日期筛选", false).is_some()
+                && find_text_rect(&out.shapes, "反选", true).is_some();
+            last_date_out = Some(out);
+            if i >= 7 && (ready || Instant::now() >= dl_date) {
+                break;
+            }
+            if !ready {
+                std::thread::sleep(Duration::from_millis(1));
+            }
         }
-        let (_, out_d2) = h.run_frame_measured(vec![], Modifiers::NONE);
-        if let Some(ok_r) = find_text_rect(&out_d2.shapes, "确定", true) {
-            let _ = h.click_pos(
-                ok_r.center(),
-                PointerButton::Primary,
-                Modifiers::NONE,
-                &mut date_frames,
-            );
-        } else {
-            h.app.pivot_ui.grid_filter = None;
-        }
-        date_rule_ms = dur_ms(td.elapsed());
-    } else {
-        h.app.pivot_ui.grid_filter = None;
     }
+    let out_d = last_date_out.expect("date filter popup must render");
+    let df_r = find_text_rect(&out_d.shapes, "日期筛选", false)
+        .expect("date filter 日期筛选 submenu row must be found");
+    let td = Instant::now();
+    let (fm_h1, _) = h.run_frame_measured(
+        vec![egui::Event::PointerMoved(df_r.center())],
+        Modifiers::NONE,
+    );
+    date_frames.push(fm_h1);
+    let (fm_h2, out_sub) = h.run_frame_measured(
+        vec![egui::Event::PointerMoved(df_r.center())],
+        Modifiers::NONE,
+    );
+    date_frames.push(fm_h2);
+    let yr_r = find_text_rect(&out_sub.shapes, "今年", false)
+        .or_else(|| find_text_rect(&out_sub.shapes, "本月", false))
+        .expect("date filter relative rule (今年/本月) must be visible in submenu");
+    let _ = h.click_pos(
+        yr_r.center(),
+        PointerButton::Primary,
+        Modifiers::NONE,
+        &mut date_frames,
+    );
+    let date_rule_ms = dur_ms(td.elapsed());
+    assert!(
+        h.app.pivot_ui.grid_filter.is_none(),
+        "clicking relative date rule must immediately commit and close pivot filter popup"
+    );
+    let _ = drain_pivot_bg(&mut h);
+    assert!(
+        h.app.wb.pivots[0].options.row_ext[0].date_filter.is_some(),
+        "relative date filter must be persisted on date row field"
+    );
 
     // 4) Manual Sort Dialog (PivotMoreSortDialog) with 250 store items
     let t_msort_open = Instant::now();
     h.app.pivot_open_more_sort_dialog_for_target(pid, true, 1);
     let msort_open_ms = dur_ms(t_msort_open.elapsed());
     let mut msort_frames = Vec::new();
-    if let Some(dlg) = h.app.pivot_ui.more_sort.as_mut() {
+    let (expected_first, expected_second) = {
+        let dlg = h
+            .app
+            .pivot_ui
+            .more_sort
+            .as_mut()
+            .expect("manual sort dialog must open");
         dlg.direction = 0; // Manual
-        if dlg.manual_items.len() >= 10 {
-            dlg.manual_items.swap(0, 9);
-            dlg.manual_items.swap(1, 5);
-        }
-    }
+        assert!(
+            dlg.manual_items.len() >= 10,
+            "manual sort dialog must list store items, got {}",
+            dlg.manual_items.len()
+        );
+        dlg.manual_items.swap(0, 9);
+        dlg.manual_items.swap(1, 5);
+        (dlg.manual_items[0].0.clone(), dlg.manual_items[1].0.clone())
+    };
     let mut last_msort_out = None;
     for _ in 0..10 {
         let (fm, out) = h.run_frame_measured(vec![], Modifiers::NONE);
@@ -2833,40 +2907,54 @@ fn perf_stateful_chain_d_pivot_charts_shapes_ime_combo() {
         last_msort_out = Some(out);
     }
     let t_msort_apply = Instant::now();
-    if let Some(out_ms) = last_msort_out
-        && let Some(ok_r) = find_text_rect(&out_ms.shapes, "确定", true)
-    {
-        let _ = h.click_pos(
-            ok_r.center(),
-            PointerButton::Primary,
-            Modifiers::NONE,
-            &mut msort_frames,
-        );
-    } else {
-        h.app.pivot_ui.more_sort = None;
-    }
+    let out_ms = last_msort_out.expect("manual sort dialog must render");
+    let msort_ok_r = find_text_rect(&out_ms.shapes, "确定", true)
+        .expect("manual sort dialog 确定 button must be found and clickable");
+    let _ = h.click_pos(
+        msort_ok_r.center(),
+        PointerButton::Primary,
+        Modifiers::NONE,
+        &mut msort_frames,
+    );
     let msort_apply_ms = dur_ms(t_msort_apply.elapsed());
+    assert!(
+        h.app.pivot_ui.more_sort.is_none(),
+        "clicking manual sort 确定 must commit and close dialog without manual fallback"
+    );
+    let _ = drain_pivot_bg(&mut h);
+    assert_eq!(
+        h.app.wb.pivots[0].options.row_ext[1].sort,
+        sheetcore::pivot_engine::FieldSortMode::Manual,
+        "store field sort mode must switch to Manual"
+    );
+    assert_eq!(
+        h.app.wb.pivots[0].options.row_ext[1]
+            .manual_order
+            .first()
+            .map(String::as_str),
+        Some(expected_first.as_str()),
+        "manual sort first item must reflect swapped order"
+    );
+    assert_eq!(
+        h.app.wb.pivots[0].options.row_ext[1]
+            .manual_order
+            .get(1)
+            .map(String::as_str),
+        Some(expected_second.as_str()),
+        "manual sort second item must reflect swapped order"
+    );
 
     // 5) Mutate source sheet & full Pivot refresh (selecting inside pivot!)
     for r in 1..=200u32 {
         h.app.wb.sheet_mut(1).set(r, 4, cell_num(88_888.0_f64 + r as f64));
     }
     let pr_now = h.app.wb.pivots[0].rect;
-    h.app.sel = (pr_now.0 + 1, pr_now.1);
+    h.app.sel = ((pr_now.0 + 1).min(pr_now.2), pr_now.1);
     h.app.sel_end = h.app.sel;
     let t_ref = Instant::now();
     h.app.refresh_pivots_modern(false);
     let refresh_ui_ms = dur_ms(t_ref.elapsed());
-    let mut refresh_bg_ms = 0.0_f64;
-    if h.app.pivot_ui.bg_rx.is_some() {
-        let tb = Instant::now();
-        let dl_p = Instant::now() + Duration::from_secs(30);
-        while h.app.pivot_ui.bg_rx.is_some() && Instant::now() < dl_p {
-            let _ = h.run_frame_only(vec![], Modifiers::NONE);
-            std::thread::sleep(Duration::from_millis(1));
-        }
-        refresh_bg_ms = dur_ms(tb.elapsed());
-    }
+    let refresh_bg_ms = drain_pivot_bg(&mut h);
     let post_ref_fm = h.run_frame_only(vec![], Modifiers::NONE);
 
     emit_chain_json(
@@ -2898,7 +2986,7 @@ fn perf_stateful_chain_d_pivot_charts_shapes_ime_combo() {
     h.app.doc.view.scroll = Vec2::ZERO;
     let _ = h.settle(2);
     let piv_rect_now = h.app.wb.pivots[0].rect;
-    let piv_pt = h.cell_center(piv_rect_now.0 + 1, piv_rect_now.1);
+    let piv_pt = h.cell_center((piv_rect_now.0 + 1).min(piv_rect_now.2), piv_rect_now.1);
     let ctrl = Modifiers {
         ctrl: true,
         command: true,
@@ -3025,18 +3113,32 @@ fn perf_stateful_chain_d_pivot_charts_shapes_ime_combo() {
     if let Some(slot) = h.app.active_non_ai_sidebar() {
         h.app.close_non_ai_sidebar(slot, CloseReason::Preempted);
     }
-    h.app.switch_sheet_view(2); // Heavy 12,000-formula calc sheet
+    assert!(h.app.switch_sheet_view(2)); // Heavy 8,000-formula calc sheet
     h.app.doc.view.scroll = Vec2::ZERO;
     let _ = h.settle(2);
+
+    let recalc_in_flight = |app: &SheetApp| {
+        app.tasks.recalc_pending()
+            || app.doc.calc.bg_recalc_rx.is_some()
+            || app.doc.calc.deps_pending
+            || app.tasks.open_rx.is_some()
+    };
+    let Value::Number(a2_before) = h.app.wb.sheet(2).value(1, 0) else {
+        panic!("Sheet 2 A2 must have an initial evaluated number");
+    };
 
     // Trigger genuine interactive background recalculation by editing A1 (depended on by 8,000 formulas)
     h.app.sel = (0, 0);
     h.app.sel_end = (0, 0);
     let t_trig = Instant::now();
     h.app.begin_edit(Some("42.5".into()));
-    let _ = h.app.commit_edit(None);
+    assert!(
+        h.app.commit_edit(None),
+        "editing A1 on calc sheet must succeed"
+    );
     let trigger_edit_ms = dur_ms(t_trig.elapsed());
-    let bg_active_at_start = h.app.tasks.recalc_pending();
+    let bg_active_at_start = recalc_in_flight(&h.app);
+    let mut final_a1 = 42.5_f64;
     let mut frames_during_bg_recalc = 0usize;
 
     let center = h.grid_center();
@@ -3046,17 +3148,24 @@ fn perf_stateful_chain_d_pivot_charts_shapes_ime_combo() {
     // 64 continuous interactive frames during active background recalc
     for step in 0..8u32 {
         // Re-trigger interactive bg recalc if previous finished so bg recalc overlaps typing
-        if step > 0 && step % 3 == 0 && !h.app.tasks.recalc_pending() {
+        if step > 0 && step % 3 == 0 && !recalc_in_flight(&h.app) {
             h.app.sel = (0, 0);
             h.app.sel_end = (0, 0);
-            h.app.begin_edit(Some(format!("{}", 42.5_f64 + step as f64)));
-            let _ = h.app.commit_edit(None);
+            h.app.ensure_visible();
+            let next_a1 = 42.5_f64 + step as f64;
+            h.app.begin_edit(Some(format!("{next_a1}")));
+            assert!(
+                h.app.commit_edit(None),
+                "re-triggering A1 edit at step {step} must succeed"
+            );
+            final_a1 = next_a1;
         }
         let target_r = 2 + step;
         h.app.sel = (target_r, 5);
         h.app.sel_end = (target_r, 5);
+        h.app.ensure_visible();
 
-        // 1) Direct Chinese IME composition & commit
+        // 1) Direct Chinese IME composition & commit into F3:F10
         for evs in [
             vec![
                 egui::Event::Ime(egui::ImeEvent::Enabled),
@@ -3073,26 +3182,40 @@ fn perf_stateful_chain_d_pivot_charts_shapes_ime_combo() {
                 key_ev(Key::Enter, false, Modifiers::NONE),
             ],
         ] {
-            if h.app.tasks.recalc_pending() {
+            if recalc_in_flight(&h.app) {
                 frames_during_bg_recalc += 1;
             }
             typing_frames.push(h.run_frame_only(evs, Modifiers::NONE));
         }
-        ime_cycles += 1;
+        assert!(
+            h.app.editing.is_none(),
+            "IME Enter at F{} must finish editing",
+            target_r + 1
+        );
+        if h.app.wb.sheet(2).value(target_r, 5) == Value::text("财务复核") {
+            ime_cycles += 1;
+        }
 
-        // 2) Rapid formula typing into adjacent col G + Enter commit
+        // 2) Rapid formula typing into adjacent col G (G3:G10) + Enter commit
         h.app.sel = (target_r, 6);
         h.app.sel_end = (target_r, 6);
+        h.app.ensure_visible();
         let fml_chars = format!("=SUM(A{}:D{})", target_r + 1, target_r + 1);
         h.app.begin_edit(Some("=".into()));
-        if h.app.tasks.recalc_pending() {
+        if recalc_in_flight(&h.app) {
             frames_during_bg_recalc += 1;
         }
         typing_frames.push(h.run_frame_only(
             vec![egui::Event::Text(fml_chars[1..].to_owned())],
             Modifiers::NONE,
         ));
-        if h.app.tasks.recalc_pending() {
+        assert_eq!(
+            h.app.editing.as_ref().map(|e| e.buf.as_str()),
+            Some(fml_chars.as_str()),
+            "formula typing at G{} must populate the inline editor buffer",
+            target_r + 1
+        );
+        if recalc_in_flight(&h.app) {
             frames_during_bg_recalc += 1;
         }
         typing_frames.push(h.run_frame_only(
@@ -3102,9 +3225,14 @@ fn perf_stateful_chain_d_pivot_charts_shapes_ime_combo() {
             ],
             Modifiers::NONE,
         ));
+        assert!(
+            h.app.editing.is_none(),
+            "formula Enter at G{} must commit and close editor",
+            target_r + 1
+        );
 
         // 3) Overlaid cursor arrow moves + wheel scroll frames
-        if h.app.tasks.recalc_pending() {
+        if recalc_in_flight(&h.app) {
             frames_during_bg_recalc += 1;
         }
         typing_frames.push(h.run_frame_only(
@@ -3114,17 +3242,91 @@ fn perf_stateful_chain_d_pivot_charts_shapes_ime_combo() {
             ],
             Modifiers::NONE,
         ));
-        if h.app.tasks.recalc_pending() {
+        if recalc_in_flight(&h.app) {
             frames_during_bg_recalc += 1;
         }
         typing_frames.push(h.wheel_frame(center, Vec2::new(0.0_f32, -80.0_f32), Modifiers::NONE));
     }
 
-    // Drain any remaining background recalc cleanly
+    // Drain any remaining background recalc cleanly and assert 0 pending tasks remain
     let dl_end = Instant::now() + Duration::from_secs(30);
-    while h.app.tasks.recalc_pending() && Instant::now() < dl_end {
+    while recalc_in_flight(&h.app) && Instant::now() < dl_end {
         let _ = h.run_frame_only(vec![], Modifiers::NONE);
         std::thread::sleep(Duration::from_millis(1));
+    }
+    assert!(
+        !recalc_in_flight(&h.app) && !h.app.tasks.busy,
+        "background recalc must drain completely with 0 pending tasks (recalc_pending={}, bg_rx={}, deps_pending={}, busy={})",
+        h.app.tasks.recalc_pending(),
+        h.app.doc.calc.bg_recalc_rx.is_some(),
+        h.app.doc.calc.deps_pending,
+        h.app.tasks.busy,
+    );
+    assert_eq!(
+        ime_cycles, 8,
+        "all 8 IME composition cycles must actually commit into F3:F10"
+    );
+    assert!(
+        bg_active_at_start || frames_during_bg_recalc > 0,
+        "editing A1 on 8,000-formula heavy sheet must exercise real background recalc activity (bg_active_at_start={bg_active_at_start}, frames_during_bg_recalc={frames_during_bg_recalc})"
+    );
+
+    // Verify Sheet 2 A2 actually recalculated against updated A1 & mutated 万行源数据, and verify every F3:F10 & G3:G10 cell
+    {
+        let sh1 = h.app.wb.sheet(1);
+        let sh2 = h.app.wb.sheet(2);
+        let mut expected_sumifs = 0.0_f64;
+        let mut expected_window = 0.0_f64;
+        for r in 1..=n_src_rows {
+            if let Value::Number(v) = sh1.value(r, 4) {
+                if sh1.value(r, 1) == Value::text("华东") {
+                    expected_sumifs += v;
+                }
+                if r <= 120 {
+                    expected_window += v;
+                }
+            }
+        }
+        let expected_a2 = expected_sumifs + expected_window + final_a1;
+        let Value::Number(a2_after) = sh2.value(1, 0) else {
+            panic!("Sheet 2 A2 must evaluate to a number after recalc, got {:?}", sh2.value(1, 0));
+        };
+        assert!(
+            (a2_after - a2_before).abs() > 1.0 && (a2_after - expected_a2).abs() < 1e-2,
+            "Sheet 2 A2 must recalculate accurately: before={a2_before}, after={a2_after}, expected={expected_a2}"
+        );
+        for r in 2..10u32 {
+            assert_eq!(
+                sh2.value(r, 5),
+                Value::text("财务复核"),
+                "F{} must hold committed Chinese IME text",
+                r + 1
+            );
+            let expected_fml = format!("=SUM(A{}:D{})", r + 1, r + 1);
+            assert_eq!(
+                sh2.formula_of(r, 6),
+                Some(expected_fml.as_str()),
+                "G{} must hold committed SUM formula",
+                r + 1
+            );
+            let mut row_sum = 0.0_f64;
+            for c in 0..4u32 {
+                match sh2.value(r, c) {
+                    Value::Number(v) if v.is_finite() => row_sum += v,
+                    other => panic!("Sheet 2 ({r}, {c}) must be a finite number, got {other:?}"),
+                }
+            }
+            match sh2.value(r, 6) {
+                Value::Number(g_val) if g_val.is_finite() => {
+                    assert!(
+                        (g_val - row_sum).abs() < 1e-2,
+                        "G{} formula result mismatch: got={g_val}, expected={row_sum}",
+                        r + 1
+                    );
+                }
+                other => panic!("G{} must evaluate to finite number, got {other:?}", r + 1),
+            }
+        }
     }
 
     emit_chain_json(

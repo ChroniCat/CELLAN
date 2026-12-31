@@ -7076,8 +7076,14 @@ fn protection_keeps_formula_area_locked_and_lets_permitted_actions_through() {
 #[test]
 fn hidden_formula_is_masked_only_while_protected() {
     use sheetcore::protection::{ProtPerms, SheetProtection};
-    let env = crate::test_env::TestEnv::new("c15_hidden_fx");
-    let mut app = seeded_app(&env);
+    let _env = crate::test_env::TestEnv::new("c15_hidden_fx");
+    let ctx = egui::Context::default();
+    ctx.enable_accesskit();
+    let mut app = SheetApp::new_with_context(&ctx, None);
+    app.workspace.show_start = false;
+    app.workspace.has_open_workbook = true;
+    app.app.show_formula_bar = true;
+    app.app.prefs.name_onboarded = true;
     app.wb.sheet_mut(0).set(
         0,
         0,
@@ -7091,23 +7097,109 @@ fn hidden_formula_is_masked_only_while_protected() {
     st.hidden = true;
     let id = app.wb.styles.intern(st);
     app.wb.sheet_mut(0).set_style(0, 0, id);
+    app.sel = (0, 0);
+    app.sel_end = (0, 0);
 
-    let masked = |app: &SheetApp| -> bool {
-        let si = app.sheet_idx;
-        app.wb.sheet(si).protection.is_some() && {
-            let sid = app.wb.sheet(si).style_of(0, 0);
-            app.wb.styles.get(sid).hidden
+    fn gather_texts(shape: &egui::Shape, out: &mut Vec<String>) {
+        match shape {
+            egui::Shape::Text(t) => out.push(t.galley.text().to_owned()),
+            egui::Shape::Vec(v) => {
+                for child in v {
+                    gather_texts(child, out);
+                }
+            }
+            _ => {}
         }
+    }
+
+    let mut a11y_nodes: std::collections::HashMap<egui::accesskit::NodeId, egui::accesskit::Node> =
+        std::collections::HashMap::new();
+    let mut render_fx = |app: &mut SheetApp| -> (String, Vec<String>) {
+        let mut frame = eframe::Frame::_new_kittest();
+        let out = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(1280.0, 800.0),
+                )),
+                ..Default::default()
+            },
+            |ctx| eframe::App::update(app, ctx, &mut frame),
+        );
+        if let Some(upd) = out.platform_output.accesskit_update {
+            for (nid, node) in upd.nodes {
+                a11y_nodes.insert(nid, node);
+            }
+        }
+        let mut texts = Vec::new();
+        for cs in &out.shapes {
+            gather_texts(&cs.shape, &mut texts);
+        }
+        let fx_a11y = a11y_nodes
+            .values()
+            .find(|n| n.label() == Some("编辑栏"))
+            .expect("全帧渲染必须生成编辑栏无障碍节点")
+            .value()
+            .unwrap_or("")
+            .to_owned();
+        (fx_a11y, texts)
     };
-    assert!(!masked(&app), "未保护时隐藏公式不生效");
+
+    // 1) 未保护时：即使单元格设置了 hidden=true，公式栏仍完整展示公式
+    let (fx_unprotected, texts_unprotected) = render_fx(&mut app);
+    assert_eq!(fx_unprotected, "=1+2", "未保护时编辑栏应显示公式");
+    assert!(
+        texts_unprotected.iter().any(|t| t == "=1+2"),
+        "未保护时编辑栏绘制文本应包含 =1+2：{texts_unprotected:?}"
+    );
+    assert_eq!(
+        app.caches
+            .normal_page_breaks
+            .formula_bar
+            .as_ref()
+            .map(|(_, t)| t.as_ref()),
+        Some("=1+2"),
+        "未保护时编辑栏空闲缓存应为 =1+2"
+    );
+
+    // 2) 受保护 + hidden=true：公式栏必须真正隐藏公式文本
     let mut prot = SheetProtection::default();
     prot.sheet = true;
     prot.perms = ProtPerms::select_only();
     app.wb.sheet_mut(0).protection = Some(prot);
-    assert!(masked(&app), "受保护 + 隐藏公式时公式栏应为空");
+    let (fx_protected, texts_protected) = render_fx(&mut app);
+    assert_eq!(fx_protected, "", "受保护 + 隐藏公式时编辑栏应为空");
+    assert!(
+        !texts_protected.iter().any(|t| t == "=1+2"),
+        "受保护 + 隐藏公式时编辑栏不得绘制公式文本：{texts_protected:?}"
+    );
+    assert_eq!(
+        app.caches
+            .normal_page_breaks
+            .formula_bar
+            .as_ref()
+            .map(|(_, t)| t.as_ref()),
+        Some(""),
+        "受保护 + 隐藏公式时编辑栏空闲缓存应为空"
+    );
+
+    // 3) 撤销保护后：公式栏恢复展示原公式
     app.wb.sheet_mut(0).protection = None;
-    assert!(!masked(&app), "撤销保护后公式恢复可见");
-    drop(env);
+    let (fx_restored, texts_restored) = render_fx(&mut app);
+    assert_eq!(fx_restored, "=1+2", "撤销保护后编辑栏应恢复显示公式");
+    assert!(
+        texts_restored.iter().any(|t| t == "=1+2"),
+        "撤销保护后编辑栏绘制文本应恢复包含 =1+2：{texts_restored:?}"
+    );
+    assert_eq!(
+        app.caches
+            .normal_page_breaks
+            .formula_bar
+            .as_ref()
+            .map(|(_, t)| t.as_ref()),
+        Some("=1+2"),
+        "撤销保护后编辑栏空闲缓存应恢复为 =1+2"
+    );
 }
 /// UI-03：受保护时清除按钮/多选清除/格式/快速排序都不能改数据、样式、undo 或 dirty。
 #[test]
@@ -9813,29 +9905,52 @@ fn dv_information_escape_cancels_without_write_or_undo() {
 
 #[test]
 fn dv_information_cancel_button_discards_entry() {
+    let _env = crate::test_env::TestEnv::new("dv-info-cancel-btn");
     let ctx = egui::Context::default();
     let mut app = app_with_rule(&ctx, sheetcore::dv::DvStyle::Information, true);
+    app.wb.dirty = false;
     app.sel = (1, 1);
     app.editing = Some(EditState::new("99".into()));
     ui_frame(&mut app, &ctx, vec![key_event(egui::Key::Enter, false)]);
-    let before = app.undo.depth();
+    assert!(
+        app.editor.dv_alert.as_ref().is_some_and(|a| a.info_only),
+        "越界值 99 必须弹出信息提示框"
+    );
+    assert_eq!(app.wb.sheet(0).value(1, 1), Value::Empty, "确认前不能写入");
+    assert_eq!(app.undo.depth(), (0, 0), "确认前不能留下撤销记录");
+    assert!(!app.wb.dirty, "确认前文档不能标脏");
+
     // 提示框里的“取消”按钮走的是同一个 resolve_dv_alert
     app.resolve_dv_alert(DvAlertChoice::Cancel);
+    assert!(app.editor.dv_alert.is_none(), "取消后必须关闭提示框");
     assert_eq!(app.wb.sheet(0).value(1, 1), Value::Empty, "取消按钮不写入");
-    assert_eq!(app.undo.depth(), before);
-    assert!(!app.wb.dirty || app.wb.sheet(0).value(1, 1) == Value::Empty);
+    assert_eq!(app.undo.depth(), (0, 0), "取消不能留下撤销记录");
+    assert!(!app.wb.dirty, "取消不能把文档标脏");
 }
 
 #[test]
 fn dv_information_ok_button_writes_once() {
+    let _env = crate::test_env::TestEnv::new("dv-info-ok-btn");
     let ctx = egui::Context::default();
     let mut app = app_with_rule(&ctx, sheetcore::dv::DvStyle::Information, true);
+    app.wb.dirty = false;
     app.sel = (1, 1);
-    app.editing = Some(EditState::new("7".into()));
+    // 规则范围 1..=10，输入越界值 99 以真正触发信息提示框
+    app.editing = Some(EditState::new("99".into()));
     ui_frame(&mut app, &ctx, vec![key_event(egui::Key::Enter, false)]);
+    assert!(
+        app.editor.dv_alert.as_ref().is_some_and(|a| a.info_only),
+        "越界值 99 必须弹出信息提示框，否则 resolve_dv_alert 将退化为空操作"
+    );
+    assert_eq!(app.wb.sheet(0).value(1, 1), Value::Empty, "点确定前不能提前写入");
+    assert_eq!(app.undo.depth(), (0, 0), "点确定前不能提前记撤销");
+    assert!(!app.wb.dirty, "点确定前文档不能标脏");
+
     app.resolve_dv_alert(DvAlertChoice::Primary);
-    assert_eq!(app.wb.sheet(0).value(1, 1), Value::Number(7.0), "确定后写入");
+    assert!(app.editor.dv_alert.is_none(), "确定后必须关闭提示框");
+    assert_eq!(app.wb.sheet(0).value(1, 1), Value::Number(99.0), "确定后写入 99");
     assert_eq!(app.undo.depth(), (1, 0), "只留一条撤销");
+    assert!(app.wb.dirty, "确定写入后文档应标脏");
 }
 
 #[test]
@@ -13110,10 +13225,18 @@ fn click_matrix_every_ribbon_action_is_handled() {
 
 #[test]
 fn background_recalc_exposes_progress_and_honours_cancel() {
-    use std::sync::atomic::Ordering;
+    use std::sync::{
+        Arc,
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+        mpsc::TryRecvError,
+    };
+    let _env = crate::test_env::TestEnv::new("bg-recalc-progress-cancel");
+
+    // (a) 真实多块滑动汇总公式后台重算：校验进度总数暴露 + 官方 cancel_manual_recalc 取消回执与零写回
     let mut app = app();
-    // 2 万个公式，足够在取消之前跑起来
-    for r in 0..20_000u32 {
+    let formula_rows = 6_000u32;
+    let window = 100u32;
+    for r in 0..(formula_rows + window) {
         app.wb.sheets[0].set(
             r,
             0,
@@ -13122,50 +13245,142 @@ fn background_recalc_exposes_progress_and_honours_cancel() {
                 formula: None,
             },
         );
+    }
+    for r in 0..formula_rows {
         app.wb.sheets[0].set(
             r,
             1,
             sheetcore::Cell {
                 value: sheetcore::Value::Empty,
-                formula: Some(format!("=A{}+1", r + 1).into()),
+                formula: Some(format!("=SUM(A{}:A{})", r + 1, r + window).into()),
             },
         );
     }
     app.recalc_async(None);
     let cancel = app.tasks.recalc_cancel.clone().expect("没有登记取消标志");
+    let done = app.tasks.recalc_done.clone().expect("没有登记已完成计数");
     let total = app.tasks.recalc_total.clone().expect("没有登记进度总数");
     assert!(app.tasks.busy, "后台重算没有把 busy 置位，界面会以为空闲");
 
-    // 等它跑起来（至少写进一次总进度）
+    // 等后台重算写入总进度（不再依赖静默跳过 RecalcedWb 的竞态循环）
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
     let mut saw_total = false;
-    for _ in 0..200 {
+    while std::time::Instant::now() < deadline {
         if total.load(Ordering::Relaxed) > 0 {
             saw_total = true;
             break;
         }
-        std::thread::sleep(std::time::Duration::from_millis(5));
+        std::thread::sleep(std::time::Duration::from_millis(2));
     }
     assert!(saw_total, "重算没有暴露总进度，状态栏无从显示 x/y");
+    assert_eq!(
+        total.load(Ordering::Relaxed),
+        formula_rows as usize,
+        "进度总数应等于公式格数量"
+    );
 
-    // 取消：必须在收尾消息里拿到 RecalcCancelled
-    cancel.store(true, Ordering::Relaxed);
-    let mut got_cancel = false;
-    for _ in 0..400 {
-        let msg = app
-            .tasks
-            .open_rx
-            .as_ref()
-            .and_then(|rx| rx.try_recv().ok());
-        match msg {
-            Some(crate::OpenMsg::RecalcCancelled) => {
-                got_cancel = true;
-                break;
+    // 通过官方取消入口 cancel_manual_recalc 取消，确保无论任务仍在运行还是刚入队完成回执，
+    // 通道中仅出现 RecalcCancelled，绝不采纳旧重算结果
+    assert!(app.tasks.cancel_manual_recalc(), "官方取消入口应返回 true");
+    assert!(cancel.load(Ordering::Relaxed), "取消标志必须立即置位");
+    assert!(done.load(Ordering::Relaxed) <= formula_rows as usize);
+    app.poll_open();
+    assert!(!app.tasks.busy, "取消回执消费后必须退出 busy，避免界面一直转圈");
+    assert!(app.tasks.open_rx.is_none(), "取消回执消费后必须清空 open_rx");
+    assert!(app.tasks.recalc_cancel.is_none(), "取消后必须清理取消标志");
+    assert!(
+        app.status.contains("已取消重算"),
+        "取消后状态栏应明确提示已取消：{}",
+        app.status
+    );
+    assert_eq!(
+        app.wb.sheet(0).value(0, 1),
+        sheetcore::Value::Empty,
+        "被取消的重算不得把结果写回工作簿"
+    );
+
+    // (b) 确定性已入队完成回执竞态：通道里已排入 RecalcedWb，调用官方取消入口后不得忽略完成消息，
+    //     必须精准替换成唯一 RecalcCancelled 且 poll_open 保持原值不写回
+    let mut app_queued = crate::edit_regression_tests::app();
+    app_queued.wb.sheets[0].set(0, 0, number(10.0));
+    app_queued.wb.sheets[0].set(0, 1, formula("=A1+1"));
+    let mut finished_wb = app_queued.wb.clone();
+    sheetcore::formula::recalc_all(&mut finished_wb);
+    assert_eq!(finished_wb.sheet(0).value(0, 1), sheetcore::Value::Number(11.0));
+    let finished_deps = sheetcore::formula::deps::Deps::build(&finished_wb);
+
+    let (tx, rx) = std::sync::mpsc::channel();
+    tx.send(crate::OpenMsg::RecalcedWb(
+        Box::new(finished_wb.clone()),
+        Box::new(finished_deps.clone()),
+        app_queued.workspace.wb_epoch,
+        app_queued.doc_gen,
+        true,
+    ))
+    .unwrap();
+    let queued_flag = Arc::new(AtomicBool::new(false));
+    app_queued.tasks.open_rx = Some(rx);
+    app_queued.tasks.busy = true;
+    app_queued.tasks.recalc_cancel = Some(queued_flag.clone());
+    assert!(app_queued.tasks.cancel_manual_recalc());
+    assert!(queued_flag.load(Ordering::Relaxed));
+    // 严格校验通道首条消息就是 RecalcCancelled（禁止忽略 RecalcedWb 或其他意外消息）
+    {
+        let mut probe_tasks = crate::document_tasks::DocumentTasks::default();
+        let (ptx, prx) = std::sync::mpsc::channel();
+        ptx.send(crate::OpenMsg::RecalcedWb(
+            Box::new(finished_wb),
+            Box::new(finished_deps),
+            app_queued.workspace.wb_epoch,
+            app_queued.doc_gen,
+            true,
+        ))
+        .unwrap();
+        probe_tasks.open_rx = Some(prx);
+        probe_tasks.busy = true;
+        probe_tasks.recalc_cancel = Some(Arc::new(AtomicBool::new(false)));
+        assert!(probe_tasks.cancel_manual_recalc());
+        let rx_after = probe_tasks.open_rx.take().expect("取消通道必须存在");
+        match rx_after.try_recv() {
+            Ok(crate::OpenMsg::RecalcCancelled) => {}
+            Ok(crate::OpenMsg::RecalcedWb(..)) => {
+                panic!("期望 RecalcCancelled，但收到已入队的 RecalcedWb")
             }
-            Some(_) => continue,
-            None => std::thread::sleep(std::time::Duration::from_millis(5)),
+            Ok(_) => panic!("期望 RecalcCancelled，但收到意外的 OpenMsg 变体"),
+            Err(e) => panic!("期望立即可读 RecalcCancelled，实际：{e:?}"),
         }
+        assert!(
+            matches!(rx_after.try_recv(), Err(TryRecvError::Disconnected)),
+            "取消替换通道不得残留额外消息"
+        );
     }
-    assert!(got_cancel, "取消后没有回 RecalcCancelled，界面会一直转圈");
+    app_queued.poll_open();
+    assert!(!app_queued.tasks.busy, "已入队完成被取消后也必须退出 busy");
+    assert!(app_queued.tasks.open_rx.is_none());
+    assert_eq!(
+        app_queued.wb.sheet(0).value(0, 1),
+        sheetcore::Value::Empty,
+        "已入队但被取消的 RecalcedWb 绝不能采纳到工作簿"
+    );
+
+    // (c) 核心公式引擎取消检查点确定性验证：预置取消标志时立即中止并标 calc_pending
+    let mut wb_core = sheetcore::Workbook::new_blank();
+    wb_core.sheets[0].set(0, 0, number(5.0));
+    wb_core.sheets[0].set(0, 1, formula("=A1*2"));
+    wb_core.sheets[0].set(1, 1, formula("=B1+1"));
+    let pre_cancel = AtomicBool::new(true);
+    let done_core = AtomicUsize::new(99);
+    let total_core = AtomicUsize::new(0);
+    let completed = sheetcore::formula::recalc_all_force_impl(
+        &mut wb_core,
+        Some(&pre_cancel),
+        Some((&done_core, &total_core)),
+    );
+    assert!(!completed, "已取消标志必须让核心重算立即返回 false");
+    assert!(wb_core.calc_pending, "取消后必须保留 calc_pending");
+    assert_eq!(total_core.load(Ordering::Relaxed), 2);
+    assert_eq!(done_core.load(Ordering::Relaxed), 0);
+    assert_eq!(wb_core.sheet(0).value(0, 1), sheetcore::Value::Empty);
 }
 
 #[test]
@@ -13805,8 +14020,14 @@ fn background_save_finishes_in_its_own_tab_after_switching() {
 
 #[test]
 fn switching_tabs_cancels_inflight_recalc_and_keeps_other_doc_intact() {
+    let _env = crate::test_env::TestEnv::new("switch-tabs-cancel-recalc");
     let ctx = egui::Context::default();
     let mut app = SheetApp::new_with_context(&ctx, None);
+    app.workspace.show_start = false;
+    app.workspace.has_open_workbook = true;
+    app.app.autosave = false;
+    app.app.prefs.autorecover = false;
+    app.app.prefs.name_onboarded = true;
     app.wb.sheet_mut(0).set(0, 0, text("1"));
     // 长链：A2=A1+1 … A20001=A20000+1，够让后面切标签时它还没算完
     for r in 1..20_000u32 {
@@ -13841,20 +14062,40 @@ fn switching_tabs_cancels_inflight_recalc_and_keeps_other_doc_intact() {
         TabSlot::Active => panic!("旧文档应被挂起成 Parked"),
     }
 
-    // 新文档写值，等几帧确认没有被旧结果覆盖
+    // 新文档写值，并通过真实 SheetApp 整窗帧循环驱动主/后台标签轮询，直到两个标签的后台任务全部收口
     app.sel = (0, 0);
     app.sel_end = (0, 0);
     app.editing = Some(EditState::new("newdoc".into()));
     app.commit_edit(None);
-    for _ in 0..40 {
-        std::thread::sleep(std::time::Duration::from_millis(15));
-        let mut input = egui::RawInput::default();
-        input.screen_rect = Some(egui::Rect::from_min_size(
-            egui::Pos2::ZERO,
-            egui::vec2(900.0, 700.0),
-        ));
-        let _ = ctx.run(input, |_c| {});
+
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    let mut settled = false;
+    while std::time::Instant::now() < deadline {
+        ui_frame(&mut app, &ctx, vec![]);
+        let active_idle = !app.tasks.busy
+            && app.tasks.open_rx.is_none()
+            && app.tasks.recalc_cancel.is_none()
+            && !app.tasks.recalc_pending()
+            && app.doc.calc.bg_recalc_rx.is_none();
+        let parked_idle = match &app.workspace.tabs[0] {
+            TabSlot::Parked(doc) => {
+                !doc.core.tasks.busy
+                    && doc.core.tasks.open_rx.is_none()
+                    && doc.core.tasks.recalc_cancel.is_none()
+                    && doc.state.calc.bg_recalc_rx.is_none()
+            }
+            TabSlot::Active => false,
+        };
+        if active_idle && parked_idle {
+            settled = true;
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(5));
     }
+    assert!(settled, "真实帧轮询必须在超时前处理完两个标签的后台重算消息并退出 busy");
+
+    // 校验新标签（Tab 1）最终状态：无 busy 且未被旧文档结果污染
+    assert!(!app.tasks.busy && app.tasks.open_rx.is_none());
     assert_eq!(
         app.wb.sheet(0).get(0, 0).map(|c| c.value.display()),
         Some("newdoc".to_string()),
@@ -13864,6 +14105,29 @@ fn switching_tabs_cancels_inflight_recalc_and_keeps_other_doc_intact() {
         app.wb.sheet(0).get(1, 0).map(|c| c.value.display()),
         None,
         "新文档被塞进了旧文档的公式结果"
+    );
+
+    // 切回旧标签（Tab 0）并跑一帧真实更新：旧文档应处于非 busy 且保持被取消前的原始未写回状态
+    app.switch_tab(0);
+    ui_frame(&mut app, &ctx, vec![]);
+    assert!(
+        !app.tasks.busy && app.tasks.open_rx.is_none() && app.tasks.recalc_cancel.is_none(),
+        "切回旧标签后必须保持非 busy 且取消回执已彻底消费"
+    );
+    assert_eq!(
+        app.wb.sheet(0).get(0, 0).map(|c| c.value.display()),
+        Some("1".to_string()),
+        "旧文档 A1 应保持原值 1"
+    );
+    assert_eq!(
+        app.wb.sheet(0).formula_of(1, 0),
+        Some("=A1+1"),
+        "旧文档公式应完整保留"
+    );
+    assert_eq!(
+        app.wb.sheet(0).value(1, 0),
+        Value::Empty,
+        "被取消的旧文档重算不得把结果写回 A2"
     );
 }
 
@@ -16082,6 +16346,22 @@ fn v180_a5_name_box_defined_name_persists_after_xlsx_save() {
 /// A6 (P2): 重叠区域“选择性粘贴批注”（A1:A2 贴到 A2），A2 与 A3 应分别得到“甲”和“乙”。
 #[test]
 fn v180_a6_overlapping_paste_special_comments_preserves_all_notes() {
+    #[repr(u8)]
+    #[derive(Clone, Copy, Debug)]
+    enum PasteSpecial {
+        Comments = 8,
+    }
+    impl PasteSpecial {
+        fn kind(self) -> u8 {
+            let code = self as u8;
+            assert_eq!(
+                sheetcore::transfer::TransferOpKind::from_paste_special_kind(code),
+                Some(sheetcore::transfer::TransferOpKind::PasteComments)
+            );
+            code
+        }
+    }
+
     let _env = crate::test_env::TestEnv::new("v180-a6-overlap-notes");
     let ctx = egui::Context::default();
     let mut app = app();
@@ -16104,12 +16384,14 @@ fn v180_a6_overlapping_paste_special_comments_preserves_all_notes() {
 
     app.sel = (1, 0);
     app.sel_end = (1, 0);
-    app.dialogs.cell_sheet.ps_kind = 8; // 仅批注
+    app.dialogs.cell_sheet.ps_kind = PasteSpecial::Comments.kind();
     app.paste_special_apply_text(&ctx, None);
 
     let sh = app.wb.sheet(0);
     assert_eq!(sh.notes.get(&sheetcore::CellRef::new(1, 0)).map(|n| n.text.as_str()), Some("甲"));
     assert_eq!(sh.notes.get(&sheetcore::CellRef::new(2, 0)).map(|n| n.text.as_str()), Some("乙"));
+    assert_eq!(sh.value(1, 0), Value::Text("r2".into()), "仅粘贴批注不得覆盖目标值");
+    assert_eq!(sh.value(2, 0), Value::Empty, "仅粘贴批注不得向空格写入值");
 }
 
 /// B4 (P1): Ctrl+Enter 批量填充公式时，必须按每格实际偏移后的公式校验数据验证。

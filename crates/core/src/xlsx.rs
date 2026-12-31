@@ -440,6 +440,21 @@ pub fn clear_fault_injections() {
     INJECT_SIDE_PANIC.lock().unwrap().clear();
 }
 
+/// 测试用：按文件路径注册可控 Office 转换桩，确定性验证 `LOAD_STAGE_OFFICE_CONVERT` 期间的取消与完成边界。
+#[doc(hidden)]
+pub use office::TestConvertHookGuard as OfficeConvertHookGuard;
+
+#[doc(hidden)]
+pub fn install_office_convert_hook(
+    path: &std::path::Path,
+    hook: impl Fn(&std::path::Path, &std::path::Path, Option<&LoadControl>) -> std::result::Result<(), String>
+        + Send
+        + Sync
+        + 'static,
+) -> OfficeConvertHookGuard {
+    office::install_test_convert_hook(path, hook)
+}
+
 fn injected(list: &std::sync::Mutex<Vec<std::path::PathBuf>>, path: &std::path::Path) -> bool {
     let p = canonical_or_self(path);
     list.lock().unwrap().iter().any(|x| *x == p)
@@ -912,10 +927,11 @@ fn load_document_contents_inner(
             // on open for .xls by default. The independent provider comparison
             // can explicitly request Office on a passive, inspected source.
             let is_biff8_xls = pf.format == 56 && pf.is_biff8;
+            let hook_active = office::has_test_convert_hook(path);
             let compare_provider = cfg!(feature = "office-provider-comparison") && is_biff8_xls && office_enabled
                 && !pf.has_vba && pf.biff8_relocatable
                 && std::env::var("CELLAN_BIFF8_PROVIDER").as_deref() == Ok("office");
-            if office_enabled && pf.can_use_office_directly() && (!is_biff8_xls || compare_provider) {
+            if (office_enabled || hook_active) && pf.can_use_office_directly() && (!is_biff8_xls || compare_provider || hook_active) {
                 crate::xls_read::validate_biff8_for_fallback(&pf.wb_stream)?;
                 office_attempted = true;
                 match office::load_preflighted(path, &pf, ctrl.clone()) {

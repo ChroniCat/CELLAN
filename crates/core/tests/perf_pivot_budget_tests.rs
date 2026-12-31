@@ -248,15 +248,76 @@ fn pivot_refresh_correctness_subtotals_filters_sorts_show_as_and_source_edit() {
     pred.rule.val2 = Some("2000".into());
     val_flt_model.options.row_ext[1].value_filter = Some((0, pred));
     let c_vf = compute_table_with_styles(&wb.sheets[0], &wb.styles, &val_flt_model);
+    let mut kept_stores: Vec<(String, f64, f64)> = Vec::new();
     for (i, r) in c_vf.grid.rows.iter().enumerate() {
         if c_vf.row_kinds_data[i] == PivotRowKind::Detail {
-            if let Value::Number(v) = r[c_vf.grid.row_depth] {
-                assert!(
-                    (1000.0..=2000.0).contains(&v),
-                    "value filter Between(1000, 2000) violated: {v}"
-                );
-            }
+            let store = r[1].display();
+            let sales = match &r[c_vf.grid.row_depth] {
+                Value::Number(v) => *v,
+                other => panic!("expected numeric Sales on value-filtered detail row {store}, got {other:?}"),
+            };
+            let qty = match &r[c_vf.grid.row_depth + 1] {
+                Value::Number(v) => *v,
+                other => panic!("expected numeric Qty on value-filtered detail row {store}, got {other:?}"),
+            };
+            assert!(
+                (1000.0..=2000.0).contains(&sales),
+                "value filter Between(1000, 2000) violated on {store}: {sales}"
+            );
+            kept_stores.push((store, sales, qty));
         }
+    }
+    // Exact fixture store sums: Store_A=1563, Store_B=1773, Store_C=1983 (kept); Store_D=2193 (excluded).
+    assert_eq!(
+        kept_stores,
+        vec![
+            ("Store_A".to_string(), 1563.0, 33.0),
+            ("Store_B".to_string(), 1773.0, 39.0),
+            ("Store_C".to_string(), 1983.0, 45.0),
+        ],
+        "Between(1000, 2000) must keep exactly Store_A/B/C with exact amounts and exclude Store_D (2193)"
+    );
+    let vf_gt_idx = c_vf
+        .grid
+        .grand_total_row
+        .expect("value-filtered pivot must include a grand total row");
+    assert_eq!(c_vf.row_kinds_data[vf_gt_idx], PivotRowKind::GrandTotal);
+    let vf_gt = &c_vf.grid.rows[vf_gt_idx];
+    assert_eq!(
+        vf_gt[c_vf.grid.row_depth],
+        Value::Number(1563.0 + 1773.0 + 1983.0),
+        "value-filtered grand total Sales must equal exact kept sum (5319)"
+    );
+    assert_eq!(
+        vf_gt[c_vf.grid.row_depth + 1],
+        Value::Number(33.0 + 39.0 + 45.0),
+        "value-filtered grand total Qty must equal exact kept sum (117)"
+    );
+
+    // Explicit negative case: empty-match range Between(5000, 6000) must yield 0 detail rows.
+    let mut empty_vf_model = val_flt_model.clone();
+    let mut empty_pred = PivotPredicate::new(CmpOp::Between, "5000");
+    empty_pred.rule.val2 = Some("6000".into());
+    empty_vf_model.options.row_ext[1].value_filter = Some((0, empty_pred));
+    let c_empty_vf = compute_table_with_styles(&wb.sheets[0], &wb.styles, &empty_vf_model);
+    let empty_details = c_empty_vf
+        .row_kinds_data
+        .iter()
+        .filter(|&&k| k == PivotRowKind::Detail)
+        .count();
+    assert_eq!(
+        empty_details, 0,
+        "Between(5000, 6000) matches no store and must return 0 detail rows"
+    );
+    if let Some(gt_idx) = c_empty_vf.grid.grand_total_row {
+        assert!(
+            matches!(
+                c_empty_vf.grid.rows[gt_idx][c_empty_vf.grid.row_depth],
+                Value::Empty | Value::Number(0.0)
+            ),
+            "empty-match grand total Sales must be Empty or 0, got {:?}",
+            c_empty_vf.grid.rows[gt_idx][c_empty_vf.grid.row_depth]
+        );
     }
 
     let mut date_model = base_model(last_row);
@@ -373,12 +434,31 @@ fn pivot_refresh_correctness_subtotals_filters_sorts_show_as_and_source_edit() {
             !sac.grid.rows.is_empty(),
             "ShowAs::{show_as:?} with ValuesAxis::Row must produce rows"
         );
-        if show_as == ShowAs::PercentOfTotal {
-            let gt = sac.grid.grand_total_row.unwrap();
-            let last_col = sac.grid.rows[gt].len() - 1;
-            if let Value::Number(pct) = sac.grid.rows[gt][last_col] {
-                assert!((pct - 1.0).abs() < 1e-6, "PercentOfTotal grand total must be 1.0, got {pct}");
-            }
+        let gt = sac
+            .grid
+            .grand_total_row
+            .unwrap_or_else(|| panic!("ShowAs::{show_as:?} with ValuesAxis::Row must have a grand total row"));
+        let last_col = sac.grid.rows[gt].len() - 1;
+        // Second grand total row (vi == 1, Qty with ShowAs::Normal) must ALWAYS equal exact numeric expected_qty!
+        assert_eq!(
+            sac.grid.rows[gt + 1][last_col],
+            Value::Number(expected_qty),
+            "ShowAs::{show_as:?}: Qty grand total must stay exact numeric expected_qty={expected_qty}"
+        );
+        match show_as {
+            ShowAs::PercentOfTotal
+            | ShowAs::PercentOfRow
+            | ShowAs::PercentOfColumn
+            | ShowAs::Index => match &sac.grid.rows[gt][last_col] {
+                Value::Number(v) => assert!(
+                    (*v - 1.0).abs() < 1e-6,
+                    "ShowAs::{show_as:?} grand total must be 1.0, got {v}"
+                ),
+                other => panic!(
+                    "ShowAs::{show_as:?} grand total must be Value::Number(1.0), got {other:?}"
+                ),
+            },
+            _ => {}
         }
     }
 

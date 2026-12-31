@@ -51,6 +51,54 @@ fn parses_rules_from_file() {
     assert!(has_expr, "应有公式规则");
 }
 
+fn verify_low_high_cf_overlays(
+    o50: &sheetcore::cf::Overlay,
+    o180: &sheetcore::cf::Overlay,
+    o320: &sheetcore::cf::Overlay,
+) -> Result<(), String> {
+    if o50.fill.is_some() {
+        return Err(format!("50 不该命中任何背景填充（包括大于 100 红底）: {:?}", o50.fill));
+    }
+    if o50.color.is_some() {
+        return Err(format!("50 不该命中深红字体: {:?}", o50.color));
+    }
+    if o180.fill != Some([255, 199, 206]) {
+        return Err(format!("180 应命中红底: {:?}", o180.fill));
+    }
+    if o180.color != Some([156, 0, 6]) {
+        return Err(format!("180 应命中深红字: {:?}", o180.color));
+    }
+    let Some((bar50, bar50_color)) = o50.bar else {
+        return Err("50 应有数据条".into());
+    };
+    let Some((bar180, _)) = o180.bar else {
+        return Err("180 应有数据条".into());
+    };
+    let Some((bar320, bar320_color)) = o320.bar else {
+        return Err("320 应有数据条".into());
+    };
+    if bar50.abs() >= 0.01 {
+        return Err(format!("50 是区间最小值，数据条比例应接近 0，实际={bar50}"));
+    }
+    if (bar180 - (130.0_f32 / 270.0_f32)).abs() >= 0.01 {
+        return Err(format!("180 数据条比例异常: {bar180}"));
+    }
+    if (bar320 - 1.0).abs() >= 0.01 {
+        return Err(format!("320 是区间最大值，数据条比例应接近 1，实际={bar320}"));
+    }
+    if !(bar50 < bar180 && bar180 < bar320) {
+        return Err(format!(
+            "数据条比例应严格递增 (50={bar50}, 180={bar180}, 320={bar320})"
+        ));
+    }
+    if bar50_color != bar320_color {
+        return Err(format!(
+            "同一数据条规则颜色应一致: {bar50_color:?} vs {bar320_color:?}"
+        ));
+    }
+    Ok(())
+}
+
 #[test]
 fn overlay_matches_values() {
     let Some(wb) = load() else { return };
@@ -59,16 +107,76 @@ fn overlay_matches_values() {
     let mut st = CfStats::default();
     compute_stats(cf, sheet, &mut st);
 
-    // B2=50 不该命中「大于100」；B3=180 该命中（红底）
+    // B2=50 不该命中「大于100」红底；B3=180 / B4=320 该命中（红底）
     let o50 = overlay_at(cf, &st, sheet, 1, 1, |_, _, _| false);
     let o180 = overlay_at(cf, &st, sheet, 2, 1, |_, _, _| false);
-    assert!(o50.fill.is_none() || o50.bar.is_some(), "50 不该被红底命中");
+    let o320 = overlay_at(cf, &st, sheet, 3, 1, |_, _, _| false);
+    assert!(o50.fill.is_none(), "50 不该被红底命中: {:?}", o50.fill);
+    assert_ne!(o50.fill, Some([255, 199, 206]), "50 绝不能命中高值红底");
+    assert!(o50.color.is_none(), "50 不该命中深红字体: {:?}", o50.color);
     assert_eq!(o180.fill, Some([255, 199, 206]), "180 应命中红底: {:?}", o180.fill);
     assert_eq!(o180.color, Some([156, 0, 6]), "180 应命中深红字");
-    // 数据条：50 是区间最小值，比例应接近 0；320 是最大值，比例 1
-    assert!(o50.bar.is_some(), "应有数据条");
+    assert_eq!(o320.fill, Some([255, 199, 206]), "320 应命中红底: {:?}", o320.fill);
+    // 数据条：50 是区间最小值，比例应接近 0 且严格小于 180 / 320；320 是最大值，比例 1
+    let (bar50_ratio, _) = o50.bar.expect("50 应有数据条");
+    let (bar180_ratio, _) = o180.bar.expect("180 应有数据条");
+    let (bar320_ratio, _) = o320.bar.expect("320 应有数据条");
+    assert!(bar50_ratio.abs() < 0.01, "50 数据条比例应接近 0: {bar50_ratio}");
+    assert!(bar50_ratio < bar180_ratio && bar180_ratio < bar320_ratio);
+    assert!((bar320_ratio - 1.0).abs() < 0.01);
+    verify_low_high_cf_overlays(&o50, &o180, &o320).unwrap();
+}
+
+#[test]
+fn m5p3d2_10_cf_low_value_negative_control_rejects_erroneous_red_fill_and_bad_bar_ratio() {
+    let Some(wb) = load() else { return };
+    let sheet = wb.sheet(0);
+    let cf = &sheet.cf;
+    let mut st = CfStats::default();
+    compute_stats(cf, sheet, &mut st);
+
+    let o50 = overlay_at(cf, &st, sheet, 1, 1, |_, _, _| false);
+    let o180 = overlay_at(cf, &st, sheet, 2, 1, |_, _, _| false);
     let o320 = overlay_at(cf, &st, sheet, 3, 1, |_, _, _| false);
-    assert!((o320.bar.unwrap().0 - 1.0).abs() < 0.01);
+    verify_low_high_cf_overlays(&o50, &o180, &o320).unwrap();
+
+    // Negative control 1: erroneous red fill alongside a valid databar must fail!
+    let mut bad_fill = o50.clone();
+    bad_fill.fill = Some([255, 199, 206]);
+    assert!(
+        verify_low_high_cf_overlays(&bad_fill, &o180, &o320).is_err(),
+        "erroneous red fill on low value 50 must be rejected even when databar is present"
+    );
+
+    // Negative control 2: mutating the CellIs threshold from >100 to >40 triggers real red fill on B2=50 and must fail!
+    let mut wb_bad_rule = wb.clone();
+    let mut mutated = false;
+    for block in &mut wb_bad_rule.sheets[0].cf.blocks {
+        for rule in &mut block.rules {
+            if let CfKind::CellIs { a, .. } = &mut rule.kind {
+                *a = "40".into();
+                mutated = true;
+            }
+        }
+    }
+    assert!(mutated, "fixture must contain CellIs rule");
+    let bad_sheet = wb_bad_rule.sheet(0);
+    let mut bad_st = CfStats::default();
+    compute_stats(&bad_sheet.cf, bad_sheet, &mut bad_st);
+    let bad_o50 = overlay_at(&bad_sheet.cf, &bad_st, bad_sheet, 1, 1, |_, _, _| false);
+    assert_eq!(bad_o50.fill, Some([255, 199, 206]));
+    assert!(
+        verify_low_high_cf_overlays(&bad_o50, &o180, &o320).is_err(),
+        "rule wrongly matching B2=50 with red fill must fail overlay check"
+    );
+
+    // Negative control 3: inflated low databar ratio (>= high ratio) must fail!
+    let mut bad_bar = o50.clone();
+    bad_bar.bar = Some((0.95, o50.bar.unwrap().1));
+    assert!(
+        verify_low_high_cf_overlays(&bad_bar, &o180, &o320).is_err(),
+        "bogus high databar ratio on low value 50 must be rejected"
+    );
 }
 
 #[test]

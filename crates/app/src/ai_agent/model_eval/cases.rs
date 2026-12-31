@@ -198,6 +198,15 @@ impl Question {
         }
     }
 
+    /// Expected `(outstanding_cents, unallocated_cents)` summary fields for cases
+    /// whose prompt explicitly requests a natural-language balance summary.
+    pub(super) fn expected_summary_balances(self) -> Option<(i64, i64)> {
+        match self {
+            Self::Installments => Some((7000, 500)),
+            _ => None,
+        }
+    }
+
     /// Built-in progressive-disclosure skill ID applicable to this evaluation case.
     pub(super) fn skill_id(self) -> &'static str {
         match self {

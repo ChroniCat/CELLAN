@@ -617,30 +617,246 @@ fn stored_number(path: &Path, sheet: usize, row: u16, col: u16) -> f64 {
     f64::from_le_bytes(bytes)
 }
 
-/// Every `INDEX` entry points at a `DBCELL` whose row and cell offsets lead to real records.
-fn assert_row_index(bytes: &[u8]) -> usize {
+fn is_biff_cell_record(tag: u16) -> bool {
+    matches!(
+        tag,
+        0x0201 // BLANK
+            | 0x00BE // MULBLANK
+            | 0x027E // RK
+            | 0x00BD // MULRK
+            | 0x0203 // NUMBER
+            | 0x00FD // LABELSST
+            | 0x0204 // LABEL
+            | 0x00D6 // RSTRING
+            | 0x0205 // BOOLERR
+            | 0x0006 // FORMULA
+    )
+}
+
+/// Strictly verify every `INDEX` entry points at a `DBCELL` whose `dbRtrw` and `rgwOff`
+/// match real `ROW` and cell record boundaries (never pointing at a `ROW` header or aux record).
+fn verify_row_index(bytes: &[u8]) -> Result<usize, String> {
     let all = records(bytes);
-    let find = |at: usize| all.iter().find(|r| r.0 == at).unwrap_or_else(|| panic!("no record at {at}"));
-    let long = |b: &[u8], at: usize| u32::from_le_bytes(b[at..at + 4].try_into().unwrap()) as usize;
+    let find = |at: usize| -> Result<(usize, u16, &[u8]), String> {
+        all.iter()
+            .copied()
+            .find(|r| r.0 == at)
+            .ok_or_else(|| format!("no record at {at}"))
+    };
+    let long = |b: &[u8], at: usize| -> Result<usize, String> {
+        let slice = b
+            .get(at..at + 4)
+            .ok_or_else(|| format!("truncated u32 at {at}"))?;
+        Ok(u32::from_le_bytes(slice.try_into().unwrap()) as usize)
+    };
     let mut blocks = 0;
     for index in all.iter().filter(|r| r.1 == INDEX) {
+        if index.2.len() < 16 || (index.2.len() - 16) % 4 != 0 {
+            return Err(format!("malformed INDEX body len={}", index.2.len()));
+        }
         for entry in index.2[16..].chunks_exact(4) {
-            let (at, tag, body) = *find(long(entry, 0));
-            assert_eq!(tag, DBCELL);
-            let first = at - long(body, 0);
-            assert_eq!(find(first).1, ROW);
-            // The first cell offset counts from the second ROW record.
-            let mut cell = first + 4 + find(first).2.len();
-            for offset in body[4..].chunks_exact(2) {
-                cell += usize::from(word(offset, 0));
-                let (at, tag, _) = *find(cell);
-                assert!(tag != ROW || at == cell, "cell offset {cell}");
-                assert!(!matches!(tag, INDEX | ARRAY | STRING), "offset leads to {tag:04x}");
+            let db_off = long(entry, 0)?;
+            let (at, tag, body) = find(db_off)?;
+            if tag != DBCELL {
+                return Err(format!("INDEX entry {db_off} points to {tag:04x}, expected DBCELL"));
+            }
+            if body.len() < 4 || (body.len() - 4) % 2 != 0 {
+                return Err(format!("malformed DBCELL body len={}", body.len()));
+            }
+            let db_rtrw = long(body, 0)?;
+            // Valid empty 32-row gap block has dbRtrw=0 and no rgwOff entries.
+            if db_rtrw == 0 && body.len() == 4 {
+                blocks += 1;
+                continue;
+            }
+            if db_rtrw == 0 {
+                return Err(format!("DBCELL at {at} has dbRtrw=0 with non-empty rgwOff"));
+            }
+            let first = at
+                .checked_sub(db_rtrw)
+                .ok_or_else(|| format!("DBCELL at {at} dbRtrw={db_rtrw} underflows"))?;
+            let first_rec = find(first)?;
+            if first_rec.1 != ROW {
+                return Err(format!(
+                    "DBCELL first row target {first} has tag {:04x}, expected ROW",
+                    first_rec.1
+                ));
+            }
+            let block_recs: Vec<(usize, u16, &[u8])> = all
+                .iter()
+                .copied()
+                .filter(|&(o, _, _)| o >= first && o < at)
+                .collect();
+            let row_cnt = block_recs.iter().take_while(|r| r.1 == ROW).count();
+            if !(1..=32).contains(&row_cnt) {
+                return Err(format!("invalid ROW block count {row_cnt} before DBCELL at {at}"));
+            }
+            if body.len() != 4 + 2 * row_cnt {
+                return Err(format!(
+                    "DBCELL at {at} body len {} != 4 + 2*{row_cnt}",
+                    body.len()
+                ));
+            }
+            let mut row_ids = Vec::with_capacity(row_cnt);
+            let mut row_lens = std::collections::HashMap::<u16, usize>::with_capacity(row_cnt);
+            for &(_, _, rbody) in &block_recs[..row_cnt] {
+                if rbody.len() < 2 {
+                    return Err("truncated ROW record".into());
+                }
+                let rw = word(rbody, 0);
+                row_ids.push(rw);
+                row_lens.insert(rw, 0);
+            }
+            let mut cur_r: Option<u16> = None;
+            for &(o, rtag, rbody) in &block_recs[row_cnt..] {
+                if rtag == ROW {
+                    return Err(format!("interleaved ROW at {o} inside cell block before DBCELL {at}"));
+                }
+                if is_biff_cell_record(rtag) {
+                    if rbody.len() < 2 {
+                        return Err(format!("truncated cell record {rtag:04x} at {o}"));
+                    }
+                    let rw = word(rbody, 0);
+                    if !row_lens.contains_key(&rw) {
+                        return Err(format!(
+                            "cell record {rtag:04x} at {o} belongs to row {rw} not in block {row_ids:?}"
+                        ));
+                    }
+                    cur_r = Some(rw);
+                }
+                let rw = cur_r.ok_or_else(|| {
+                    format!("orphan aux record {rtag:04x} at {o} before first cell in DBCELL {at}")
+                })?;
+                *row_lens.get_mut(&rw).unwrap() += 4 + rbody.len();
+            }
+
+            let actual_rgw: Vec<u16> = body[4..]
+                .chunks_exact(2)
+                .map(|c| word(c, 0))
+                .collect();
+            let first_cell_off: usize = block_recs[1..row_cnt]
+                .iter()
+                .map(|r| 4 + r.2.len())
+                .sum();
+            let mut expected_rgw = Vec::with_capacity(row_cnt);
+            expected_rgw.push(
+                u16::try_from(first_cell_off)
+                    .map_err(|_| format!("first cell offset overflow: {first_cell_off}"))?,
+            );
+            for j in 0..row_cnt - 1 {
+                let len = row_lens[&row_ids[j]];
+                expected_rgw.push(
+                    u16::try_from(len).map_err(|_| format!("row {j} cell len overflow: {len}"))?,
+                );
+            }
+            if actual_rgw != expected_rgw {
+                return Err(format!(
+                    "DBCELL at {at} rgwOff mismatch: actual={actual_rgw:?}, expected={expected_rgw:?}"
+                ));
+            }
+
+            // Independently walk every rgwOff from end of ROW[0] and forbid landing on ROW / aux headers.
+            let mut cell = first + 4 + first_rec.2.len();
+            for (j, &off) in actual_rgw.iter().enumerate() {
+                cell += usize::from(off);
+                let (target_at, target_tag, target_body) = find(cell)?;
+                if target_tag == ROW {
+                    return Err(format!(
+                        "DBCELL at {at} rgwOff[{j}] landed on ROW header at {target_at}"
+                    ));
+                }
+                if matches!(target_tag, INDEX | ARRAY | STRING) {
+                    return Err(format!(
+                        "DBCELL at {at} rgwOff[{j}] landed on disallowed tag {target_tag:04x} at {target_at}"
+                    ));
+                }
+                if row_lens[&row_ids[j]] > 0 {
+                    if !is_biff_cell_record(target_tag) {
+                        return Err(format!(
+                            "DBCELL at {at} rgwOff[{j}] for row {} landed on non-cell tag {target_tag:04x}",
+                            row_ids[j]
+                        ));
+                    }
+                    let rw = word(target_body, 0);
+                    if rw != row_ids[j] {
+                        return Err(format!(
+                            "DBCELL at {at} rgwOff[{j}] landed on row {rw}, expected row {}",
+                            row_ids[j]
+                        ));
+                    }
+                }
             }
             blocks += 1;
         }
     }
-    blocks
+    Ok(blocks)
+}
+
+/// Every `INDEX` entry points at a `DBCELL` whose row and cell offsets lead to real cell records.
+fn assert_row_index(bytes: &[u8]) -> usize {
+    verify_row_index(bytes).unwrap_or_else(|e| panic!("BIFF8 INDEX/DBCELL verification failed: {e}"))
+}
+
+#[test]
+fn m5p3d2_197_assert_row_index_rejects_zero_offsets_to_row_header_and_handles_sparse_blocks() {
+    let dir = dir("m5p3d2-197-dbcell");
+    let path = dir.0.join("sparse.xls");
+    // Start from a real WPS/Excel BIFF8 workbook that carries INDEX/DBCELL structures,
+    // then add a far-away block (leaving an empty 32-row sparse gap) and save via atomic patch.
+    std::fs::copy(LEDGER, &path).unwrap();
+    let mut loaded = xlsx::load(&path).unwrap();
+    let base_end = loaded.sheets[0].used_bounds().map_or(10, |b| b.2);
+    let far_row = ((base_end / 32) + 3) * 32;
+    loaded.sheets[0].set(far_row, 0, num(640.0));
+    loaded.sheets[0].set(far_row + 1, 0, num(650.0));
+    recalc_all(&mut loaded);
+    xlsx::save_atomic(&path, &loaded).unwrap();
+
+    let valid_stream = stream(&path);
+    let blocks = assert_row_index(&valid_stream);
+    assert!(blocks >= 2, "expected multiple DBCELL blocks, got {blocks}");
+
+    // Negative test 1: zero out rgwOff in the first multi-row DBCELL so rgwOff[0]=0 points at the 2nd ROW record (0x0208)!
+    let mut zeroed_stream = valid_stream.clone();
+    let mut corrupted = false;
+    {
+        let recs = records(&valid_stream);
+        for (at, tag, body) in recs {
+            if tag == DBCELL && body.len() >= 8 {
+                for b in &mut zeroed_stream[at + 8..at + 4 + body.len()] {
+                    *b = 0;
+                }
+                corrupted = true;
+                break;
+            }
+        }
+    }
+    assert!(corrupted, "fixture must have a multi-row DBCELL to corrupt");
+    let err = verify_row_index(&zeroed_stream)
+        .expect_err("zeroed DBCELL rgwOff pointing to second ROW header MUST fail");
+    assert!(
+        err.contains("rgwOff") || err.contains("ROW"),
+        "unexpected error for zeroed DBCELL offsets: {err}"
+    );
+
+    // Negative test 2: shift rgwOff[1] off by +2 bytes (off-record) -> MUST fail!
+    let mut misaligned = valid_stream.clone();
+    {
+        let recs = records(&valid_stream);
+        for (at, tag, body) in recs {
+            if tag == DBCELL && body.len() >= 8 {
+                let prev = word(body, 6);
+                let bad = prev.wrapping_add(2).to_le_bytes();
+                misaligned[at + 10] = bad[0];
+                misaligned[at + 11] = bad[1];
+                break;
+            }
+        }
+    }
+    assert!(
+        verify_row_index(&misaligned).is_err(),
+        "corrupted non-first DBCELL rgwOff MUST fail"
+    );
 }
 
 #[test]

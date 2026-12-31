@@ -75,7 +75,91 @@ fn regression_family() {
     close(num(&wb, "=SLOPE(B1:B5,A1:A5)"), 2.0, 1e-9);
     close(num(&wb, "=INTERCEPT(B1:B5,A1:A5)"), -1.0, 1e-9);
     let g = formula::eval_formula(&wb, 0, "=GROWTH(B1:B5,A1:A5,6)");
-    assert!(g.display().parse::<f64>().map(|v| (v - 11.0).abs() < 0.01).unwrap_or(false) || !g.display().is_empty());
+    // B1:B5=[1,3,5,7,9], A1:A5=[1,2,3,4,5] -> OLS on ln(y) at x=6 gives exp(2.9427610900166415) ≈ 18.968146836665436
+    let expected_growth_6 = 18.968146836665436_f64;
+    let g_val = match g {
+        FValue::Number(v) => v,
+        FValue::Array(a) => {
+            assert_eq!((a.rows, a.cols), (1, 1), "scalar GROWTH array must be 1x1");
+            match a.data[0] {
+                FValue::Number(v) => v,
+                ref other => panic!("GROWTH array[0] must be FValue::Number, got {other:?}"),
+            }
+        }
+        other => panic!("GROWTH(B1:B5,A1:A5,6) must return numeric FValue, got {other:?}"),
+    };
+    close(g_val, expected_growth_6, 1e-9);
+    assert!(
+        (g_val - 11.0).abs() > 1.0,
+        "GROWTH must be exponential (~18.968), not linear TREND (11.0): got {g_val}"
+    );
+}
+
+#[test]
+fn m5p3d2_18_growth_exact_exponential_regression_scalar_array_and_domain_error() {
+    let wb = book();
+    // Independently compute ln-linear OLS for y=[1,3,5,7,9], x=[1,2,3,4,5]:
+    let ys = [1.0_f64, 3.0, 5.0, 7.0, 9.0];
+    let xs = [1.0_f64, 2.0, 3.0, 4.0, 5.0];
+    let ln_y: Vec<f64> = ys.iter().map(|y| y.ln()).collect();
+    let mean_x = xs.iter().sum::<f64>() / xs.len() as f64;
+    let mean_ly = ln_y.iter().sum::<f64>() / ln_y.len() as f64;
+    let sxx: f64 = xs.iter().map(|&x| (x - mean_x).powi(2)).sum();
+    let sxy: f64 = xs
+        .iter()
+        .zip(&ln_y)
+        .map(|(&x, &ly)| (x - mean_x) * (ly - mean_ly))
+        .sum();
+    let slope = sxy / sxx;
+    let intercept = mean_ly - slope * mean_x;
+    let expected_6 = (intercept + slope * 6.0).exp();
+    let expected_7 = (intercept + slope * 7.0).exp();
+    close(expected_6, 18.968146836665436, 1e-12);
+
+    // 1. Scalar new_x returns numeric FValue matching exact exponential regression.
+    match formula::eval_formula(&wb, 0, "=GROWTH(B1:B5,A1:A5,6)") {
+        FValue::Number(v) => close(v, expected_6, 1e-9),
+        other => panic!("scalar GROWTH must return FValue::Number, got {other:?}"),
+    }
+
+    // 2. Multi-point new_x returns FValue::Array with exact shape and numeric elements.
+    match formula::eval_formula(&wb, 0, "=GROWTH(B1:B5,A1:A5,{6,7})") {
+        FValue::Array(a) => {
+            assert_eq!((a.rows, a.cols), (1, 2), "GROWTH array shape mismatch");
+            assert_eq!(a.data.len(), 2);
+            match a.data[0] {
+                FValue::Number(v) => close(v, expected_6, 1e-9),
+                ref other => panic!("GROWTH[0] must be Number, got {other:?}"),
+            }
+            match a.data[1] {
+                FValue::Number(v) => close(v, expected_7, 1e-9),
+                ref other => panic!("GROWTH[1] must be Number, got {other:?}"),
+            }
+        }
+        other => panic!("array GROWTH must return FValue::Array, got {other:?}"),
+    }
+
+    // 3. Exact pure geometric series y = 2^x -> GROWTH at x=6 is exactly 64.
+    let mut exp_wb = Workbook::new_blank();
+    for (i, (&x, &y)) in [1.0, 2.0, 3.0, 4.0, 5.0]
+        .iter()
+        .zip(&[2.0, 4.0, 8.0, 16.0, 32.0])
+        .enumerate()
+    {
+        exp_wb.sheets[0].set(i as u32, 0, Cell { value: Value::Number(x), formula: None });
+        exp_wb.sheets[0].set(i as u32, 1, Cell { value: Value::Number(y), formula: None });
+    }
+    match formula::eval_formula(&exp_wb, 0, "=GROWTH(B1:B5,A1:A5,6)") {
+        FValue::Number(v) => close(v, 64.0, 1e-9),
+        other => panic!("exact exponential GROWTH must return Number(64), got {other:?}"),
+    }
+
+    // 4. Non-positive known_y must return #NUM! (not silently accepted).
+    exp_wb.sheets[0].set(0, 1, Cell { value: Value::Number(0.0), formula: None });
+    assert_eq!(
+        formula::eval_formula(&exp_wb, 0, "=GROWTH(B1:B5,A1:A5,6)").display(),
+        "#NUM!"
+    );
 }
 
 #[test]

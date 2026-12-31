@@ -1568,6 +1568,8 @@ fn old_editor_delivery_cannot_release_another_session_or_a_later_save_pause() {
     cfg.editor = crate::collab_session::EditorSnapshot::capture(&app.doc.collab, &app.tasks);
     app.app.session_monitor = Some(SessionMonitor {
         cmd_tx, evt_rx, last_cfg: cfg.clone(), last_parked: Vec::new(),
+        cycles: std::sync::Arc::new((std::sync::Mutex::new(0), std::sync::Condvar::new())),
+        worker: None,
     });
 
     // Same display name, file and address. Only the session has changed.
@@ -1675,6 +1677,8 @@ fn same_address_replacement_announces_once_per_room_and_retires_the_old_advice()
     let last_cfg = monitor_cfg(app.doc_uid, &path, true);
     app.app.session_monitor = Some(SessionMonitor {
         cmd_tx, evt_rx, last_cfg, last_parked: vec![],
+        cycles: std::sync::Arc::new((std::sync::Mutex::new(0), std::sync::Condvar::new())),
+        worker: None,
     });
     let observed = |name: &str, room: &str| crate::collab_session::ObservedEditor {
         user: name.into(), host: "127.0.0.1:7878".into(), session: room.into(),

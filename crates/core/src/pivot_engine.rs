@@ -18442,13 +18442,18 @@ mod tests {
         let mut total_all = 0.0;
         let mut total_east_all = 0.0;
         let mut total_east_visible_prods = 0.0;
+        let mut total_east_visible_prods_visible_qtrs = 0.0;
         let mut total_east_q1_all = 0.0;
+        let mut total_east_q1_visible = 0.0;
+        let mut total_east_q1_laptop = 0.0;
         let mut total_east_phone_q1 = 0.0;
 
+        // Use independent strides (2, 2*3=6) so every (Region, Product, Quarter) cell
+        // — especially hidden (East, Laptop, Q1) — is genuinely populated!
         for r in 1..=rows {
             let reg = regs[(r as usize) % regs.len()];
-            let prod = prods[(r as usize) % prods.len()];
-            let qtr = qtrs[(r as usize / 2) % qtrs.len()];
+            let prod = prods[(r as usize / 2) % prods.len()];
+            let qtr = qtrs[(r as usize / 6) % qtrs.len()];
             let val = ((r % 17) as f64) + 1.0;
             sh.set(r, 0, Cell { value: Value::Text(reg.into()), formula: None });
             sh.set(r, 1, Cell { value: Value::Text(prod.into()), formula: None });
@@ -18460,15 +18465,31 @@ mod tests {
                 total_east_all += val;
                 if prod != "Laptop" {
                     total_east_visible_prods += val;
+                    if qtr != "Q3" {
+                        total_east_visible_prods_visible_qtrs += val;
+                    }
                 }
                 if qtr == "Q1" {
                     total_east_q1_all += val;
+                    if prod == "Laptop" {
+                        total_east_q1_laptop += val;
+                    } else {
+                        total_east_q1_visible += val;
+                    }
                     if prod == "Phone" {
                         total_east_phone_q1 += val;
                     }
                 }
             }
         }
+        assert!(
+            total_east_q1_laptop > 0.0,
+            "(East, Q1) must contain non-zero hidden Laptop rows"
+        );
+        assert!(
+            (total_east_q1_all - (total_east_q1_visible + total_east_q1_laptop)).abs() < 1e-6
+        );
+        assert!(total_east_q1_all > total_east_q1_visible);
 
         let spec = PivotSpec2 {
             source: (0, 0, rows, 3),
@@ -18541,6 +18562,32 @@ mod tests {
             "East subtotal grand col must include hidden Laptop and Q3"
         );
         assert!(total_east_all > total_east_visible_prods);
+
+        // Compare directly against subtotal_hidden_items = false: (East, Q1) cross-subtotals MUST strictly differ by total_east_q1_laptop!
+        let mut model_excl = model.clone();
+        model_excl.options.subtotal_hidden_items = false;
+        let comp_excl = compute_table(&sh, &model_excl);
+        let east_sub_excl = comp_excl
+            .grid
+            .rows
+            .iter()
+            .find(|r| matches!(r.first(), Some(Value::Text(t)) if t.starts_with("East") && t.contains("汇总")))
+            .expect("East subtotal row when subtotal_hidden_items=false");
+        assert!(
+            (as_num(&east_sub_excl[q1_col]) - total_east_q1_visible).abs() < 1e-6,
+            "East subtotal Q1 with subtotal_hidden_items=false must exclude hidden Laptop"
+        );
+        assert!(
+            (as_num(&east_sub_excl[grand_col]) - total_east_visible_prods_visible_qtrs).abs() < 1e-6,
+            "East subtotal grand col with subtotal_hidden_items=false must exclude hidden Laptop and Q3"
+        );
+        assert!(
+            as_num(&east_sub[q1_col]) > as_num(&east_sub_excl[q1_col])
+                && ((as_num(&east_sub[q1_col]) - as_num(&east_sub_excl[q1_col])) - total_east_q1_laptop)
+                    .abs()
+                    < 1e-6,
+            "subtotal_hidden_items=true vs false must differ on (East, Q1) by exact hidden Laptop sum {total_east_q1_laptop}"
+        );
 
         // Grand total row must equal full unfiltered sum across all regions, products, and quarters
         let grand_row = comp.grid.rows.last().expect("grand total row");

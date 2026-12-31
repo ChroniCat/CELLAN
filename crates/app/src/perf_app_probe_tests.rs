@@ -2041,13 +2041,30 @@ fn phase2_bulk_sparse_paste_2d_style_coalescing_preserves_exact_styles() {
                     },
                 );
                 let sid = if r == 500 && c == 3 {
-                    sids[3] // single-cell override inside column band
+                    sids[1] // distinct single-cell override inside column 3 band (sids[3])
                 } else {
                     sids[(c as usize) % sids.len()]
                 };
                 sh.set_style(r, c, sid);
             }
         }
+    }
+    assert_ne!(sids[1], sids[3], "override style must differ from column 3 band style");
+    {
+        let sh = app.wb.sheet(0);
+        assert_eq!(sh.style_of(500, 3), sids[1]);
+        assert_eq!(sh.style_of(499, 3), sids[3]);
+        assert_eq!(sh.style_of(501, 3), sids[3]);
+        assert_ne!(
+            sh.style_of(500, 3),
+            sh.style_of(499, 3),
+            "source override at (500, 3) must differ from (499, 3)"
+        );
+        assert_ne!(
+            sh.style_of(500, 3),
+            sh.style_of(501, 3),
+            "source override at (500, 3) must differ from (501, 3)"
+        );
     }
     app.sel = (0, 0);
     app.sel_end = (rows - 1, cols - 1);
@@ -2067,9 +2084,32 @@ fn phase2_bulk_sparse_paste_2d_style_coalescing_preserves_exact_styles() {
             assert_eq!(got_sid, expected_sid, "style mismatch at ({r},{c})");
         }
     }
+    assert_eq!(
+        sh.style_of(2_500, 5),
+        sids[1],
+        "distinct single-cell override must be preserved at destination (2500, 5)"
+    );
+    assert_eq!(sh.style_of(2_499, 5), sids[3]);
+    assert_eq!(sh.style_of(2_501, 5), sids[3]);
+
     app.do_undo(false);
     assert_eq!(app.wb.sheet(0).value(2_000, 3), sheetcore::Value::Empty);
     assert_eq!(app.wb.sheet(0).style_of(2_000, 3), 0);
+    assert_eq!(
+        app.wb.sheet(0).value(2_500, 5),
+        sheetcore::Value::Empty,
+        "undo must clear destination override value at (2500, 5)"
+    );
+    assert_eq!(
+        app.wb.sheet(0).style_of(2_500, 5),
+        0,
+        "undo must restore destination override style at (2500, 5)"
+    );
+    assert_eq!(
+        app.wb.sheet(0).style_of(500, 3),
+        sids[1],
+        "source override at (500, 3) must remain intact after undo"
+    );
 }
 
 #[test]

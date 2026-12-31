@@ -66,6 +66,8 @@ pub struct AgentSessionHandle {
     latest: Mutex<CancelToken>,
     event_rx: mpsc::Receiver<Event>,
     threads: Mutex<Option<(JoinHandle<()>, JoinHandle<()>)>>,
+    #[cfg(test)]
+    control: Arc<SessionControlState>,
 }
 
 impl AgentSessionHandle {
@@ -216,6 +218,8 @@ impl AgentSession {
             latest: Mutex::new(CancelToken::new()),
             event_rx,
             threads: Mutex::new(Some((dispatcher, worker))),
+            #[cfg(test)]
+            control,
         }
     }
 }
@@ -235,12 +239,39 @@ struct PendingApprovalWaiter {
     responder: mpsc::Sender<Result<ApprovalDecision, String>>,
 }
 
+#[cfg(test)]
+struct SteerTestState {
+    enqueued_count: u64,
+    dispatch_delay: Duration,
+}
+
+#[cfg(test)]
+struct SteerTestSync {
+    state: Mutex<SteerTestState>,
+    cvar: std::sync::Condvar,
+}
+
+#[cfg(test)]
+impl SteerTestSync {
+    fn new() -> Self {
+        Self {
+            state: Mutex::new(SteerTestState {
+                enqueued_count: 0,
+                dispatch_delay: Duration::ZERO,
+            }),
+            cvar: std::sync::Condvar::new(),
+        }
+    }
+}
+
 struct SessionControlState {
     active_cancel: Mutex<Option<CancelToken>>,
     pending_steers: Mutex<VecDeque<PendingSteer>>,
     pending_approval: Mutex<Option<PendingApprovalWaiter>>,
     stopping: AtomicBool,
     next_approval_id: AtomicU64,
+    #[cfg(test)]
+    steer_sync: SteerTestSync,
 }
 
 impl SessionControlState {
@@ -251,6 +282,8 @@ impl SessionControlState {
             pending_approval: Mutex::new(None),
             stopping: AtomicBool::new(false),
             next_approval_id: AtomicU64::new(1),
+            #[cfg(test)]
+            steer_sync: SteerTestSync::new(),
         }
     }
 
@@ -286,11 +319,34 @@ impl SessionControlState {
     }
 
     fn enqueue_steer(&self, steer: PendingSteer) {
+        #[cfg(test)]
+        {
+            let delay = self
+                .steer_sync
+                .state
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .dispatch_delay;
+            if !delay.is_zero() {
+                thread::sleep(delay);
+            }
+        }
         let mut guard = self
             .pending_steers
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         guard.push_back(steer);
+        drop(guard);
+        #[cfg(test)]
+        {
+            let mut st = self
+                .steer_sync
+                .state
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            st.enqueued_count = st.enqueued_count.saturating_add(1);
+            self.steer_sync.cvar.notify_all();
+        }
     }
 
     fn has_pending_steers(&self, attempt: u64) -> bool {
@@ -343,6 +399,54 @@ impl SessionControlState {
         {
             *guard = None;
         }
+    }
+}
+
+#[cfg(test)]
+impl AgentSessionHandle {
+    fn steer_enqueued_count(&self) -> u64 {
+        self.control
+            .steer_sync
+            .state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .enqueued_count
+    }
+
+    fn set_steer_dispatch_delay_for_test(&self, delay: Duration) {
+        let mut st = self
+            .control
+            .steer_sync
+            .state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        st.dispatch_delay = delay;
+    }
+
+    fn wait_for_steer_enqueued(&self, target_count: u64, timeout: Duration) -> bool {
+        let mut st = self
+            .control
+            .steer_sync
+            .state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let deadline = Instant::now() + timeout;
+        while st.enqueued_count < target_count {
+            let Some(rem) = deadline.checked_duration_since(Instant::now()) else {
+                return false;
+            };
+            let (next, res) = self
+                .control
+                .steer_sync
+                .cvar
+                .wait_timeout(st, rem)
+                .unwrap_or_else(|e| e.into_inner());
+            st = next;
+            if res.timed_out() && st.enqueued_count < target_count {
+                return false;
+            }
+        }
+        true
     }
 }
 
@@ -2416,14 +2520,17 @@ mod tests {
         tool_started_rx
             .recv_timeout(Duration::from_secs(3))
             .expect("tool should start");
+        let before_steers = handle.steer_enqueued_count();
         handle
             .submit(Op::Steer {
                 text: "改成只看华东区".to_owned(),
                 attachments: Vec::new(),
             })
             .unwrap();
-        // Give control dispatcher a brief beat to enqueue steer before letting tool finish.
-        thread::sleep(Duration::from_millis(20));
+        assert!(
+            handle.wait_for_steer_enqueued(before_steers + 1, Duration::from_secs(3)),
+            "control thread must enqueue Op::Steer before releasing mock_read"
+        );
         let _ = allow_tool_tx.send(());
 
         let events = drain_until_turn_completed(&handle);
@@ -3499,13 +3606,17 @@ mod tests {
         read_started_rx
             .recv_timeout(Duration::from_secs(3))
             .expect("mock_read should start");
+        let before_steers = handle.steer_enqueued_count();
         handle
             .submit(Op::Steer {
                 text: "顺便把 B2 改为 99".to_owned(),
                 attachments: Vec::new(),
             })
             .unwrap();
-        thread::sleep(Duration::from_millis(20));
+        assert!(
+            handle.wait_for_steer_enqueued(before_steers + 1, Duration::from_secs(3)),
+            "control thread must enqueue Op::Steer before releasing mock_read"
+        );
         let _ = allow_read_tx.send(());
 
         // Drain events while denying the Round 2 write approval with a structured reason.
@@ -3831,6 +3942,153 @@ mod tests {
             AgentItem::AssistantMessage { text, .. } if text == "完成"
         )));
     }
+
+    #[test]
+    fn m5p3d2_911_delayed_control_dispatch_waits_for_steer_enqueue_and_preserves_order() {
+        let host = Arc::new(MockHost::new());
+        let router = Arc::new(ToolRouter::new());
+        let (tool_started_tx, tool_started_rx) = mpsc::channel();
+        let (allow_tool_tx, allow_tool_rx) = mpsc::channel();
+        let started_tx = Arc::new(Mutex::new(Some(tool_started_tx)));
+        let allow_rx = Arc::new(Mutex::new(allow_tool_rx));
+        router.register(Arc::new(MockReadTool {
+            delay_ms: 0,
+            on_start: Some(Arc::new(move || {
+                if let Some(tx) = started_tx.lock().unwrap().take() {
+                    let _ = tx.send(());
+                }
+                let _ = allow_rx.lock().unwrap().recv_timeout(Duration::from_secs(3));
+            })),
+        }));
+
+        let provider = Arc::new(ScriptedProvider::new(vec![
+            Box::new(|_req, _cancel, on_event| {
+                on_event(ProviderEvent::Completed {
+                    response_id: Some("r1".to_owned()),
+                    visible_text: "读取销售表".to_owned(),
+                    reasoning: None,
+                    encrypted_reasoning: None,
+                    tool_calls: vec![ProviderToolCall {
+                        call_id: "call_delayed_1".to_owned(),
+                        name: "mock_read".to_owned(),
+                        arguments: json!({"sheet": "Sheet1"}),
+                    }],
+                    parse_errors: Vec::new(),
+                    finish_reason: Some("tool_calls".to_owned()),
+                    usage: TokenUsage::default(),
+                });
+                Ok(())
+            }),
+            Box::new(|req, _cancel, on_event| {
+                let has_steer = req.items.iter().any(|item| {
+                    matches!(
+                        item,
+                        AgentItem::UserMessage {
+                            text,
+                            steered: true,
+                            ..
+                        } if text == "延迟调度下改成只看华南区"
+                    )
+                });
+                assert!(
+                    has_steer,
+                    "round 2 must receive steered UserMessage even under delayed control dispatch"
+                );
+                on_event(ProviderEvent::TextDelta("已按华南区完成汇总".to_owned()));
+                on_event(ProviderEvent::Completed {
+                    response_id: Some("r2".to_owned()),
+                    visible_text: "已按华南区完成汇总".to_owned(),
+                    reasoning: None,
+                    encrypted_reasoning: None,
+                    tool_calls: Vec::new(),
+                    parse_errors: Vec::new(),
+                    finish_reason: Some("stop".to_owned()),
+                    usage: TokenUsage::default(),
+                });
+                Ok(())
+            }),
+        ]));
+
+        let handle = AgentSession::spawn(
+            "sess-steer-delayed".to_owned(),
+            base_deps(provider, host, router, None),
+        );
+        // Simulate a sluggish control thread (> old 20ms sleep) to prove waiter blocks until real enqueue.
+        handle.set_steer_dispatch_delay_for_test(Duration::from_millis(60));
+        assert!(
+            !handle.wait_for_steer_enqueued(1, Duration::from_millis(15)),
+            "bounded waiter must time out when no steer has been submitted"
+        );
+
+        handle
+            .submit(Op::SubmitTurn {
+                turn_id: Some(1),
+                input: UserInput {
+                    display_text: "汇总销售".to_owned(),
+                    wire_text: "汇总销售".to_owned(),
+                    ..UserInput::default()
+                },
+                config: TurnConfig::default(),
+            })
+            .unwrap();
+
+        tool_started_rx
+            .recv_timeout(Duration::from_secs(3))
+            .expect("mock_read should start");
+        let before_steers = handle.steer_enqueued_count();
+        handle
+            .submit(Op::Steer {
+                text: "延迟调度下改成只看华南区".to_owned(),
+                attachments: Vec::new(),
+            })
+            .unwrap();
+        assert!(
+            handle.wait_for_steer_enqueued(before_steers + 1, Duration::from_secs(3)),
+            "waiter must confirm delayed control-thread steer enqueue"
+        );
+        let _ = allow_tool_tx.send(());
+
+        let events = drain_until_turn_completed(&handle);
+        let idx_tool_out = events
+            .iter()
+            .position(|msg| {
+                matches!(
+                    msg,
+                    EventMsg::ItemCompleted { item, .. }
+                        if matches!(
+                            item.as_ref(),
+                            AgentItem::ToolOutput { call_id, ok: true, .. }
+                                if call_id == "call_delayed_1"
+                        )
+                )
+            })
+            .expect("ToolOutput event");
+        let idx_steer = events
+            .iter()
+            .position(|msg| {
+                matches!(
+                    msg,
+                    EventMsg::SteerApplied { turn_id: 1, text, .. }
+                        if text == "延迟调度下改成只看华南区"
+                )
+            })
+            .expect("SteerApplied event");
+        let idx_done = events
+            .iter()
+            .position(|msg| {
+                matches!(
+                    msg,
+                    EventMsg::TurnCompleted {
+                        status: TurnEndStatus::Completed,
+                        final_text,
+                        ..
+                    } if final_text == "已按华南区完成汇总"
+                )
+            })
+            .expect("TurnCompleted event");
+        assert!(idx_tool_out < idx_steer && idx_steer < idx_done);
+        handle.stop_and_join();
+    }
 }
 
 #[cfg(test)]
@@ -3848,6 +4106,7 @@ pub(crate) fn offline_steer_events_for_render_tests() -> (
             latest: Mutex::new(CancelToken::new()),
             event_rx,
             threads: Mutex::new(None),
+            control: Arc::new(SessionControlState::new()),
         },
         rx,
         tx,

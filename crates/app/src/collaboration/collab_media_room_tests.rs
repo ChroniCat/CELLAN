@@ -1,4 +1,5 @@
-//! Comprehensive Real-TCP E2E tests for Protocol Gen 9 Collaborative Media Channel:
+//! Comprehensive Real-TCP E2E tests for the Collaborative Binary Media Channel
+//! (introduced in Protocol Gen 9, active through current `PROTOCOL_GEN_CURRENT`):
 //! 1. 660+ pictures (>27 MiB) remote invite sync & Save-As package integrity (M10).
 //! 2. Shared-drive zero-network-media fast path + incremental 1-asset pull on new photo (M7/M10).
 //! 3. Viewport-first priority + background full backfill + ImgCache non-poisoning while loading (M7).
@@ -7,8 +8,9 @@
 //! 6. Save-As completeness guard (deferred auto-resume + disconnected fail-closed + CSV unblocked) & failover strip guard (M10).
 //! 7. Host security whitelist (`MediaError::Unauthorized`) + invalid-probe rate limit over raw TCP (M10).
 //! 8. M9 lifecycle cleanup: stale `conn_gen` fencing, tab leave cancellation, parked-tab background backfill, 0 leaked workers.
-//! 9. Gen 9 <-> Gen 8 N-1 interop (legacy inline overlay + 0 media frames for Gen 8; full media channel for Gen 9) & Gen 7 handshake denial.
+//! 9. Current-gen (`PROTOCOL_GEN_CURRENT`) binary media channel + retired Gen 7/8 peer & host refusal.
 //! 10. DISPIMG (`cell_images`) binary media-channel backfill + shared-drive zero-transfer fast path.
+//! 11. Valid decodable PNG end-to-end sync + real grid image rendering + save/reopen pixel verification.
 
 use std::io::{BufRead, BufReader, BufWriter, Write};
 use std::net::{TcpListener, TcpStream};
@@ -24,15 +26,18 @@ use sheetcore::tx::CanvasObjectsPatch;
 use crate::collab_media::{GuestMediaCache, MediaPriority, RemotePartState};
 use crate::{SheetApp, net, session_lock};
 
+// Valid 1x1 RGBA solid-red PNG (verified decodable by `image::load_from_memory`).
 const PNG_1X1: &[u8] = &[
     0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, 0x49, 0x48, 0x44, 0x52,
     0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x06, 0x00, 0x00, 0x00, 0x1F, 0x15, 0xC4,
-    0x89, 0x00, 0x00, 0x00, 0x0D, 0x49, 0x44, 0x41, 0x54, 0x78, 0x9C, 0x63, 0x60, 0x00, 0x00, 0x00,
-    0x02, 0x00, 0x01, 0xE2, 0x21, 0xBC, 0x33, 0x00, 0x00, 0x00, 0x00, 0x49, 0x45, 0x4E, 0x44, 0xAE,
-    0x42, 0x60, 0x82,
+    0x89, 0x00, 0x00, 0x00, 0x0D, 0x49, 0x44, 0x41, 0x54, 0x78, 0x9C, 0x63, 0xF8, 0xCF, 0xC0, 0xF0,
+    0x1F, 0x00, 0x05, 0x00, 0x01, 0xFF, 0x89, 0x99, 0x3D, 0x1D, 0x00, 0x00, 0x00, 0x00, 0x49, 0x45,
+    0x4E, 0x44, 0xAE, 0x42, 0x60, 0x82,
 ];
 
-/// Generate deterministic unique PNG-prefixed bytes of `size` bytes (low compressibility).
+/// Generate deterministic synthetic random-payload bytes for bulk transport / SHA-256 / size-cap
+/// stress tests (low compressibility; NOT intended for image pixel decoding — use
+/// [`make_valid_decodable_png`] whenever testing real PNG decode or grid image rendering).
 fn make_unique_png_payload(seed: u64, size: usize) -> Vec<u8> {
     let mut out = Vec::with_capacity(size.max(PNG_1X1.len()));
     out.extend_from_slice(PNG_1X1);
@@ -48,6 +53,22 @@ fn make_unique_png_payload(seed: u64, size: usize) -> Vec<u8> {
         out.extend_from_slice(&bytes[..take]);
     }
     out
+}
+
+/// Encode a genuinely decodable RGBA PNG of `(width, height)` filled with `rgba` and verify it
+/// decodes cleanly via `image::load_from_memory`.
+fn make_valid_decodable_png(width: u32, height: u32, rgba: [u8; 4]) -> Vec<u8> {
+    let img = image::RgbaImage::from_pixel(width, height, image::Rgba(rgba));
+    let mut bytes = Vec::new();
+    image::DynamicImage::ImageRgba8(img)
+        .write_to(&mut std::io::Cursor::new(&mut bytes), image::ImageFormat::Png)
+        .expect("encode valid PNG fixture");
+    let decoded = image::load_from_memory(&bytes)
+        .expect("valid PNG fixture must decode")
+        .to_rgba8();
+    assert_eq!(decoded.dimensions(), (width, height));
+    assert_eq!(decoded.get_pixel(0, 0).0, rgba);
+    bytes
 }
 
 fn make_picture(part: &str, name: &str, row: u32, payload: Vec<u8>) -> Picture {
@@ -346,7 +367,7 @@ fn collab_media_660_pictures_over_24mb_remote_invite_sync_and_save_as() {
             .notice
             .as_ref()
             .is_none_or(|n| n.tag != Some("collab_skipped_pictures")),
-        "660 pictures (>27 MiB) must have skipped_pictures == 0 under Gen 9 media channel"
+        "660 pictures (>27 MiB) must have skipped_pictures == 0 under the binary media channel"
     );
     assert!(guest.doc.collab.media.is_active());
     assert!(guest.doc.collab.media.conn_gen() > 0);
@@ -1080,7 +1101,7 @@ fn collab_media_host_security_whitelist_and_rate_limit_over_tcp() {
     let (_, pw) = host.active_share_addr_and_secret();
     let doc_name = host.wb.title();
 
-    // Connect a raw Gen 9 peer in a background thread while polling host so overlay capture completes.
+    // Connect a raw current-gen peer in a background thread while polling host so overlay capture completes.
     let mut raw = {
         let doc_c = doc_name.clone();
         let pw_c = pw.clone();
@@ -1096,7 +1117,7 @@ fn collab_media_host_security_whitelist_and_rate_limit_over_tcp() {
                 true,
                 true,
             )
-            .expect("raw Gen 9 peer welcome")
+            .expect("raw current-gen peer welcome")
         });
         while !jh.is_finished() {
             host.poll_net();
@@ -1222,7 +1243,7 @@ fn collab_media_host_security_whitelist_and_rate_limit_over_tcp() {
         unauth_count < 71,
         "exceeding 64 invalid probes per 10s must rate-limit/drop excess probes (got {unauth_count} replies for 71 probes)"
     );
-    assert!(saw_compact_chunk_tag, "Gen 9 chunk must encode with compact tag 0x10");
+    assert!(saw_compact_chunk_tag, "media chunk must encode with compact tag 0x10");
     assert_eq!(received, legit_bytes);
 
     drop(raw);
@@ -1353,7 +1374,8 @@ fn collab_media_gen9_gen8_interop_and_gen7_reject() {
     let env = crate::test_env::TestEnv::new("collab-media-gen9-gen8-interop");
     env.sc("SC_HOST_ADDR", "127.0.0.1");
 
-    // Part A: current Host with 1 small pic + 1 9 MiB pic (> Gen 8 8 MiB inline cap, < Gen 9 64 MiB cap).
+    // Part A: current-gen Host (`PROTOCOL_GEN_CURRENT`) with 1 small pic + 1 9 MiB pic
+    // (> legacy 8 MiB inline cap, < binary media channel 64 MiB cap).
     let small_bytes = make_unique_png_payload(9001, 4096);
     let nine_mb_bytes = make_unique_png_payload(9002, 9 * 1024 * 1024);
     let nine_mb_digest = MediaDigest::of_bytes(&nine_mb_bytes);
@@ -1375,7 +1397,7 @@ fn collab_media_gen9_gen8_interop_and_gen7_reject() {
     let host_path = env.path("interop_media_host.xlsx");
     sheetcore::xlsx::save_atomic(&host_path, &wb).unwrap();
 
-    let mut host = make_app_with_wb(sheetcore::xlsx::load(&host_path).unwrap(), "HostGen9");
+    let mut host = make_app_with_wb(sheetcore::xlsx::load(&host_path).unwrap(), "HostCurrent");
     host.start_host();
     host.poll_net();
     let port = host.net.as_ref().unwrap().port;
@@ -1385,9 +1407,10 @@ fn collab_media_gen9_gen8_interop_and_gen7_reject() {
     let invite =
         session_lock::format_share_invite_message("interop_media_host.xlsx", &addr.unwrap(), &secret);
 
-    // A1: Gen 10 (multi-band delete) retired Gen 8 together with Gen 7. Neither can join, so the
-    //     legacy inline picture overlay is never produced for a member of a current room.
-    for (site, retired) in [(70u32, 7u16), (80, 8)] {
+    // A1: Retired generations (including Gen 7, Gen 8, and `PROTOCOL_GEN_MIN_SUPPORTED - 1`)
+    //     are denied at handshake before any legacy inline picture overlay is produced.
+    let min_retired = sheetcore::sync::PROTOCOL_GEN_MIN_SUPPORTED - 1;
+    for (site, retired) in [(70u32, 7u16), (80, 8), (85, min_retired)] {
         let doc_c = doc_name.clone();
         let pw_c = pw.clone();
         let jh = std::thread::spawn(move || {
@@ -1404,12 +1427,13 @@ fn collab_media_gen9_gen8_interop_and_gen7_reject() {
         }
     }
 
-    // A3: Real Gen 9 guest joins the SAME host room and receives BOTH pictures (including the 9 MiB one!).
-    let mut guest9 = make_invite_guest(&invite, "GuestGen9");
+    // A3: Current-gen guest joins the SAME host room and receives BOTH pictures (including 9 MiB)
+    //     over the binary media channel.
+    let mut guest_cur = make_invite_guest(&invite, "GuestCurrent");
     poll_until(
-        &mut [&mut host, &mut guest9],
+        &mut [&mut host, &mut guest_cur],
         30,
-        "Gen 9 guest receives both small + 9 MiB pictures via binary media channel",
+        "current-gen guest receives both small + 9 MiB pictures via binary media channel",
         |p| {
             p[1].doc.collab.joined_doc
                 && !p[1].doc.collab.in_snapshot
@@ -1419,19 +1443,19 @@ fn collab_media_gen9_gen8_interop_and_gen7_reject() {
         },
     );
     assert!(
-        guest9
+        guest_cur
             .doc
             .load
             .notice
             .as_ref()
             .is_none_or(|n| n.tag != Some("collab_skipped_pictures")),
-        "Gen 9 guest must have 0 skipped pictures for 9 MiB image"
+        "current-gen guest must have 0 skipped pictures for 9 MiB image"
     );
     assert_eq!(
-        MediaDigest::of_bytes(guest9.wb.sheet(0).pictures[1].data.as_ref().unwrap()),
+        MediaDigest::of_bytes(guest_cur.wb.sheet(0).pictures[1].data.as_ref().unwrap()),
         nine_mb_digest
     );
-    guest9.leave_session();
+    guest_cur.leave_session();
     host.leave_session();
 
     // Part B: A retired Gen 8 host is refused before the password exchange. The guest sends no
@@ -1894,6 +1918,231 @@ fn collab_media_dispimg_viewport_invalidation_notice_isolation_and_failed_save_g
         "failed DISPIMG cell_image (failed_count > 0) must fail closed on Save-As"
     );
     assert!(guest.status.contains("拉取失败") || guest.status.contains("远端图片"));
+
+    guest.leave_session();
+    host.leave_session();
+}
+
+#[test]
+fn m5p3d2_728_valid_png_collab_media_sync_grid_render_and_save_reopen_pixels() {
+    use eframe::egui;
+
+    let env = crate::test_env::TestEnv::new("m5p3d2-728-valid-png-e2e");
+    env.sc("SC_HOST_ADDR", "127.0.0.1");
+
+    // Verify the shared 1x1 constant itself is a genuinely decodable PNG (not a corrupt CRC stub).
+    let base_1x1 = image::load_from_memory(PNG_1X1)
+        .expect("PNG_1X1 fixture must decode cleanly")
+        .to_rgba8();
+    assert_eq!(base_1x1.dimensions(), (1, 1));
+    assert_eq!(base_1x1.get_pixel(0, 0).0, [255, 0, 0, 255]);
+
+    // Build genuinely decodable floating PNG (24x16 red) + embedded DISPIMG PNG (16x16 green).
+    let float_rgba = [210u8, 40, 30, 255];
+    let cell_rgba = [30u8, 185, 70, 255];
+    let float_png = make_valid_decodable_png(24, 16, float_rgba);
+    let cell_png = make_valid_decodable_png(16, 16, cell_rgba);
+    let float_digest = MediaDigest::of_bytes(&float_png);
+    let cell_digest = MediaDigest::of_bytes(&cell_png);
+
+    let mut wb = Workbook::new_blank();
+    wb.cell_images.insert(
+        "ID_VALID_GREEN".into(),
+        CellImage {
+            data: Arc::new(cell_png),
+            width: 16,
+            height: 16,
+            ext: "png".into(),
+            alt: "有效单元格图".into(),
+        },
+    );
+    wb.sheets[0].set(
+        0,
+        0,
+        Cell {
+            value: Value::Empty,
+            formula: Some("_xlfn.DISPIMG(\"ID_VALID_GREEN\",1)".into()),
+        },
+    );
+    wb.sheets[0].pictures.push(make_picture(
+        "xl/media/valid_float.png",
+        "有效浮动图",
+        2,
+        float_png,
+    ));
+    wb.sheets[0].pictures_dirty = true;
+
+    let host_path = env.path("valid_png_host.xlsx");
+    sheetcore::xlsx::save_atomic(&host_path, &wb).expect("save valid PNG host workbook");
+
+    let mut host = make_app_with_wb(sheetcore::xlsx::load(&host_path).unwrap(), "HostValidPng");
+    host.start_host();
+    host.poll_net();
+    let (addr, secret) = host.active_share_addr_and_secret();
+    let invite =
+        session_lock::format_share_invite_message("valid_png_host.xlsx", &addr.unwrap(), &secret);
+
+    // 1. Invite guest syncs both valid PNGs over the real TCP binary media channel.
+    let mut guest = make_invite_guest(&invite, "GuestValidPng");
+    guest.app.prefs.name_onboarded = true;
+    guest.app.autosave = false;
+    guest.doc.collab.auto_share = false;
+    guest.app.prefs.autorecover = false;
+    guest.app.prefs.backup_enabled = false;
+    guest.app.prefs.local_history = false;
+    guest.print_studio.printers_requested = true;
+
+    poll_until(
+        &mut [&mut host, &mut guest],
+        20,
+        "guest hydrates both valid PNGs over binary media channel",
+        |p| {
+            p[1].doc.collab.joined_doc
+                && !p[1].doc.collab.in_snapshot
+                && !p[1].doc.collab.media.has_pending()
+                && p[1].wb.cell_images.contains_key("ID_VALID_GREEN")
+                && p[1]
+                    .wb
+                    .sheet(0)
+                    .pictures
+                    .first()
+                    .is_some_and(|pic| pic.data.is_some())
+        },
+    );
+    assert_eq!(guest.doc.collab.media.failed_count(), 0);
+
+    // Decode hydrated bytes on guest directly and verify exact dimensions & RGBA pixels.
+    let synced_float = guest.wb.sheet(0).pictures[0]
+        .data
+        .as_ref()
+        .expect("hydrated floating PNG");
+    assert_eq!(MediaDigest::of_bytes(synced_float), float_digest);
+    let synced_float_img = image::load_from_memory(synced_float)
+        .expect("hydrated floating PNG must decode")
+        .to_rgba8();
+    assert_eq!(synced_float_img.dimensions(), (24, 16));
+    assert_eq!(synced_float_img.get_pixel(0, 0).0, float_rgba);
+
+    let synced_cell = &guest.wb.cell_images["ID_VALID_GREEN"].data;
+    assert_eq!(MediaDigest::of_bytes(synced_cell), cell_digest);
+    let synced_cell_img = image::load_from_memory(synced_cell)
+        .expect("hydrated DISPIMG PNG must decode")
+        .to_rgba8();
+    assert_eq!(synced_cell_img.dimensions(), (16, 16));
+    assert_eq!(synced_cell_img.get_pixel(0, 0).0, cell_rgba);
+
+    // 2. Drive real grid rendering frames on guest until BOTH decoded textures (exact 24x16 red
+    //    floating PNG + exact 16x16 green DISPIMG PNG) upload via ImgCache AND paint onto the grid!
+    fn collect_image_textures(shape: &egui::Shape, out: &mut Vec<egui::TextureId>) {
+        match shape {
+            egui::Shape::Mesh(m) if m.texture_id != egui::TextureId::default() => {
+                if !out.contains(&m.texture_id) {
+                    out.push(m.texture_id);
+                }
+            }
+            egui::Shape::Vec(v) => {
+                for s in v {
+                    collect_image_textures(s, out);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    let ctx = egui::Context::default();
+    crate::install_fonts(&ctx);
+    let mut frame = eframe::Frame::_new_kittest();
+    let mut sim_time = 0.0_f64;
+    let render_deadline = Instant::now() + Duration::from_secs(10);
+    let mut float_tex_id: Option<egui::TextureId> = None;
+    let mut cell_tex_id: Option<egui::TextureId> = None;
+    let mut float_drawn = false;
+    let mut cell_drawn = false;
+    while Instant::now() < render_deadline {
+        sim_time += 0.04;
+        let out = ctx.run(
+            egui::RawInput {
+                time: Some(sim_time),
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(1400.0, 900.0),
+                )),
+                ..Default::default()
+            },
+            |ctx| eframe::App::update(&mut *guest, ctx, &mut frame),
+        );
+        for (id, delta) in &out.textures_delta.set {
+            if *id != egui::TextureId::default()
+                && let egui::ImageData::Color(img) = &delta.image
+                && let Some(first) = img.pixels.first()
+            {
+                let rgba = first.to_array();
+                if img.size == [24, 16] && rgba == float_rgba {
+                    float_tex_id = Some(*id);
+                } else if img.size == [16, 16] && rgba == cell_rgba {
+                    cell_tex_id = Some(*id);
+                }
+            }
+        }
+        let mut drawn_textures = Vec::new();
+        for clipped in &out.shapes {
+            collect_image_textures(&clipped.shape, &mut drawn_textures);
+        }
+        if let Some(tid) = float_tex_id
+            && drawn_textures.contains(&tid)
+        {
+            float_drawn = true;
+        }
+        if let Some(tid) = cell_tex_id
+            && drawn_textures.contains(&tid)
+        {
+            cell_drawn = true;
+        }
+        if float_drawn && cell_drawn {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(
+        !guest.caches.img_cache.has_failed_entries_for_test(),
+        "valid PNG grid rendering must produce 0 ImgCache decode failures"
+    );
+    assert!(
+        float_tex_id.is_some() && float_drawn,
+        "real grid rendering must decode, upload, and draw the synced 24x16 floating PNG (tex={float_tex_id:?}, drawn={float_drawn})"
+    );
+    assert!(
+        cell_tex_id.is_some() && cell_drawn,
+        "real grid rendering must decode, upload, and draw the synced 16x16 DISPIMG PNG (tex={cell_tex_id:?}, drawn={cell_drawn})"
+    );
+
+    // 3. Save guest workbook to disk, verify OOXML package, reopen, and verify decoded pixels!
+    let guest_saved = env.path("valid_png_guest_saved.xlsx");
+    sheetcore::xlsx::save_atomic(&guest_saved, &guest.wb).expect("save guest valid PNG xlsx");
+    sheetcore::xlsx::verify_saved_package(&guest_saved)
+        .expect("saved valid PNG package must pass verify_saved_package");
+    let reopened = sheetcore::xlsx::load(&guest_saved).expect("reopen saved valid PNG xlsx");
+    assert_eq!(reopened.sheet(0).pictures.len(), 1);
+    let reopened_float_raw = sheetcore::pic::read_part(
+        &guest_saved,
+        &reopened.sheet(0).pictures[0].part,
+    )
+    .expect("read reopened floating picture part");
+    let reopened_float_img = image::load_from_memory(&reopened_float_raw)
+        .expect("reopened floating PNG must decode")
+        .to_rgba8();
+    assert_eq!(reopened_float_img.dimensions(), (24, 16));
+    assert_eq!(reopened_float_img.get_pixel(0, 0).0, float_rgba);
+
+    let reopened_cell = reopened
+        .cell_images
+        .get("ID_VALID_GREEN")
+        .expect("reopened DISPIMG cell image");
+    let reopened_cell_img = image::load_from_memory(&reopened_cell.data)
+        .expect("reopened DISPIMG PNG must decode")
+        .to_rgba8();
+    assert_eq!(reopened_cell_img.dimensions(), (16, 16));
+    assert_eq!(reopened_cell_img.get_pixel(0, 0).0, cell_rgba);
 
     guest.leave_session();
     host.leave_session();

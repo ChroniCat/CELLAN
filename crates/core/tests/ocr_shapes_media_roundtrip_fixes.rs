@@ -359,7 +359,40 @@ fn h13_cjk_kumimoji_multiline_color_blipfill_textlink_macro_roundtrip() {
     );
 }
 
-/// Build an Excel 365 Place-in-Cell image workbook with `xl/richData/` + `vm="1/2/3"`.
+const PNG_1X1_RED: &[u8] = &[
+    0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, 0x49, 0x48, 0x44, 0x52,
+    0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x06, 0x00, 0x00, 0x00, 0x1F, 0x15, 0xC4,
+    0x89, 0x00, 0x00, 0x00, 0x01, 0x73, 0x52, 0x47, 0x42, 0x00, 0xAE, 0xCE, 0x1C, 0xE9, 0x00, 0x00,
+    0x00, 0x04, 0x67, 0x41, 0x4D, 0x41, 0x00, 0x00, 0xB1, 0x8F, 0x0B, 0xFC, 0x61, 0x05, 0x00, 0x00,
+    0x00, 0x09, 0x70, 0x48, 0x59, 0x73, 0x00, 0x00, 0x0E, 0xC3, 0x00, 0x00, 0x0E, 0xC3, 0x01, 0xC7,
+    0x6F, 0xA8, 0x64, 0x00, 0x00, 0x00, 0x0D, 0x49, 0x44, 0x41, 0x54, 0x18, 0x57, 0x63, 0xF8, 0xCF,
+    0xC0, 0xF0, 0x1F, 0x00, 0x05, 0x00, 0x01, 0xFF, 0xA6, 0x5C, 0x9B, 0x5D, 0x00, 0x00, 0x00, 0x00,
+    0x49, 0x45, 0x4E, 0x44, 0xAE, 0x42, 0x60, 0x82,
+];
+
+const PNG_1X1_GREEN: &[u8] = &[
+    0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, 0x49, 0x48, 0x44, 0x52,
+    0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x06, 0x00, 0x00, 0x00, 0x1F, 0x15, 0xC4,
+    0x89, 0x00, 0x00, 0x00, 0x01, 0x73, 0x52, 0x47, 0x42, 0x00, 0xAE, 0xCE, 0x1C, 0xE9, 0x00, 0x00,
+    0x00, 0x04, 0x67, 0x41, 0x4D, 0x41, 0x00, 0x00, 0xB1, 0x8F, 0x0B, 0xFC, 0x61, 0x05, 0x00, 0x00,
+    0x00, 0x09, 0x70, 0x48, 0x59, 0x73, 0x00, 0x00, 0x0E, 0xC3, 0x00, 0x00, 0x0E, 0xC3, 0x01, 0xC7,
+    0x6F, 0xA8, 0x64, 0x00, 0x00, 0x00, 0x0D, 0x49, 0x44, 0x41, 0x54, 0x18, 0x57, 0x63, 0x60, 0xF8,
+    0xCF, 0xF0, 0x1F, 0x00, 0x04, 0x01, 0x01, 0xFF, 0x5E, 0x2E, 0xE1, 0xA5, 0x00, 0x00, 0x00, 0x00,
+    0x49, 0x45, 0x4E, 0x44, 0xAE, 0x42, 0x60, 0x82,
+];
+
+const PNG_1X1_BLUE: &[u8] = &[
+    0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, 0x49, 0x48, 0x44, 0x52,
+    0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x06, 0x00, 0x00, 0x00, 0x1F, 0x15, 0xC4,
+    0x89, 0x00, 0x00, 0x00, 0x01, 0x73, 0x52, 0x47, 0x42, 0x00, 0xAE, 0xCE, 0x1C, 0xE9, 0x00, 0x00,
+    0x00, 0x04, 0x67, 0x41, 0x4D, 0x41, 0x00, 0x00, 0xB1, 0x8F, 0x0B, 0xFC, 0x61, 0x05, 0x00, 0x00,
+    0x00, 0x09, 0x70, 0x48, 0x59, 0x73, 0x00, 0x00, 0x0E, 0xC3, 0x00, 0x00, 0x0E, 0xC3, 0x01, 0xC7,
+    0x6F, 0xA8, 0x64, 0x00, 0x00, 0x00, 0x0D, 0x49, 0x44, 0x41, 0x54, 0x18, 0x57, 0x63, 0x60, 0x60,
+    0xF8, 0xFF, 0x1F, 0x00, 0x03, 0x02, 0x01, 0xFF, 0xC9, 0xB2, 0xAD, 0xEE, 0x00, 0x00, 0x00, 0x00,
+    0x49, 0x45, 0x4E, 0x44, 0xAE, 0x42, 0x60, 0x82,
+];
+
+/// Build an Excel 365 Place-in-Cell image workbook with complete `xl/richData/` + `richValueRel` + `_rels` + 3 distinct PNGs + `vm="1/2/3"`.
 pub(crate) fn write_place_in_cell_xlsx(path: &Path) {
     let mut wb = Workbook::new_blank();
     wb.sheets[0].set(0, 0, Cell { value: Value::Error(sheetcore::formula::ErrKind::Value), formula: None });
@@ -403,6 +436,20 @@ pub(crate) fn write_place_in_cell_xlsx(path: &Path) {
         r#"</rvStructures>"#,
     );
     let rvt_xml = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><rvTypesInfo xmlns="http://schemas.microsoft.com/office/spreadsheetml/2017/richdata2"/>"#;
+    let rv_rel_xml = concat!(
+        r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>"#,
+        r#"<richValueRels xmlns="http://schemas.microsoft.com/office/spreadsheetml/2022/richvaluerel" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">"#,
+        r#"<rel r:id="rId1"/><rel r:id="rId2"/><rel r:id="rId3"/>"#,
+        r#"</richValueRels>"#,
+    );
+    let rv_rel_rels = concat!(
+        r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>"#,
+        r#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">"#,
+        r#"<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/image" Target="../media/image1.png"/>"#,
+        r#"<Relationship Id="rId2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/image" Target="../media/image2.png"/>"#,
+        r#"<Relationship Id="rId3" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/image" Target="../media/image3.png"/>"#,
+        r#"</Relationships>"#,
+    );
     let wb_rels = read_part_str(path, "xl/_rels/workbook.xml.rels").replace(
         "</Relationships>",
         concat!(
@@ -410,17 +457,28 @@ pub(crate) fn write_place_in_cell_xlsx(path: &Path) {
             r#"<Relationship Id="rIdRv91" Type="http://schemas.microsoft.com/office/2017/06/relationships/rdRichValue" Target="richData/rdrichvalue.xml"/>"#,
             r#"<Relationship Id="rIdRvs92" Type="http://schemas.microsoft.com/office/2017/06/relationships/rdRichValueStructure" Target="richData/rdrichvaluestructure.xml"/>"#,
             r#"<Relationship Id="rIdRvt93" Type="http://schemas.microsoft.com/office/2017/06/relationships/rdRichValueTypes" Target="richData/rdRichValueTypes.xml"/>"#,
+            r#"<Relationship Id="rIdRvRel94" Type="http://schemas.microsoft.com/office/2022/10/relationships/richValueRel" Target="richData/richValueRel.xml"/>"#,
             "</Relationships>",
         ),
     );
-    let ct = read_part_str(path, "[Content_Types].xml").replace(
+    let orig_ct = read_part_str(path, "[Content_Types].xml");
+    let png_default = if orig_ct.contains(r#"Extension="png""#) {
+        ""
+    } else {
+        r#"<Default Extension="png" ContentType="image/png"/>"#
+    };
+    let ct = orig_ct.replace(
         "</Types>",
-        concat!(
-            r#"<Override PartName="/xl/metadata.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheetMetadata+xml"/>"#,
-            r#"<Override PartName="/xl/richData/rdrichvalue.xml" ContentType="application/vnd.ms-excel.rdrichvalue+xml"/>"#,
-            r#"<Override PartName="/xl/richData/rdrichvaluestructure.xml" ContentType="application/vnd.ms-excel.rdrichvaluestructure+xml"/>"#,
-            r#"<Override PartName="/xl/richData/rdRichValueTypes.xml" ContentType="application/vnd.ms-excel.rdrichvaluetypes+xml"/>"#,
-            "</Types>",
+        &format!(
+            "{png_default}{}",
+            concat!(
+                r#"<Override PartName="/xl/metadata.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheetMetadata+xml"/>"#,
+                r#"<Override PartName="/xl/richData/rdrichvalue.xml" ContentType="application/vnd.ms-excel.rdrichvalue+xml"/>"#,
+                r#"<Override PartName="/xl/richData/rdrichvaluestructure.xml" ContentType="application/vnd.ms-excel.rdrichvaluestructure+xml"/>"#,
+                r#"<Override PartName="/xl/richData/rdRichValueTypes.xml" ContentType="application/vnd.ms-excel.rdrichvaluetypes+xml"/>"#,
+                r#"<Override PartName="/xl/richData/richValueRel.xml" ContentType="application/vnd.ms-excel.richvaluerel+xml"/>"#,
+                "</Types>",
+            )
         ),
     );
     sheetcore::fixups::write_parts(
@@ -431,11 +489,161 @@ pub(crate) fn write_place_in_cell_xlsx(path: &Path) {
             ("xl/richData/rdrichvalue.xml".into(), rv_xml.as_bytes().to_vec()),
             ("xl/richData/rdrichvaluestructure.xml".into(), rvs_xml.as_bytes().to_vec()),
             ("xl/richData/rdRichValueTypes.xml".into(), rvt_xml.as_bytes().to_vec()),
+            ("xl/richData/richValueRel.xml".into(), rv_rel_xml.as_bytes().to_vec()),
+            ("xl/richData/_rels/richValueRel.xml.rels".into(), rv_rel_rels.as_bytes().to_vec()),
+            ("xl/media/image1.png".into(), PNG_1X1_RED.to_vec()),
+            ("xl/media/image2.png".into(), PNG_1X1_GREEN.to_vec()),
+            ("xl/media/image3.png".into(), PNG_1X1_BLUE.to_vec()),
             ("xl/_rels/workbook.xml.rels".into(), wb_rels.into_bytes()),
             ("[Content_Types].xml".into(), ct.into_bytes()),
         ],
     )
     .unwrap();
+}
+
+/// Resolve a cell's `vm` attribute end-to-end through:
+/// `sheet1.xml` (`vm`) -> `xl/_rels/workbook.xml.rels` -> `metadata.xml` (`valueMetadata` -> `futureMetadata[XLRICHVALUE]`)
+/// -> `rdrichvalue.xml` + `rdrichvaluestructure.xml` (`_localImage`/`_rvRel:LocalImageIdentifier`)
+/// -> `richValueRel.xml` -> `_rels/richValueRel.xml.rels` -> `xl/media/*.png` bytes.
+fn resolve_cell_vm_media_bytes(path: &Path, cell_ref: &str) -> Option<Vec<u8>> {
+    fn resolve_opc_rel(rels_xml: &str, rel_type_suffix: &str, base_dir: &str) -> Option<String> {
+        let doc = roxmltree::Document::parse(rels_xml).ok()?;
+        let rel = doc
+            .descendants()
+            .find(|n| {
+                n.is_element()
+                    && n.tag_name().name() == "Relationship"
+                    && n.attribute("Type")
+                        .is_some_and(|t| t.ends_with(rel_type_suffix))
+            })?;
+        let target = rel.attribute("Target")?;
+        Some(join_opc_path(base_dir, target))
+    }
+    fn join_opc_path(base_dir: &str, target: &str) -> String {
+        let mut segs: Vec<&str> = if target.starts_with('/') {
+            Vec::new()
+        } else {
+            base_dir.split('/').filter(|s| !s.is_empty()).collect()
+        };
+        for seg in target.trim_start_matches('/').split('/') {
+            match seg {
+                "" | "." => {}
+                ".." => {
+                    segs.pop();
+                }
+                other => segs.push(other),
+            }
+        }
+        segs.join("/")
+    }
+
+    let vm = *sheet_vm_map(path).get(cell_ref)?;
+    let vm_idx = vm.checked_sub(1)? as usize;
+
+    let wb_rels = read_part_str(path, "xl/_rels/workbook.xml.rels");
+    let meta_part = resolve_opc_rel(&wb_rels, "/sheetMetadata", "xl")?;
+    let rv_part = resolve_opc_rel(&wb_rels, "/rdRichValue", "xl")?;
+    let rvs_part = resolve_opc_rel(&wb_rels, "/rdRichValueStructure", "xl")?;
+    let rv_rel_part = resolve_opc_rel(&wb_rels, "/richValueRel", "xl")?;
+
+    let meta_xml = read_part_str(path, &meta_part);
+    let meta_doc = roxmltree::Document::parse(&meta_xml).ok()?;
+    let types_node = meta_doc
+        .descendants()
+        .find(|n| n.is_element() && n.tag_name().name() == "metadataTypes")?;
+    let xlrich_t = types_node
+        .children()
+        .filter(|n| n.is_element() && n.tag_name().name() == "metadataType")
+        .position(|n| n.attribute("name") == Some("XLRICHVALUE"))?
+        + 1;
+    let val_meta = meta_doc
+        .descendants()
+        .find(|n| n.is_element() && n.tag_name().name() == "valueMetadata")?;
+    let bk = val_meta
+        .children()
+        .filter(|n| n.is_element() && n.tag_name().name() == "bk")
+        .nth(vm_idx)?;
+    let rc = bk
+        .children()
+        .find(|n| {
+            n.is_element()
+                && n.tag_name().name() == "rc"
+                && n.attribute("t").and_then(|t| t.parse::<usize>().ok()) == Some(xlrich_t)
+        })?;
+    let future_idx = rc.attribute("v")?.parse::<usize>().ok()?;
+    let future_meta = meta_doc.descendants().find(|n| {
+        n.is_element()
+            && n.tag_name().name() == "futureMetadata"
+            && n.attribute("name") == Some("XLRICHVALUE")
+    })?;
+    let future_bk = future_meta
+        .children()
+        .filter(|n| n.is_element() && n.tag_name().name() == "bk")
+        .nth(future_idx)?;
+    let rv_idx = future_bk
+        .descendants()
+        .find(|n| n.is_element() && n.tag_name().name() == "rvb")?
+        .attribute("i")?
+        .parse::<usize>()
+        .ok()?;
+
+    let rvs_xml = read_part_str(path, &rvs_part);
+    let rvs_doc = roxmltree::Document::parse(&rvs_xml).ok()?;
+    let schemas: Vec<_> = rvs_doc
+        .root_element()
+        .children()
+        .filter(|n| n.is_element() && n.tag_name().name() == "s")
+        .collect();
+
+    let rv_xml = read_part_str(path, &rv_part);
+    let rv_doc = roxmltree::Document::parse(&rv_xml).ok()?;
+    let rv_node = rv_doc
+        .root_element()
+        .children()
+        .filter(|n| n.is_element() && n.tag_name().name() == "rv")
+        .nth(rv_idx)?;
+    let schema_idx = rv_node.attribute("s")?.parse::<usize>().ok()?;
+    let schema = schemas.get(schema_idx)?;
+    if schema.attribute("t") != Some("_localImage") {
+        return None;
+    }
+    let img_key_slot = schema
+        .children()
+        .filter(|n| n.is_element() && n.tag_name().name() == "k")
+        .position(|n| n.attribute("n") == Some("_rvRel:LocalImageIdentifier"))?;
+    let rel_idx = rv_node
+        .children()
+        .filter(|n| n.is_element() && n.tag_name().name() == "v")
+        .nth(img_key_slot)?
+        .text()?
+        .trim()
+        .parse::<usize>()
+        .ok()?;
+
+    let rv_rel_xml = read_part_str(path, &rv_rel_part);
+    let rv_rel_doc = roxmltree::Document::parse(&rv_rel_xml).ok()?;
+    let rel_node = rv_rel_doc
+        .root_element()
+        .children()
+        .filter(|n| n.is_element() && n.tag_name().name() == "rel")
+        .nth(rel_idx)?;
+    let rid = rel_node
+        .attributes()
+        .find(|a| a.name() == "id")?
+        .value();
+
+    let (rv_rel_dir, rv_rel_file) = rv_rel_part.rsplit_once('/')?;
+    let rv_rel_rels_part = format!("{rv_rel_dir}/_rels/{rv_rel_file}.rels");
+    let rv_rel_rels_xml = read_part_str(path, &rv_rel_rels_part);
+    let rv_rel_rels_doc = roxmltree::Document::parse(&rv_rel_rels_xml).ok()?;
+    let media_rel = rv_rel_rels_doc.descendants().find(|n| {
+        n.is_element()
+            && n.tag_name().name() == "Relationship"
+            && n.attribute("Id") == Some(rid)
+            && n.attribute("Type").is_some_and(|t| t.ends_with("/image"))
+    })?;
+    let media_part = join_opc_path(rv_rel_dir, media_rel.attribute("Target")?);
+    sheetcore::fixups::read_part_file(path, &media_part)
 }
 
 pub(crate) fn sheet_vm_map(path: &Path) -> std::collections::BTreeMap<String, u32> {
@@ -457,7 +665,10 @@ fn h14_excel365_place_in_cell_vm_follows_insert_delete_col_sort_shift_and_overwr
     let src = dir.path().join("place_in_cell.xlsx");
     write_place_in_cell_xlsx(&src);
 
-    // 1. Load captures all vm entries.
+    // 1. Load captures all vm entries, and each vm resolves end-to-end to its distinct PNG bytes.
+    assert_eq!(resolve_cell_vm_media_bytes(&src, "A1").as_deref(), Some(PNG_1X1_RED));
+    assert_eq!(resolve_cell_vm_media_bytes(&src, "A2").as_deref(), Some(PNG_1X1_GREEN));
+    assert_eq!(resolve_cell_vm_media_bytes(&src, "A3").as_deref(), Some(PNG_1X1_BLUE));
     let mut wb = sheetcore::xlsx::load(&src).unwrap();
     assert_eq!(wb.sheets[0].rich_vm.get(&CellRef::new(0, 0)), Some(&1));
     assert_eq!(wb.sheets[0].rich_vm.get(&CellRef::new(1, 0)), Some(&2));
@@ -476,6 +687,9 @@ fn h14_excel365_place_in_cell_vm_follows_insert_delete_col_sort_shift_and_overwr
     assert_eq!(vms.get("A3"), Some(&1));
     assert_eq!(vms.get("A4"), Some(&2));
     assert_eq!(vms.get("A5"), Some(&3));
+    assert_eq!(resolve_cell_vm_media_bytes(&after_ins_row, "A3").as_deref(), Some(PNG_1X1_RED));
+    assert_eq!(resolve_cell_vm_media_bytes(&after_ins_row, "A4").as_deref(), Some(PNG_1X1_GREEN));
+    assert_eq!(resolve_cell_vm_media_bytes(&after_ins_row, "A5").as_deref(), Some(PNG_1X1_BLUE));
 
     // 3. Delete row 2 (A3 which had vm=1) -> A4(vm=2), A5(vm=3) move up to A3, A4.
     let mut wb = sheetcore::xlsx::load(&after_ins_row).unwrap();
@@ -490,6 +704,8 @@ fn h14_excel365_place_in_cell_vm_follows_insert_delete_col_sort_shift_and_overwr
     assert_eq!(vms.len(), 2, "{vms:?}");
     assert_eq!(vms.get("A3"), Some(&2));
     assert_eq!(vms.get("A4"), Some(&3));
+    assert_eq!(resolve_cell_vm_media_bytes(&after_del_row, "A3").as_deref(), Some(PNG_1X1_GREEN));
+    assert_eq!(resolve_cell_vm_media_bytes(&after_del_row, "A4").as_deref(), Some(PNG_1X1_BLUE));
 
     // 4. Insert 1 column at col 0 -> A3:A4 moves to B3:B4 (numeric sort keys move to C3:C4: 10, 30).
     let mut wb = sheetcore::xlsx::load(&after_del_row).unwrap();
@@ -504,6 +720,8 @@ fn h14_excel365_place_in_cell_vm_follows_insert_delete_col_sort_shift_and_overwr
     assert_eq!(vms.get("A3"), None);
     assert_eq!(vms.get("B3"), Some(&2));
     assert_eq!(vms.get("B4"), Some(&3));
+    assert_eq!(resolve_cell_vm_media_bytes(&after_ins_col, "B3").as_deref(), Some(PNG_1X1_GREEN));
+    assert_eq!(resolve_cell_vm_media_bytes(&after_ins_col, "B4").as_deref(), Some(PNG_1X1_BLUE));
 
     // 5. Sort B3:C4 descending by col C (10 vs 30) -> B3 gets vm=3, B4 gets vm=2!
     //    Also add a #CALC! modern error at E1 to confirm coexistence with XLRICHVALUE.
@@ -523,6 +741,13 @@ fn h14_excel365_place_in_cell_vm_follows_insert_delete_col_sort_shift_and_overwr
     assert_eq!(vms.get("B3"), Some(&3), "sorted row must carry vm=3: {vms:?}");
     assert_eq!(vms.get("B4"), Some(&2), "sorted row must carry vm=2: {vms:?}");
     assert!(vms.get("E1").is_some_and(|&v| v > 3), "new #CALC! must get fresh vm > 3: {vms:?}");
+    assert_eq!(resolve_cell_vm_media_bytes(&after_sort, "B3").as_deref(), Some(PNG_1X1_BLUE));
+    assert_eq!(resolve_cell_vm_media_bytes(&after_sort, "B4").as_deref(), Some(PNG_1X1_GREEN));
+    assert_eq!(
+        resolve_cell_vm_media_bytes(&after_sort, "E1"),
+        None,
+        "#CALC! error vm must not resolve as a _localImage PNG"
+    );
     let reloaded_sort = sheetcore::xlsx::load(&after_sort).unwrap();
     assert_eq!(
         reloaded_sort.sheets[0].value(0, 4),
@@ -540,6 +765,50 @@ fn h14_excel365_place_in_cell_vm_follows_insert_delete_col_sort_shift_and_overwr
     assert_eq!(vms.get("B3"), None, "shifted-out cell must have no vm: {vms:?}");
     assert_eq!(vms.get("C3"), Some(&3), "horizontally shifted cell must keep vm=3: {vms:?}");
     assert_eq!(vms.get("B4"), None, "overwritten cell must drop stale vm=2: {vms:?}");
+    assert_eq!(resolve_cell_vm_media_bytes(&after_shift_and_clear, "B3"), None);
+    assert_eq!(resolve_cell_vm_media_bytes(&after_shift_and_clear, "C3").as_deref(), Some(PNG_1X1_BLUE));
+    assert_eq!(resolve_cell_vm_media_bytes(&after_shift_and_clear, "B4"), None);
+}
+
+#[test]
+fn m5p3d2_1307_place_in_cell_vm_chain_resolves_to_exact_png_bytes_across_moves() {
+    assert_ne!(PNG_1X1_RED, PNG_1X1_GREEN);
+    assert_ne!(PNG_1X1_GREEN, PNG_1X1_BLUE);
+    assert_ne!(PNG_1X1_RED, PNG_1X1_BLUE);
+
+    let dir = tempfile::tempdir().unwrap();
+    let src = dir.path().join("complete_vm_media.xlsx");
+    write_place_in_cell_xlsx(&src);
+
+    // 1. Plain save/reopen preserves the entire vm -> metadata -> rdrichvalue -> richValueRel -> _rels -> xl/media/*.png chain.
+    let mut wb = sheetcore::xlsx::load(&src).unwrap();
+    let plain_rt = dir.path().join("plain_rt.xlsx");
+    sheetcore::xlsx::save_atomic(&plain_rt, &wb).unwrap();
+    assert_eq!(resolve_cell_vm_media_bytes(&plain_rt, "A1").as_deref(), Some(PNG_1X1_RED));
+    assert_eq!(resolve_cell_vm_media_bytes(&plain_rt, "A2").as_deref(), Some(PNG_1X1_GREEN));
+    assert_eq!(resolve_cell_vm_media_bytes(&plain_rt, "A3").as_deref(), Some(PNG_1X1_BLUE));
+
+    // 2. Sort ascending by col B (20, 10, 30 -> 10, 20, 30) swaps A1(RED) and A2(GREEN) while keeping A3(BLUE).
+    sheetcore::sort_filter::sort_range(&mut wb.sheets[0], 0, 0, 2, 1, 1, true).unwrap();
+    let sorted_path = dir.path().join("sorted_media.xlsx");
+    sheetcore::xlsx::save_atomic(&sorted_path, &wb).unwrap();
+    assert_eq!(resolve_cell_vm_media_bytes(&sorted_path, "A1").as_deref(), Some(PNG_1X1_GREEN));
+    assert_eq!(resolve_cell_vm_media_bytes(&sorted_path, "A2").as_deref(), Some(PNG_1X1_RED));
+    assert_eq!(resolve_cell_vm_media_bytes(&sorted_path, "A3").as_deref(), Some(PNG_1X1_BLUE));
+
+    // 3. Reopen and insert 3 rows at row 1 -> A1(GREEN) stays at A1, A2:A3(RED, BLUE) move to A5:A6.
+    let mut wb2 = sheetcore::xlsx::load(&sorted_path).unwrap();
+    sheetcore::structural::apply_structural_wb(
+        &mut wb2,
+        0,
+        &sheetcore::structural::Structural::InsertRows { at: 1, n: 3 },
+    );
+    let moved_path = dir.path().join("moved_media.xlsx");
+    sheetcore::xlsx::save_atomic(&moved_path, &wb2).unwrap();
+    assert_eq!(resolve_cell_vm_media_bytes(&moved_path, "A1").as_deref(), Some(PNG_1X1_GREEN));
+    assert_eq!(resolve_cell_vm_media_bytes(&moved_path, "A2"), None);
+    assert_eq!(resolve_cell_vm_media_bytes(&moved_path, "A5").as_deref(), Some(PNG_1X1_RED));
+    assert_eq!(resolve_cell_vm_media_bytes(&moved_path, "A6").as_deref(), Some(PNG_1X1_BLUE));
 }
 
 #[test]

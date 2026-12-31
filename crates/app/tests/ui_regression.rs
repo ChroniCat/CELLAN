@@ -1061,10 +1061,58 @@ mod other_participant_lock {
         }
     }
     impl Kid {
+        fn is_alive(&mut self) -> bool {
+            self.0.try_wait().ok().flatten().is_none()
+        }
+
         fn kill_now(mut self) {
             let _ = self.0.kill();
             let _ = self.0.wait();
         }
+    }
+
+    fn log_path(tag: &str) -> PathBuf {
+        run_dir().join(format!("{tag}.log"))
+    }
+
+    fn lock_card_path(doc: &Path) -> PathBuf {
+        let name = doc.file_name().unwrap().to_string_lossy();
+        doc.parent()
+            .unwrap()
+            .join(".~CELLAN")
+            .join(format!(".~sheetflow-{name}.lock"))
+    }
+
+    fn read_lock_card(doc: &Path) -> Option<(String, String)> {
+        let text = std::fs::read_to_string(lock_card_path(doc)).ok()?;
+        let mut host = String::new();
+        let mut session = String::new();
+        for line in text.lines() {
+            if let Some(v) = line.strip_prefix("host=") {
+                host = v.trim().to_string();
+            } else if let Some(v) = line.strip_prefix("session=") {
+                session = v.trim().to_string();
+            }
+        }
+        (!host.is_empty() && !session.is_empty()).then_some((host, session))
+    }
+
+    fn wait_log_contains(path: &Path, needle: &str, secs: u64) -> String {
+        let deadline = Instant::now() + Duration::from_secs(secs);
+        while Instant::now() < deadline {
+            if let Ok(s) = std::fs::read_to_string(path) {
+                if s.contains(needle) {
+                    return s;
+                }
+            }
+            std::thread::sleep(Duration::from_millis(150));
+        }
+        let got = std::fs::read_to_string(path).unwrap_or_default();
+        panic!(
+            "{secs} 秒内未在日志 {} 中等到 {:?}：\n{got}",
+            path.display(),
+            needle
+        );
     }
 
     fn spawn(tag: &str, doc: &Path, envs: &[(&str, &str)]) -> Kid {
@@ -1076,6 +1124,7 @@ mod other_participant_lock {
         let profile = run_dir().join(format!("profile-{tag}"));
         let _ = std::fs::create_dir_all(&profile);
         cmd.env("LOCALAPPDATA", &profile);
+        cmd.env("SC_HOST_ADDR", "127.0.0.1");
         // 协作端口与「单实���转发」端口都必须一人一个：
         // - 7878 默认端口容易被上一轮残留的实例占住，绑不上就静默不共享；
         // - 48765 单实例端口共用会把后来者当成「重复打开」，转给前一个实例后自己退出
@@ -1084,7 +1133,7 @@ mod other_participant_lock {
         let n = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         cmd.env("SC_NET_PORT", (20000 + std::process::id() % 20000).to_string());
         cmd.env("SC_INSTANCE_PORT", (49000 + (std::process::id() % 500) as u16 + n).to_string());
-        let log = run_dir().join(format!("{tag}.log"));
+        let log = log_path(tag);
         let errf = std::fs::File::create(&log).expect("建子进程日志");
         cmd.arg(doc).stdout(Stdio::null()).stderr(Stdio::from(errf));
         for (k, v) in envs {
@@ -1106,11 +1155,13 @@ mod other_participant_lock {
         panic!("{} 秒内没等到 dump：{}", secs, path.display());
     }
 
-    /// 甲持锁 → 乙的绘制里必须出现 locked；甲放锁 → 乙再画就没有该标记。
-    /// 不能用「自己 my_lock 的 dump」冒充：这里跨两个进程、走真实租约协议。
+    /// 甲持锁 → 乙1 绘制里出现 locked；保持同一位乙1 及同房观察者持续在线不重启，
+    /// 甲放锁后乙1 在同一连接上收到解锁并可接管锁、同房观察者重绘不再出现 locked 标记。
+    /// 不能通过杀掉乙1 再另起新进程冒充同一连接的阴性对照。
     #[test]
     fn another_participants_lock_is_drawn_then_disappears_after_release() {
         let doc = run_dir().join("ui_lock_other.xlsx");
+        let _ = std::fs::remove_file(lock_card_path(&doc));
         {
             let mut wb = sheetcore::model::Workbook::new_blank();
             for r in 0..4u32 {
@@ -1127,52 +1178,143 @@ mod other_participant_lock {
         }
         let a_dump = run_dir().join("A.dump");
         let b1_dump = run_dir().join("B1.dump");
-        let b2_dump = run_dir().join("B2.dump");
-        for f in [&a_dump, &b1_dump, &b2_dump] {
+        let b_obs_dump = run_dir().join("B_obs.dump");
+        for f in [&a_dump, &b1_dump, &b_obs_dump] {
             let _ = std::fs::remove_file(f);
         }
 
-        // 甲：宿主 + 占住 (1,1)，20 秒后自己放锁
-        let a = spawn("A", &doc, &[
+        // 甲：宿主 + 占住 (1,1)，35 秒后主动放锁
+        let mut a = spawn("A", &doc, &[
             ("SC_AUTO_SHARE", "1"),
             ("SC_LOCK", "1"),
             ("SC_LOCK_CELL", "1,1"),
-            ("SC_LOCK_RELEASE_SECS", "30"),
+            ("SC_LOCK_RELEASE_SECS", "35"),
             ("SC_DUMP", &a_dump.to_string_lossy()),
-            ("SC_DUMP_AT", "10"),
+            ("SC_DUMP_AT", "8"),
         ]);
         let a_txt = read_dump(&a_dump, 40);
         assert!(a_txt.contains("lock (1,1) mine=true"), "甲没能占住 (1,1)：\n{a_txt}");
+        let (host_addr, host_session) = read_lock_card(&doc)
+            .expect("甲开启共享后应存在包含 host 与 session 的 .lock 占用卡");
+        let a_log_before = wait_log_contains(&log_path("A"), &format!("[net] 已开启共享 {host_addr}"), 10);
+        assert!(
+            a_log_before.contains("[lock] granted") && a_log_before.contains("cell=(1,1)"),
+            "甲日志未记录 (1,1) 持锁：\n{a_log_before}"
+        );
 
-        // 乙：同一份文档，自动发现甲并加入，15 秒时落一帧
-        let b1 = spawn("B1", &doc, &[
+        // 乙1 与同房观察者 B_obs 在甲仍持锁期间同时加入甲的同一房间，全程保持存活、不断线、不重启：
+        // - 乙1 在第 10 秒落锁态绘制 dump，第 13 秒起持续尝试获取 (1,1)（甲持锁期间本地锁表拦住，
+        //   只有同一连接真实收到甲的 LockRelease 后才能获批并立刻释放）；
+        // - B_obs 在甲放锁前已连入同一房间，保持同一连接直至甲放锁后再落阴性对照绘制 dump。
+        let mut b1 = spawn("B1", &doc, &[
             ("SC_AUTO_SHARE", "1"),
             ("SC_DUMP", &b1_dump.to_string_lossy()),
-            ("SC_DUMP_AT", "12"),
+            ("SC_DUMP_AT", "10"),
+            ("SC_LOCK_TRY", "1"),
+            ("SC_LOCK_CELL", "1,1"),
+            ("SC_LOCK_DELAY", "13"),
+            ("SC_LOCK_RETRY", "1"),
+            ("SC_LOCK_RELEASE_SECS", "0"),
         ]);
-        let b1_txt = read_dump(&b1_dump, 70);
+        let mut b_obs = spawn("B_obs", &doc, &[
+            ("SC_AUTO_SHARE", "1"),
+            ("SC_DUMP", &b_obs_dump.to_string_lossy()),
+            ("SC_DUMP_AT", "42"),
+        ]);
+
+        let b1_txt = read_dump(&b1_dump, 60);
         assert!(
             b1_txt.contains("locked (1,1) by="),
-            "乙的绘制里没有别人持锁的标记：\n{b1_txt}"
+            "乙1 的绘制里没有别人持锁的标记：\n{b1_txt}"
         );
-        assert!(!b1_txt.contains("lock (1,1) mine=true"), "乙不该认为锁是自己的");
-        b1.kill_now();
+        assert!(!b1_txt.contains("lock (1,1) mine=true"), "乙1 不该认为锁是自己的");
 
-        // 甲已在 20 秒放锁；乙再来一帧，必须没有标记（同一连接、同一绘制路径的阴性对照）
-        let b2 = spawn("B2", &doc, &[
-            ("SC_AUTO_SHARE", "1"),
-            ("SC_DUMP", &b2_dump.to_string_lossy()),
-            ("SC_DUMP_AT", "25"),
-        ]);
-        let b2_txt = read_dump(&b2_dump, 60);
-        assert!(b2_txt.contains("pane readonly="), "乙2 根本没画表格：\n{b2_txt}");
+        let b1_log_locked = wait_log_contains(&log_path("B1"), "[net] connected", 15);
+        let b_obs_log_locked = wait_log_contains(&log_path("B_obs"), "[net] connected", 20);
         assert!(
-            !b2_txt.contains("locked (1,1)"),
-            "甲已放锁，乙2 仍在画锁定标记：\n{b2_txt}"
+            b1_log_locked.contains(&host_addr) && !b1_log_locked.contains("[net] 已开启共享"),
+            "乙1 必须连入甲的同一房间 {host_addr}：\n{b1_log_locked}"
+        );
+        assert!(
+            b_obs_log_locked.contains(&host_addr) && !b_obs_log_locked.contains("[net] 已开启共享"),
+            "同房观察者 B_obs 必须在放锁前连入甲的同一房间 {host_addr}：\n{b_obs_log_locked}"
+        );
+        assert!(
+            !b1_log_locked.contains("[lock] granted"),
+            "甲放锁前乙1 不应提前获得 (1,1) 租约：\n{b1_log_locked}"
+        );
+        let a_log_mid = std::fs::read_to_string(log_path("A")).unwrap_or_default();
+        assert!(
+            !a_log_mid.contains("[lock] released"),
+            "采样锁态与双访客入房时甲尚不应放锁：\n{a_log_mid}"
+        );
+        assert_eq!(
+            read_lock_card(&doc),
+            Some((host_addr.clone(), host_session.clone())),
+            "锁态采样期间房间 session 与地址不得变化"
         );
 
-        b2.kill_now();
+        // 保持乙1 与 B_obs 存活，等待甲主动放锁，并验证同一位乙1 在同一连接上收到解锁后获得租约
+        let a_log_after = wait_log_contains(&log_path("A"), "[lock] released", 55);
+        let b1_log_after = wait_log_contains(&log_path("B1"), "[lock] granted ", 25);
+        assert!(
+            b1_log_after.contains("cell=(1,1)"),
+            "同一位乙1 在甲放锁后必须能在同一连接上取得 (1,1) 租约：\n{b1_log_after}"
+        );
+
+        // 同房观察者 B_obs（放锁前已在线、未重启）在放锁后落盘的一帧不得再绘制锁定标记
+        let b_obs_txt = read_dump(&b_obs_dump, 60);
+        assert!(b_obs_txt.contains("pane readonly="), "同房观察者 B_obs 没画表格：\n{b_obs_txt}");
+        assert!(
+            !b_obs_txt.contains("locked (1,1)"),
+            "甲已放锁，同房在线观察者 B_obs 仍在画锁定标记：\n{b_obs_txt}"
+        );
+        assert!(
+            !b_obs_txt.contains("lock (1,1) mine=true"),
+            "放锁后同房观察者 B_obs 不应持有锁：\n{b_obs_txt}"
+        );
+
+        // 核验全程同一进程、同一连接、同一房间 session，无断线/重连/另起宿主
+        assert!(a.is_alive(), "宿主甲进程应在测试结束前保持存活");
+        assert!(b1.is_alive(), "访客乙1 进程应跨越持锁与放锁全程保持存活");
+        assert!(b_obs.is_alive(), "同房观察者 B_obs 进程应跨越持锁与放锁全程保持存活");
+        assert_eq!(
+            read_lock_card(&doc),
+            Some((host_addr.clone(), host_session.clone())),
+            "放锁前后必须仍是同一个房间 session={host_session} @ {host_addr}"
+        );
+        let b1_log_final = std::fs::read_to_string(log_path("B1")).unwrap_or_default();
+        let b_obs_log_final = std::fs::read_to_string(log_path("B_obs")).unwrap_or_default();
+        let a_log_final = std::fs::read_to_string(log_path("A")).unwrap_or_default();
+        assert_eq!(
+            b1_log_final.matches("[net] connected").count(),
+            1,
+            "乙1 必须在同一房间连接上完成持锁与放锁，不得重连：\n{b1_log_final}"
+        );
+        assert!(
+            !b1_log_final.contains("[net] disconnected") && !b1_log_final.contains("[net] 已开启共享"),
+            "乙1 不得断线或另起宿主：\n{b1_log_final}"
+        );
+        assert_eq!(
+            b_obs_log_final.matches("[net] connected").count(),
+            1,
+            "B_obs 必须在同一房间连接上跨越放锁，不得重连：\n{b_obs_log_final}"
+        );
+        assert!(
+            !b_obs_log_final.contains("[net] disconnected") && !b_obs_log_final.contains("[net] 已开启共享"),
+            "B_obs 不得断线或另起宿主：\n{b_obs_log_final}"
+        );
+        assert!(
+            a_log_final.matches("[net] peer joined:").count() >= 2
+                && a_log_after.contains("[lock] released")
+                && !a_log_final.contains("[net] disconnected"),
+            "宿主甲应看到两名访客持续在线且正常放锁：\n{a_log_final}"
+        );
+
+        b_obs.kill_now();
+        b1.kill_now();
         a.kill_now();
+        let _ = std::fs::remove_file(lock_card_path(&doc));
         let _ = std::fs::remove_file(&doc);
     }
 }
