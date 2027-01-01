@@ -429,11 +429,15 @@ impl<'a> GuardedSandboxHost<'a> {
                     .arg_str(4, "formula")
                     .map(|f| f.trim().strip_prefix('=').unwrap_or(f.trim()))
                     .filter(|f| !f.is_empty());
-                let has_style = req.param(5, "format").is_some_and(|v| !v.is_null())
-                    || req.param(6, "bold").is_some_and(|v| !v.is_null())
-                    || req.param(7, "fill_hex").is_some_and(|v| !v.is_null())
-                    || req.param(8, "font_hex").is_some_and(|v| !v.is_null());
-                if formula.is_some() {
+                let has_style = [(5, "format"), (6, "bold"), (7, "fill_hex"), (8, "font_hex")]
+                    .iter()
+                    .any(|&(i, key)| req.param(i, key).is_some_and(|v| !v.is_null()))
+                    || WorkbookBridge::parse_host_extended_style(req.kwargs.iter())
+                        .is_ok_and(|style| !style.is_empty());
+                let has_runs = ["rich_runs", "runs"]
+                    .iter()
+                    .any(|k| req.kwargs.get(*k).is_some_and(|v| !v.is_null()));
+                if formula.is_some() || has_runs {
                     self.cell_clear_state.insert((si, r, c), false);
                 } else if let Some(val) = req.param(2, "value") {
                     if val.is_null() {
@@ -480,7 +484,10 @@ impl<'a> GuardedSandboxHost<'a> {
                         .and_then(JsonValue::as_str)
                         .map(|f| f.trim().strip_prefix('=').unwrap_or(f.trim()))
                         .filter(|f| !f.is_empty());
-                    if formula.is_some() {
+                    let has_runs = ["rich_runs", "runs"]
+                        .iter()
+                        .any(|k| obj.get(*k).is_some_and(|v| !v.is_null()));
+                    if formula.is_some() || has_runs {
                         self.cell_clear_state.insert((si, r, c), false);
                     } else if let Some(val) = obj.get("value") {
                         self.cell_clear_state.insert(
@@ -3266,6 +3273,22 @@ if batch_start == 1:
             kwargs: BTreeMap::new(),
         });
         assert!(matches!(r7, HostResponse::Ok { .. }));
+
+        // Any other formatting leaves B1's content too, and rich text replaces it.
+        for (key, value) in [("italic", json!(true)), ("style", json!({"halign": "center"}))] {
+            let resp = host.handle_call(HostRequest {
+                name: "wb_set_cell".to_owned(),
+                args: vec![json!(1), json!(2), JsonValue::Null],
+                kwargs: BTreeMap::from([(key.to_owned(), value)]),
+            });
+            assert!(matches!(resp, HostResponse::Ok { .. }));
+        }
+        let resp = host.handle_call(HostRequest {
+            name: "wb_set_cells".to_owned(),
+            args: vec![json!([{"cell": "B1", "value": null, "rich_runs": [{"text": "新", "bold": true}]}])],
+            kwargs: BTreeMap::new(),
+        });
+        assert!(matches!(resp, HostResponse::Ok { .. }));
 
         // 6. Creating a sheet activates it: writing A1 there must not hide the earlier clear of A1.
         for (name, args) in [

@@ -1973,7 +1973,11 @@ impl WorkbookToolView<'_> {
             }
         }
         let span = range_label((r1, c1), (r2, c2));
-        let used_bounds_label = used_bounds.map(|(ur1, uc1, ur2, uc2)| range_label((ur1, uc1), (ur2, uc2)));
+        // Later writes are checked against the cells read. The sheet's extent is part of that
+        // only when the whole sheet was asked for, so it is reported only then.
+        let used_bounds_label = used_bounds
+            .filter(|_| args.get("range").is_none())
+            .map(|(ur1, uc1, ur2, uc2)| range_label((ur1, uc1), (ur2, uc2)));
         let mut payload = json!({
             "ok": true,
             "sheet": sh.name,
@@ -3339,7 +3343,8 @@ mod tests {
         let view = WorkbookToolView { wb: &app.wb, sheet_idx: 0 };
         let (_, default_res) = view.tool_inspect_sheet(&json!({"range": "A1:D4"}));
         assert_eq!(default_res["ok"], true);
-        assert_eq!(default_res["used_bounds"], "A1:B3");
+        assert!(default_res["used_bounds"].is_null());
+        assert_eq!(view.tool_inspect_sheet(&json!({})).1["used_bounds"], "A1:B3");
         assert_eq!(default_res["truncated"], false);
         assert_eq!(default_res["total_non_blank_in_window"], 5);
         assert!(default_res.get("merges").is_none());

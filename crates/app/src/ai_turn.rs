@@ -2750,7 +2750,8 @@ fn style_patch_into_json_map(
     use sheetcore::style_ext::SimpleFillPattern;
 
     if let Some(ref f) = style.font {
-        map.insert("font".into(), json!(f));
+        // An empty name is the reset; as an argument that is spelled "default".
+        map.insert("font".into(), json!(if f.is_empty() { "default" } else { f.as_str() }));
     }
     if let Some(sz) = style.size {
         map.insert("size".into(), json!(sz));
@@ -5080,7 +5081,10 @@ impl SheetApp {
                             });
                         }
                         CalcPoll::Ready(_, val) => {
-                            receipt.details = val;
+                            // A batch without a cell to read back keeps its last step's result.
+                            if !val.is_null() {
+                                receipt.details = val;
+                            }
                             receipt.revision_after =
                                 WorkbookRevision::from_triple(self.ai_calc_revision());
                             let _ = reply.send(Ok(receipt));
@@ -5493,7 +5497,7 @@ impl SheetApp {
                                             .map(|r| r.map(Some))
                                     }
                                 }
-                                RoomEdit::DataOperation { doc, room } => {
+                                RoomEdit::DataOperation { doc, room, .. } => {
                                     if self.doc_uid != *doc
                                         || self.doc.collab.room_lost
                                         || !self.net.as_ref().is_some_and(|n| {
@@ -5544,8 +5548,8 @@ impl SheetApp {
                                     ..
                                 } => {
                                     let switch = match &room_edit {
-                                        RoomEdit::DataOperation { .. } => None,
-                                        RoomEdit::Image { switch_to, .. }
+                                        RoomEdit::DataOperation { switch_to, .. }
+                                        | RoomEdit::Image { switch_to, .. }
                                         | RoomEdit::CanvasObjects { switch_to, .. } => {
                                             switch_to.map(|id| self.ai_sheet_by_identity(id))
                                         }
@@ -8265,7 +8269,13 @@ impl SheetApp {
                         match ai_objects_ops::plan_merge_rect_with_sep(
                             &self.wb, si, rect, mode, sep,
                         ) {
-                            Ok((_, cleared, desc)) => {
+                            Ok((intent, cleared, desc)) => {
+                                if let Err(e) =
+                                    self.ai_check_sheet_paste(&intent, "AI 合并单元格", true)
+                                {
+                                    let _ = reply.send(Err(e));
+                                    return;
+                                }
                                 if matches!(
                                     action,
                                     DataOpKind::MergeCells
@@ -8377,7 +8387,15 @@ impl SheetApp {
                             rect,
                             &spec.arguments,
                         ) {
-                            Ok((intent, desc)) => {
+                            Ok((split, desc)) => {
+                                if let Err(e) = self.ai_check_split(si, &split) {
+                                    let _ = reply.send(Err(e));
+                                    return;
+                                }
+                                state.overwritten_non_blank_cells = state
+                                    .overwritten_non_blank_cells
+                                    .saturating_add(split.report.overwritten);
+                                let intent = split.intent;
                                 if (!intent.notes.is_empty() || !intent.threads.is_empty())
                                     && self
                                         .wb
@@ -8425,7 +8443,7 @@ impl SheetApp {
                             ));
                             return;
                         }
-                        match ai_objects_ops::plan_flash_fill(&self.wb, si, rect) {
+                        match self.ai_plan_flash_fill(si, rect) {
                             Ok((intent, desc)) => {
                                 state.sheet_previews.push(SheetPatchPreview {
                                     sheet_idx: si,
@@ -9108,17 +9126,52 @@ impl SheetApp {
                                 return;
                             }
                             let sh_name = self.wb.sheet(si).name.clone();
+                            let effects = ai_objects_ops::table_effects(&self.wb, si, &intents);
+                            let filled = effects
+                                .replaced
+                                .iter()
+                                .filter(|&&(r, c, _)| {
+                                    self.wb
+                                        .sheet(si)
+                                        .authored_input(r, c)
+                                        .is_some_and(|cell| !cell.is_blank())
+                                })
+                                .count();
+                            state.overwritten_non_blank_cells =
+                                state.overwritten_non_blank_cells.saturating_add(filled);
+                            if filled > 0 {
+                                state.risk = state.risk.max(RiskLevel::BulkOrStructural);
+                            }
+                            state.clears_non_blank |=
+                                effects.replaced.iter().any(|(_, _, text)| text.is_none());
+                            if !effects.replaced.is_empty() {
+                                state.notes.push(format!(
+                                    "将改写 {} 个标题或汇总单元格",
+                                    effects.replaced.len()
+                                ));
+                            }
+                            // The table can be found by name, away from the given range.
+                            let at = effects.rects.first().copied().unwrap_or(rect);
                             state.summary_parts.push(format!("{summary} · {sh_name}"));
+                            let mut cells = vec![PatchDiffEntry {
+                                row: at.0,
+                                col: at.1,
+                                before: "区域".into(),
+                                after: summary,
+                            }];
+                            cells.extend(effects.replaced.into_iter().take(64).map(|(r, c, text)| {
+                                PatchDiffEntry {
+                                    row: r,
+                                    col: c,
+                                    before: self.wb.display_cell(si, r, c),
+                                    after: text.unwrap_or_else(|| "（清空）".into()),
+                                }
+                            }));
                             state.sheet_previews.push(SheetPatchPreview {
                                 sheet_idx: si,
                                 sheet_name: sh_name,
-                                rects: vec![rect],
-                                cells: vec![PatchDiffEntry {
-                                    row: rect.0,
-                                    col: rect.1,
-                                    before: "区域".into(),
-                                    after: summary,
-                                }],
+                                rects: if effects.rects.is_empty() { vec![rect] } else { effects.rects },
+                                cells,
                             });
                         }
                         Err(e) => {
@@ -9285,8 +9338,10 @@ impl SheetApp {
                         let _ = reply.send(Err("受保护工作表禁止编辑图形或对象".to_owned()));
                         return;
                     }
-                    let op_norm = match crate::ai_runtime::patch::spec_action(spec) {
-                        Ok(op) => op.unwrap_or_else(|| "delete".to_owned()),
+                    let op_norm = match crate::ai_runtime::patch::spec_action(spec)
+                        .and_then(|op| op.ok_or_else(|| ai_objects_ops::IMAGE_ACTION_MISSING.to_owned()))
+                    {
+                        Ok(op) => op,
                         Err(error) => {
                             let _ = reply.send(Err(error));
                             return;
@@ -9858,6 +9913,12 @@ impl SheetApp {
         let prev_styles = (!defer_style_intern)
             .then(|| std::mem::replace(&mut self.wb.styles, staged_styles));
 
+        if let Some(reason) = self.ai_room_queue_busy("写入") {
+            if let Some(ps) = prev_styles {
+                self.wb.styles = ps;
+            }
+            return Err(reason);
+        }
         let mut total_written = 0usize;
         let mut writtens = Vec::with_capacity(prepared_intents.len());
         for (si, intent, req, focus, keys) in prepared_intents {
@@ -10043,6 +10104,7 @@ impl SheetApp {
                     RoomEdit::DataOperation {
                         doc: self.doc_uid,
                         room: net.outbox_session_id(),
+                        switch_to: receipt.pending_room_sheet,
                     },
                 )
             } else {
@@ -10131,6 +10193,7 @@ impl SheetApp {
                         edit: RoomEdit::DataOperation {
                             doc: self.doc_uid,
                             room: net.outbox_session_id(),
+                            switch_to: None,
                         },
                         summary: state.patch.summary.clone(),
                         details: details.clone(),
@@ -10655,14 +10718,20 @@ impl SheetApp {
                             self.ai.runtime_turn_view = Some(self.ai_view_now());
                         }
                         SheetOpKind::Rename => state.stats.sheets_renamed += 1,
-                        SheetOpKind::Switch
-                        | SheetOpKind::Delete
-                        | SheetOpKind::Move
-                        | SheetOpKind::Hide
-                        | SheetOpKind::Unhide
-                        | SheetOpKind::VeryHidden => {
+                        SheetOpKind::Switch => {
                             self.ai.runtime_turn_view = Some(self.ai_view_now());
                         }
+                        // The user may be looking at another sheet. Later writes without a
+                        // sheet name stay on this turn's sheet unless it is gone or hidden.
+                        SheetOpKind::Delete | SheetOpKind::Hide | SheetOpKind::VeryHidden => {
+                            if self.ai.runtime_turn_view.is_some_and(|view| {
+                                self.ai_sheet_by_identity(view.sheet)
+                                    .is_none_or(|si| self.wb.sheet(si).is_hidden())
+                            }) {
+                                self.ai.runtime_turn_view = Some(self.ai_view_now());
+                            }
+                        }
+                        SheetOpKind::Move | SheetOpKind::Unhide => {}
                         SheetOpKind::TabColor => {
                             state.stats.styles_updated += 1;
                         }
@@ -11631,7 +11700,11 @@ impl SheetApp {
         let details = json!({"pending_room_tx": room_tx_id});
         self.ai.runtime_pending_room_edits.insert(room_tx_id, StashedRoomEdit::Room {
             submitted_at: WorkbookRevision::from_triple(self.ai_calc_revision()),
-            edit: RoomEdit::DataOperation { doc: self.doc_uid, room: net.outbox_session_id() },
+            edit: RoomEdit::DataOperation {
+                doc: self.doc_uid,
+                room: net.outbox_session_id(),
+                switch_to: None,
+            },
             summary: summary.clone(),
             details: details.clone(),
             stats: PatchCommitStats::default(),
@@ -12696,6 +12769,7 @@ impl SheetApp {
                             RoomEdit::DataOperation {
                                 doc: self.doc_uid,
                                 room: net.outbox_session_id(),
+                                switch_to: receipt.pending_room_sheet,
                             },
                         )
                     } else if !receipt.created_sheets.is_empty()
@@ -16931,6 +17005,7 @@ mod tests {
             RoomEdit::DataOperation {
                 doc: doc_uid,
                 room: room_id.clone(),
+                switch_to: None,
             },
             PendingRoomTxKind::Reorder,
         );
@@ -16970,6 +17045,7 @@ mod tests {
             RoomEdit::DataOperation {
                 doc: doc_uid,
                 room: room_id,
+                switch_to: None,
             },
             PendingRoomTxKind::Reorder,
         );

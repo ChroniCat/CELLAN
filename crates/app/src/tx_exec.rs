@@ -3652,7 +3652,15 @@ impl SheetApp {
         plans: &[sheetcore::flashfill::FlashFillPlan],
         drag: bool,
     ) -> Result<crate::flash_fill::Notices, String> {
-        let si = self.sheet_idx;
+        self.validate_flash_fill_in(self.sheet_idx, plans, drag)
+    }
+
+    pub(crate) fn validate_flash_fill_in(
+        &self,
+        si: usize,
+        plans: &[sheetcore::flashfill::FlashFillPlan],
+        drag: bool,
+    ) -> Result<crate::flash_fill::Notices, String> {
         let prior = self.editor.last_fill.as_ref().filter(|_| drag);
         let rules = prior
             .and_then(|f| f.before_dv.as_deref())

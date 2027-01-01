@@ -2418,6 +2418,42 @@ pub fn chart_selection_supported(rect: (u32, u32, u32, u32), transposed: bool) -
     series <= 4097 && u64::from(rows) * u64::from(cols) <= 2_097_152
 }
 
+/// 组合图自动智能拆分：最后一个系列（或量级明显偏小的系列）设为次轴折线
+pub fn split_combo_series(series: &mut [Series]) {
+    if series.len() < 2 {
+        return;
+    }
+    let maxes: Vec<f64> = series
+        .iter()
+        .map(|s| {
+            s.vals
+                .iter()
+                .copied()
+                .filter(|v| v.is_finite())
+                .map(f64::abs)
+                .fold(0.0f64, f64::max)
+        })
+        .collect();
+    let top = maxes.iter().copied().fold(0.0f64, f64::max);
+    let mut any_sec = false;
+    for (i, s) in series.iter_mut().enumerate() {
+        if top > 0.0 && maxes[i] > 0.0 && top / maxes[i] >= 5.0 {
+            s.kind = Some(ChartKind::Line);
+            s.secondary = true;
+            any_sec = true;
+        } else {
+            s.kind = Some(ChartKind::Column);
+            s.secondary = false;
+        }
+    }
+    if !any_sec {
+        if let Some(last) = series.last_mut() {
+            last.kind = Some(ChartKind::Line);
+            last.secondary = true;
+        }
+    }
+}
+
 /// 智能构建图表：在 `chart_from_selection` 基础上自动识别气泡图第三维、单列直方图、
 /// 双轴组合图小量级次轴、圆环中心 KPI 与默认智能副标题，同时保留 `source_range` 支持一键行列互换。
 pub fn build_smart_chart(
@@ -2646,37 +2682,8 @@ pub fn build_smart_chart(
         }
     }
 
-    // 组合图自动智能拆分：最后一个系列（或量级明显偏小的系列）设为次轴折线
-    if kind == ChartKind::Combo && series.len() >= 2 {
-        let maxes: Vec<f64> = series
-            .iter()
-            .map(|s| {
-                s.vals
-                    .iter()
-                    .copied()
-                    .filter(|v| v.is_finite())
-                    .map(f64::abs)
-                    .fold(0.0f64, f64::max)
-            })
-            .collect();
-        let top = maxes.iter().copied().fold(0.0f64, f64::max);
-        let mut any_sec = false;
-        for (i, s) in series.iter_mut().enumerate() {
-            if top > 0.0 && maxes[i] > 0.0 && top / maxes[i] >= 5.0 {
-                s.kind = Some(ChartKind::Line);
-                s.secondary = true;
-                any_sec = true;
-            } else {
-                s.kind = Some(ChartKind::Column);
-                s.secondary = false;
-            }
-        }
-        if !any_sec {
-            if let Some(last) = series.last_mut() {
-                last.kind = Some(ChartKind::Line);
-                last.secondary = true;
-            }
-        }
+    if kind == ChartKind::Combo {
+        split_combo_series(&mut series);
     }
 
     let mut ch = Chart {

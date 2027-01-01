@@ -14,11 +14,11 @@ use sheetcore::arr::parse_a1_range;
 use sheetcore::canvas_sync::{CanvasObjectsPatch, next_stable_textbox_id};
 use sheetcore::cf::shift_formula;
 use sheetcore::data_tools::{
-    ColMode, MAX_SPLIT_OUTPUT_CELLS, SortKey, SortMode, SplitOpts,
+    ColMode, MAX_SPLIT_OUTPUT_CELLS, SortKey, SortMode, SplitOpts, SplitPastePlan,
     plan_text_to_columns as core_plan_text_to_columns,
 };
 use sheetcore::display::normalize_cell_line_breaks;
-use sheetcore::flashfill::plan_auto_flash_fill_in_workbook;
+use sheetcore::flashfill::{FlashFillPlan, plan_auto_flash_fill_in_workbook};
 use sheetcore::hyperlinks::{
     Hyperlink, lookup as lookup_hyperlink, sync_kind as hyperlink_sync_kind,
 };
@@ -28,6 +28,9 @@ use sheetcore::input_parse::{
 use sheetcore::model::{Cell, CellRef, Sheet, Value, Workbook, cell_name, col_label};
 use sheetcore::page::{PageSetup, WatermarkConfig};
 use sheetcore::protection::SheetProtection;
+use sheetcore::row_col_clean::{
+    FillRequest, FillStrategy, plan_fill_blanks as core_plan_fill_blanks,
+};
 use sheetcore::search::{
     CompiledReplace, ReplaceScratch, SearchOpts, SearchOrder, cell_text_at, hits_in_rect,
     hits_in_sheet,
@@ -1143,7 +1146,21 @@ pub(super) fn plan_merge_rect_with_sep(
     separator: &str,
 ) -> Result<(SheetPasteIntent, usize, String), String> {
     let plan = plan_merge_rect(wb, si, rect, mode, separator)?;
-    ensure_paste_headers_kept(sheet_at(wb, si)?, &plan.0)?;
+    let sh = sheet_at(wb, si)?;
+    ensure_paste_headers_kept(sh, &plan.0)?;
+    if let Some((removed, added)) = &plan.0.merges {
+        for &rect in added {
+            ensure_range_avoids_table_headers(sh, rect)?;
+        }
+        // Part of an array formula cannot be emptied or overwritten on its own.
+        if sh.arrays.iter().any(|&(_, (a, b, c, d))| {
+            removed.iter().chain(added).any(|&(r1, c1, r2, c2)| {
+                a.min(c) <= r2 && r1 <= a.max(c) && b.min(d) <= c2 && c1 <= b.max(d)
+            })
+        }) {
+            return Err("不能对包含数组公式的区域执行合并或取消合并".into());
+        }
+    }
     Ok(plan)
 }
 
@@ -1297,6 +1314,7 @@ fn plan_merge_rect(
             }
             let mut parts: Vec<String> = Vec::new();
             let mut cleared = 0usize;
+            let mut converted = 0usize;
             for (pos, view) in sh.iter_rect_views(rect) {
                 if view.is_blank() || sh.spilled.contains(&pos) {
                     continue;
@@ -1316,9 +1334,16 @@ fn plan_merge_rect(
                     continue;
                 }
                 let text = format_cell_display(sh, &wb.styles, wb.date_system, pos.row, pos.col);
-                if !text.is_empty() {
-                    parts.push(text);
+                if text.is_empty() {
+                    return Err(format!(
+                        "{} 有内容但显示为空，合并会丢失它，已取消",
+                        cell_name(pos.row, pos.col)
+                    ));
                 }
+                converted += usize::from(
+                    authored.formula.is_some() || authored.value.as_str() != Some(text.as_str()),
+                );
+                parts.push(text);
             }
             let joined = parts.join(sep);
             if joined.encode_utf16().count() > MAX_CELL_UTF16_UNITS {
@@ -1357,8 +1382,13 @@ fn plan_merge_rect(
                 }
             }
             let preview = format!(
-                "合并内容并合并单元格 {span}（拼接 {} 项非空文本）",
-                parts.len()
+                "合并内容并合并单元格 {span}（拼接 {} 项非空文本{}）",
+                parts.len(),
+                if converted > 0 {
+                    format!("，其中 {converted} 项公式、数字或日期转为固定文本")
+                } else {
+                    String::new()
+                }
             );
             Ok((intent, cleared, preview))
         }
@@ -1863,15 +1893,27 @@ pub(super) fn plan_text_to_columns_paste(
     si: usize,
     rect: (u32, u32, u32, u32),
     opts: &JsonValue,
-) -> Result<(SheetPasteIntent, String), String> {
+) -> Result<(SplitPastePlan, String), String> {
     let sh = sheet_at(wb, si)?;
     let rect = normalize_rect(rect)?;
     if rect.1 != rect.3 {
         return Err("分列只能针对单列区域执行（例如 A1:A50）".into());
     }
+    if sh.hidden_rows.intersects_range(rect.0, rect.2) {
+        return Err("目标区域包含筛选隐藏行，请先取消筛选后再执行分列".into());
+    }
     let split_opts = parse_split_opts(wb, opts)?;
     let plan = core_plan_text_to_columns(sh, rect, &split_opts, Some(MAX_SPLIT_OUTPUT_CELLS))
         .map_err(|e| e.message())?;
+    let Some(written) = plan.expanded_rect() else {
+        return Err("选区内没有可分列的数据".into());
+    };
+    if sh.hidden_rows.intersects_range(written.0, written.2) {
+        return Err("分列目标区域包含筛选隐藏行，请先取消筛选或更换目标位置".into());
+    }
+    if rect_area(written) > MAX_SPLIT_OUTPUT_CELLS {
+        return Err("分列展开后超过 20 万格，请分批处理".into());
+    }
     let paste_plan = plan.into_sheet_paste_intent(sh, &wb.styles, si);
     let preview = format!(
         "分列 {}（拆分为最多 {} 列，写入 {} 格，覆盖右侧 {} 格）",
@@ -1881,16 +1923,20 @@ pub(super) fn plan_text_to_columns_paste(
         paste_plan.report.overwritten
     );
     ensure_paste_headers_kept(sh, &paste_plan.intent)?;
-    Ok((paste_plan.intent, preview))
+    Ok((paste_plan, preview))
 }
 
 /// Plan Flash Fill over `rect` via `sheetcore::flashfill::plan_auto_flash_fill_in_workbook`,
 /// returning a `SheetPasteIntent` so inferred `auto_format` (e.g. dates/percentages) is
 /// preserved cleanly without touching cell protection flags.
+///
+/// `validate` checks the results against data validation and returns a note for rules
+/// that only warn.
 pub(super) fn plan_flash_fill(
     wb: &Workbook,
     si: usize,
     rect: (u32, u32, u32, u32),
+    validate: impl FnOnce(&FlashFillPlan) -> Result<Option<String>, String>,
 ) -> Result<(SheetPasteIntent, String), String> {
     let sh = sheet_at(wb, si)?;
     let rect = normalize_rect(rect)?;
@@ -1898,6 +1944,7 @@ pub(super) fn plan_flash_fill(
     if plan.writes.is_empty() {
         return Err("智能填充未找到可填充的空白目标单元格".into());
     }
+    let warning = validate(&plan)?.unwrap_or_default();
     let rule_label = plan.rule.label();
     let dst_col = plan.dst_col;
     let mut intent = SheetPasteIntent::new(si);
@@ -1940,7 +1987,7 @@ pub(super) fn plan_flash_fill(
     }
     ensure_paste_headers_kept(sh, &intent)?;
     let preview = format!(
-        "智能填充 {} 列（规则：{rule_label}，填充 {} 个单元格）",
+        "智能填充 {} 列（规则：{rule_label}，填充 {} 个单元格）{warning}",
         col_label(dst_col),
         intent.writes.len()
     );
@@ -2177,15 +2224,16 @@ pub(super) fn plan_find_replace(
     Ok((CellBatchIntent::new(si, writes), count, preview))
 }
 
-/// Plan filling blank cells inside `rect` (`down | up | left | right | value`),
-/// skipping filter-hidden rows, merge interiors, spilled tails, and formulas.
+/// Plan filling blank cells inside `rect` (`down | up | left | right | value`). Directional
+/// fills use the same rules as the ribbon command: filter-hidden rows, merge interiors and
+/// locked cells are skipped, and the source's number format comes along.
 pub(super) fn plan_fill_blanks(
     wb: &Workbook,
     si: usize,
     rect: (u32, u32, u32, u32),
     mode: &str,
     value: Option<&str>,
-) -> Result<(CellBatchIntent, usize, String), String> {
+) -> Result<(SheetPasteIntent, usize, String), String> {
     let sh = sheet_at(wb, si)?;
     let rect = normalize_rect(rect)?;
     let (r1, c1, r2, c2) = rect;
@@ -2193,148 +2241,95 @@ pub(super) fn plan_fill_blanks(
         return Err("填充空白区域超过 20 万格上限，请缩小范围".into());
     }
     let norm_mode = mode.trim().to_ascii_lowercase();
-    if !matches!(norm_mode.as_str(), "down" | "up" | "left" | "right" | "value") {
-        return Err(format!("不支持的 fill_blanks 模式 '{mode}'（支持 down/up/left/right/value）"));
+    let strategy = match norm_mode.as_str() {
+        "down" => Some(FillStrategy::Down),
+        "up" => Some(FillStrategy::Up),
+        "left" => Some(FillStrategy::Left),
+        "right" => Some(FillStrategy::Right),
+        "value" => None,
+        _ => {
+            return Err(format!(
+                "不支持的 fill_blanks 模式 '{mode}'（支持 down/up/left/right/value）"
+            ));
+        }
+    };
+    let with_format = |sid: u16, format: &str| PasteStyleWrite::Style {
+        style: CellStyle { format: format.to_owned(), ..wb.styles.get(sid).clone() },
+        quote_prefix: false,
+    };
+    let mut intent = SheetPasteIntent::new(si);
+    let mut push = |row: u32, col: u32, cell: Cell, style: Option<PasteStyleWrite>| {
+        intent.writes.push(PasteCellWrite {
+            row,
+            col,
+            cell: Some(cell),
+            dynamic: None,
+            style,
+            rich: PasteRichWrite::Clear,
+        });
+    };
+    if let Some(strategy) = strategy {
+        let request = FillRequest { strategy, ..Default::default() };
+        let plan = core_plan_fill_blanks(sh, &wb.styles, wb.date_system, &[rect], &request, &|| false)
+            .map_err(|e| e.to_string())?;
+        for w in plan.writes {
+            let style =
+                w.style_pair.map(|(dst, src)| with_format(dst, &wb.styles.get(src).format));
+            push(w.row, w.col, Cell { value: w.value, formula: None }, style);
+        }
+    } else {
+        let raw = value.ok_or_else(|| "fill_blanks 模式为 value 时必须提供 value".to_string())?;
+        // What is written depends only on the cell's current style.
+        let mut by_style: BTreeMap<u16, (Cell, Option<PasteStyleWrite>)> = BTreeMap::new();
+        for r in r1..=r2 {
+            if sh.hidden_rows.contains(&r) {
+                continue;
+            }
+            for c in c1..=c2 {
+                if sh.merge_at(r, c).is_some_and(|(mr1, mc1, _, _)| (mr1, mc1) != (r, c))
+                    || sh.spilled.contains(&CellRef::new(r, c))
+                    || sh.authored_input(r, c).is_some_and(|cell| !cell.is_blank())
+                {
+                    continue;
+                }
+                let sid = sh.style_of(r, c);
+                let (cell, style) = by_style.entry(sid).or_insert_with(|| {
+                    let fmt = &wb.styles.get(sid).format;
+                    let mut cell = parse_input_to_cell(raw, fmt, wb.date_system);
+                    if cell.formula.is_some() {
+                        return (cell, None);
+                    }
+                    // A typed date or percentage shows as one, like typing it into the cell.
+                    match parse_cell_input(raw, fmt, wb.date_system).auto_format {
+                        Some(auto) if applies_external_format(fmt, &auto) => {
+                            (cell, Some(with_format(sid, &auto)))
+                        }
+                        Some(auto) => {
+                            cell.value = value_without_format(cell.value, &auto, raw);
+                            (cell, None)
+                        }
+                        None => (cell, None),
+                    }
+                });
+                if let Some(f) = cell.formula.as_deref()
+                    && shift_formula(f, 1, 1) != f
+                {
+                    return Err("含相对引用的公式不能逐格照抄，请改用 fill_formula_range".into());
+                }
+                if !cell.is_blank() {
+                    push(r, c, cell.clone(), style.clone());
+                }
+            }
+        }
     }
 
-    let is_merge_interior = |r: u32, c: u32| -> bool {
-        !sh.merges.is_empty()
-            && sh
-                .merge_at(r, c)
-                .is_some_and(|(mr1, mc1, _, _)| (mr1, mc1) != (r, c))
-    };
-    let is_fillable_blank = |r: u32, c: u32| -> bool {
-        if sh.hidden_rows.contains(&r)
-            || is_merge_interior(r, c)
-            || sh.spilled.contains(&CellRef::new(r, c))
-        {
-            return false;
-        }
-        sh.authored_input(r, c).is_none_or(|cell| cell.is_blank())
-    };
-    let carry_cell = |r: u32, c: u32| -> Option<Cell> {
-        let authored = sh.authored_input(r, c)?;
-        if authored.is_blank() {
-            return None;
-        }
-        if authored.formula.is_some() {
-            if matches!(authored.value, Value::Empty) {
-                None
-            } else {
-                Some(Cell {
-                    value: authored.value.clone(),
-                    formula: None,
-                })
-            }
-        } else {
-            Some(authored.into_owned())
-        }
-    };
-
-    let mut writes = Vec::new();
-    match norm_mode.as_str() {
-        "value" => {
-            let raw = value.ok_or_else(|| "fill_blanks 模式为 value 时必须提供 value".to_string())?;
-            for r in r1..=r2 {
-                if sh.hidden_rows.contains(&r) {
-                    continue;
-                }
-                for c in c1..=c2 {
-                    if !is_fillable_blank(r, c) {
-                        continue;
-                    }
-                    let fmt = &wb.styles.get(sh.style_of(r, c)).format;
-                    let next = parse_input_to_cell(raw, fmt, wb.date_system);
-                    if !next.is_blank() {
-                        writes.push(CellWrite::cell(r, c, next));
-                    }
-                }
-            }
-        }
-        "down" => {
-            for c in c1..=c2 {
-                let mut carry: Option<Cell> = None;
-                for r in r1..=r2 {
-                    if sh.hidden_rows.contains(&r) || is_merge_interior(r, c) {
-                        continue;
-                    }
-                    if let Some(src) = carry_cell(r, c) {
-                        carry = Some(src);
-                    } else if is_fillable_blank(r, c)
-                        && let Some(ref src) = carry
-                    {
-                        writes.push(CellWrite::cell(r, c, src.clone()));
-                    }
-                }
-            }
-        }
-        "up" => {
-            for c in c1..=c2 {
-                let mut carry: Option<Cell> = None;
-                for r in (r1..=r2).rev() {
-                    if sh.hidden_rows.contains(&r) || is_merge_interior(r, c) {
-                        continue;
-                    }
-                    if let Some(src) = carry_cell(r, c) {
-                        carry = Some(src);
-                    } else if is_fillable_blank(r, c)
-                        && let Some(ref src) = carry
-                    {
-                        writes.push(CellWrite::cell(r, c, src.clone()));
-                    }
-                }
-            }
-        }
-        "right" => {
-            for r in r1..=r2 {
-                if sh.hidden_rows.contains(&r) {
-                    continue;
-                }
-                let mut carry: Option<Cell> = None;
-                for c in c1..=c2 {
-                    if is_merge_interior(r, c) {
-                        continue;
-                    }
-                    if let Some(src) = carry_cell(r, c) {
-                        carry = Some(src);
-                    } else if is_fillable_blank(r, c)
-                        && let Some(ref src) = carry
-                    {
-                        writes.push(CellWrite::cell(r, c, src.clone()));
-                    }
-                }
-            }
-        }
-        "left" => {
-            for r in r1..=r2 {
-                if sh.hidden_rows.contains(&r) {
-                    continue;
-                }
-                let mut carry: Option<Cell> = None;
-                for c in (c1..=c2).rev() {
-                    if is_merge_interior(r, c) {
-                        continue;
-                    }
-                    if let Some(src) = carry_cell(r, c) {
-                        carry = Some(src);
-                    } else if is_fillable_blank(r, c)
-                        && let Some(ref src) = carry
-                    {
-                        writes.push(CellWrite::cell(r, c, src.clone()));
-                    }
-                }
-            }
-        }
-        _ => unreachable!(),
-    }
-
-    ensure_batch_headers_kept(sh, &writes)?;
-    let count = writes.len();
+    ensure_paste_headers_kept(sh, &intent)?;
+    let count = intent.writes.len();
     let preview = format!(
         "填充空白单元格 {}（模式：{norm_mode}，填充 {count} 个空白格）",
         rect_a1(rect)
     );
-    Ok((CellBatchIntent::new(si, writes), count, preview))
+    Ok((intent, count, preview))
 }
 
 /// Plan a `SubtotalIntent` (apply or remove) over `rect`.
@@ -2344,8 +2339,14 @@ pub(super) fn plan_subtotal_intent(
     rect: (u32, u32, u32, u32),
     opts: &JsonValue,
 ) -> Result<(SubtotalIntent, String), String> {
-    let _ = sheet_at(wb, si)?;
-    let rect = normalize_rect(rect)?;
+    let sh = sheet_at(wb, si)?;
+    let mut rect = normalize_rect(rect)?;
+    // Whole columns end at the last used row, so totals land below the data.
+    if let Some((_, _, last, _)) = sh.used_bounds()
+        && rect.0 <= last
+    {
+        rect.2 = rect.2.min(last);
+    }
     let (_, c1, _, c2) = rect;
     let obj = opts
         .as_object()
@@ -2371,9 +2372,12 @@ pub(super) fn plan_subtotal_intent(
         .or_else(|| obj.get("group_by"))
         .or_else(|| obj.get("key_column"))
         .ok_or_else(|| "分类汇总缺少分组列 key_col".to_string())?;
-    let key_col = parse_col_json(key_val)
-        .filter(|&c| (c1..=c2).contains(&c))
-        .ok_or_else(|| "分类汇总分组列 key_col 不在目标区域范围内".to_string())?;
+    // A number could be counted from 0 or 1, from the sheet or from the range.
+    let column = |v: &JsonValue| {
+        v.as_str().and_then(|_| parse_col_json(v)).filter(|c| (c1..=c2).contains(c))
+    };
+    let key_col = column(key_val)
+        .ok_or_else(|| "分类汇总分组列 key_col 需为目标区域内的列字母，例如 \"B\"".to_string())?;
 
     let val_arr = obj
         .get("value_cols")
@@ -2382,9 +2386,8 @@ pub(super) fn plan_subtotal_intent(
         .ok_or_else(|| "分类汇总缺少汇总列数组 value_cols".to_string())?;
     let mut value_cols = Vec::with_capacity(val_arr.len());
     for item in val_arr {
-        let c = parse_col_json(item)
-            .filter(|&col| (c1..=c2).contains(&col))
-            .ok_or_else(|| "分类汇总 value_cols 包含区域外或无效的列".to_string())?;
+        let c = column(item)
+            .ok_or_else(|| "分类汇总 value_cols 需为目标区域内的列字母，例如 [\"C\"]".to_string())?;
         if !value_cols.contains(&c) {
             value_cols.push(c);
         }
@@ -2572,13 +2575,22 @@ pub(super) fn plan_hyperlinks_paste(
                     .get(&anchor)
                     .and_then(Option::as_ref)
                     .or_else(|| sh.hyperlinks.get(&anchor));
+                let is_new = existing.is_none();
                 let link = Hyperlink::retarget(existing, &address, tooltip);
                 final_links.insert(anchor, Some(link));
-                // No text leaves the cell as it is, like an empty box in the dialog.
+                // As in the dialog: a new link on an empty cell shows its address, otherwise
+                // no text leaves the cell as it is. The text belongs to the named cell, which
+                // need not be the corner of an existing link's area.
+                let shown = location.trim_start_matches('#');
+                let address_text = (is_new
+                    && sh.authored_input(r, c).is_none_or(|cell| cell.is_blank())
+                    && !sh.spilled.contains(&CellRef::new(r, c)))
+                .then_some(if shown.is_empty() { target } else { shown });
                 if let Some(txt) = obj
                     .get("text")
                     .and_then(JsonValue::as_str)
                     .filter(|s| !s.is_empty())
+                    .or(address_text)
                 {
                     if txt.encode_utf16().count() > MAX_CELL_UTF16_UNITS {
                         return Err(format!(
@@ -2586,7 +2598,7 @@ pub(super) fn plan_hyperlinks_paste(
                             idx + 1
                         ));
                     }
-                    final_texts.insert(anchor, txt.to_owned());
+                    final_texts.insert((r, c), txt.to_owned());
                 }
                 set_count += 1;
             }
@@ -2668,6 +2680,81 @@ fn find_table<'a>(
             t.range.0 <= r2 && t.range.2 >= r1 && t.range.1 <= c2 && t.range.3 >= c1
         })
         .ok_or_else(|| format!("区域 {} 内未找到超级表", rect_a1(rect)))
+}
+
+/// What a table edit does to cells beyond the table definition itself, for the preview.
+pub(super) struct TableEffects {
+    pub(super) rects: Vec<(u32, u32, u32, u32)>,
+    /// `(row, column, text written)`; `None` when the cell is emptied.
+    pub(super) replaced: Vec<(u32, u32, Option<String>)>,
+}
+
+/// Cells are listed only when they hold something the user would miss: the totals label
+/// and formulas the table wrote itself come back when totals are turned on again.
+pub(super) fn table_effects(wb: &Workbook, si: usize, intents: &[TableIntent]) -> TableEffects {
+    let mut out = TableEffects { rects: Vec::new(), replaced: Vec::new() };
+    let Some(sh) = wb.sheets.get(si) else {
+        return out;
+    };
+    let named = |name: &str| sh.tables.iter().find(|t| t.name.eq_ignore_ascii_case(name));
+    let own_total = |table: &sheetcore::table::Table, c: u32| {
+        sh.authored_input(table.range.2, c).is_none_or(|cell| {
+            cell.is_blank()
+                || match &cell.formula {
+                    Some(f) => f.trim_start_matches('=').to_ascii_uppercase().starts_with("SUBTOTAL("),
+                    None => c == table.range.1 && cell.value.as_str() == Some("总计"),
+                }
+        })
+    };
+    for intent in intents {
+        let rect = match intent {
+            TableIntent::MakeTable { range, .. }
+            | TableIntent::ApplyTheme { table_name: None, range, .. } => {
+                let rect = (
+                    range.0.min(range.2),
+                    range.1.min(range.3),
+                    range.0.max(range.2),
+                    range.1.max(range.3),
+                );
+                if rect.3 - rect.1 < sheetcore::table_sync::MAX_NEW_TABLE_COLS
+                    && let Ok((_, headers)) =
+                        sheetcore::table_sync::new_table_headers(wb, si, rect)
+                {
+                    out.replaced.extend(headers.into_iter().map(|(c, name)| (rect.0, c, Some(name))));
+                }
+                Some(rect)
+            }
+            TableIntent::ToggleTotalsRow { table_name, .. } => named(table_name).map(|t| {
+                if t.totals_row {
+                    out.replaced.extend(
+                        (t.range.1..=t.range.3)
+                            .filter(|&c| !own_total(t, c))
+                            .map(|c| (t.range.2, c, None)),
+                    );
+                }
+                t.range
+            }),
+            TableIntent::SetTotalsFn { table_name, col, fn_name, .. } => named(table_name).map(|t| {
+                if t.totals_row && !own_total(t, *col) {
+                    let text = (fn_name != "none").then(|| format!("汇总：{fn_name}"));
+                    out.replaced.push((t.range.2, *col, text));
+                }
+                t.range
+            }),
+            TableIntent::ApplyTheme { table_name: Some(name), .. }
+            | TableIntent::ConvertToRange { table_name: name, .. }
+            | TableIntent::RenameColumn { table_name: name, .. } => named(name).map(|t| t.range),
+            TableIntent::ApplyRoomPatch { .. } => None,
+        };
+        if let Some(rect) = rect
+            && !out.rects.contains(&rect)
+        {
+            out.rects.push(rect);
+        }
+    }
+    out.replaced.sort_by_key(|&(r, c, _)| (r, c));
+    out.replaced.dedup_by_key(|&mut (r, c, _)| (r, c));
+    out
 }
 
 fn normalize_totals_fn_name(raw: &str) -> Result<String, String> {
@@ -4008,6 +4095,8 @@ pub(super) fn lifts_sheet_protection(change: &SheetMetaKind) -> bool {
     }
 }
 
+pub(super) const IMAGE_ACTION_MISSING: &str = "缺少 action（图片管理当前支持 delete）";
+
 /// Plan worksheet protection (`protect` / `unprotect`) as a Gen-6 host-arbitrated
 /// `SheetMetaKind::SheetProtection`.
 ///
@@ -4022,7 +4111,7 @@ pub(super) fn plan_sheet_protection_meta(
     let obj = spec
         .as_object()
         .ok_or_else(|| "工作表保护参数必须为对象".to_string())?;
-    let action = spec_action(spec)?.unwrap_or_else(|| "protect".to_owned());
+    let action = spec_action(spec)?.ok_or("缺少 action，请指定 protect 或 unprotect")?;
 
     let before = sh.protection.clone().map(Box::new);
     let before_ranges = sh.protected_ranges.clone();

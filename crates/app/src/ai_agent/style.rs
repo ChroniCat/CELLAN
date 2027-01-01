@@ -474,8 +474,25 @@ fn parse_side_border(
     }
 }
 
+/// Callers fill unused fields with "". Resets are spelled out: default, auto, none or null.
+/// An empty fill alone has always cleared the fill.
+fn without_blanks(args: &JsonValue) -> std::borrow::Cow<'_, JsonValue> {
+    let blank = |key: &str, v: &JsonValue| {
+        !matches!(key, "fill_hex" | "fill_rgb" | "value" | "formula" | "text")
+            && v.as_str().is_some_and(|s| s.trim().is_empty())
+    };
+    match args.as_object() {
+        Some(map) if map.iter().any(|(k, v)| blank(k, v)) => std::borrow::Cow::Owned(
+            map.iter().filter(|(k, v)| !blank(k, v)).map(|(k, v)| (k.clone(), v.clone())).collect(),
+        ),
+        _ => std::borrow::Cow::Borrowed(args),
+    }
+}
+
 impl AiStyleSpec {
     fn parse_flat_fields(args: &JsonValue) -> Result<Self, String> {
+        let args = without_blanks(args);
+        let args = args.as_ref();
         let font = match args
             .get("font")
             .or_else(|| args.get("font_family"))

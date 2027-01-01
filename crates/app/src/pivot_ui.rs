@@ -11190,43 +11190,9 @@ impl SheetApp {
                             .source_sheet_index_of(&model)
                             .and_then(|si| self.wb.sheets.get(si));
                         let is_pure_date_col = |col: u32| -> bool {
-                            let Some(sh) = src_sh else { return false };
-                            let (r1, _, r2, _) = model.spec.source;
-                            let eff_r2 = sh.used_bounds().map(|b| r2.min(b.2)).unwrap_or(r1);
-                            let mut any = false;
-                            for r in (r1 + 1)..=eff_r2 {
-                                let Some(cell) = sh.get(r, col) else { continue };
-                                if matches!(cell.value, sheetcore::model::Value::Empty) {
-                                    continue;
-                                }
-                                any = true;
-                                match &cell.value {
-                                    sheetcore::model::Value::Number(n) => {
-                                        let fmt = &self.wb.styles.get(sh.style_of(r, col)).format;
-                                        if !sheetcore::style::is_date_format(fmt)
-                                            || sheetcore::formula::functions::serial_to_date_in(
-                                                self.wb.date_system,
-                                                *n,
-                                            )
-                                            .is_none()
-                                        {
-                                            return false;
-                                        }
-                                    }
-                                    sheetcore::model::Value::Text(t) => {
-                                        if sheetcore::clipboard_xmlss::iso_to_serial(
-                                            self.wb.date_system,
-                                            t,
-                                        )
-                                        .is_none()
-                                        {
-                                            return false;
-                                        }
-                                    }
-                                    _ => return false,
-                                }
-                            }
-                            any
+                            src_sh.is_some_and(|sh| {
+                                source_col_is_dates(&self.wb, sh, model.spec.source, col)
+                            })
                         };
                         let mut shown_any = false;
                         for prof in profiles
@@ -11484,6 +11450,37 @@ impl SheetApp {
 // =========================================================================
 
 type Region = (u32, u32, u32, u32);
+
+/// Whether every filled cell of a pivot source column is a date, as a timeline needs.
+pub(crate) fn source_col_is_dates(
+    wb: &sheetcore::Workbook,
+    sh: &sheetcore::Sheet,
+    (r1, _, r2, _): (u32, u32, u32, u32),
+    col: u32,
+) -> bool {
+    use sheetcore::model::Value;
+    let last = sh.used_bounds().map_or(r1, |b| r2.min(b.2));
+    let mut any = false;
+    for r in (r1 + 1)..=last {
+        let Some(cell) = sh.get(r, col) else { continue };
+        let is_date = match &cell.value {
+            Value::Empty => continue,
+            Value::Number(n) => {
+                sheetcore::style::is_date_format(&wb.styles.get(sh.style_of(r, col)).format)
+                    && sheetcore::formula::functions::serial_to_date_in(wb.date_system, *n).is_some()
+            }
+            Value::Text(t) => {
+                sheetcore::clipboard_xmlss::iso_to_serial(wb.date_system, t).is_some()
+            }
+            _ => false,
+        };
+        if !is_date {
+            return false;
+        }
+        any = true;
+    }
+    any
+}
 
 fn pivot_has_fields(model: &PivotTableModel) -> bool {
     !model.spec.rows.is_empty() || !model.spec.cols.is_empty() || !model.spec.values.is_empty()

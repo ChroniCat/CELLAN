@@ -1,7 +1,11 @@
 /// Images and data operations use the conditional paste queue. Sheet edits are sent directly
 /// and only acquire a history entry when the local replica applies the host echo.
 pub(in crate::ai_agent) enum RoomEdit {
-    DataOperation { doc: u64, room: String },
+    DataOperation {
+        doc: u64,
+        room: String,
+        switch_to: Option<u64>,
+    },
     Image {
         doc: u64,
         room: String,

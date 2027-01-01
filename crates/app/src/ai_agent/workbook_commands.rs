@@ -760,14 +760,20 @@ impl Plan {
             ),
             _ => Vec::new(),
         };
+        let rects = match &self.command {
+            Command::Rule(rule) => rule.target_rects().map(<[_]>::to_vec),
+            _ => None,
+        }
+        .filter(|rects| !rects.is_empty())
+        .unwrap_or_else(|| vec![affected]);
         if cells.is_empty() {
-            cells.push((affected.0, affected.1, before, after));
+            cells.push((rects[0].0, rects[0].1, before, after));
         }
         (
             label,
             AiPendingPreview {
                 sheet_idx: preview_sheet,
-                rects: vec![affected],
+                rects,
                 cells,
             },
         )
@@ -791,13 +797,10 @@ impl Plan {
                 }
             }
             Command::Rule(rule) => {
-                // Queued behind an earlier edit, the rule could wait forever: a rejected front
-                // item stays until the user resolves it.
-                if app.net.is_some()
-                    && rule.uses_room_queue()
-                    && !app.doc.collab.shift_intro.conditional_queue.is_empty()
+                if rule.uses_room_queue()
+                    && let Some(reason) = app.ai_room_queue_busy("修改条件格式或数据验证")
                 {
-                    return Err("之前的协作编辑尚未确认，请先处理后再修改条件格式或数据验证".into());
+                    return Err(reason);
                 }
                 let queued_before = app.last_forward_paste_tx();
                 rule.apply(app, self.range)?;

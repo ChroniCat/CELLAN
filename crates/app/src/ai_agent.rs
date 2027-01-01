@@ -4049,15 +4049,26 @@ impl SheetApp {
             && self.net.as_ref().is_none_or(|net| !net.supports_validation_sync())
     }
 
-    fn ai_commit_sheet_paste_helper(
+    /// Queued behind an earlier edit, a room edit could wait forever: a rejected front item
+    /// stays until the user resolves it.
+    fn ai_room_queue_busy(&self, what: &str) -> Option<String> {
+        (self.net.is_some() && !self.doc.collab.shift_intro.conditional_queue.is_empty())
+            .then(|| format!("之前的协作编辑尚未确认，请先处理后再{what}"))
+    }
+
+    /// The checks before a paste-like edit runs. The preview makes them too, so an edit that
+    /// would be refused never asks for approval.
+    fn ai_check_sheet_paste(
         &mut self,
-        intent: sheetcore::tx::SheetPasteIntent,
+        intent: &sheetcore::tx::SheetPasteIntent,
         label: &str,
-        focus: (usize, u32, u32),
         edit_formats: bool,
-    ) -> Result<(bool, Option<u64>), String> {
+    ) -> Result<crate::tx_exec::AccessRequirements, String> {
         if self.doc.collab.room_lost {
             return Err("协作连接中断，重连后再执行该表格操作".into());
+        }
+        if let Some(reason) = self.ai_room_queue_busy("执行该表格操作") {
+            return Err(reason);
         }
         if !intent.hyperlinks.is_empty()
             && self
@@ -4108,6 +4119,73 @@ impl SheetApp {
         if edit_formats {
             req.format_cells = true;
         }
+        self.ai_preflight(&req, label)?;
+        Ok(req)
+    }
+
+    fn ai_preflight(
+        &mut self,
+        req: &crate::tx_exec::AccessRequirements,
+        label: &str,
+    ) -> Result<(), String> {
+        self.status.clear();
+        self.preflight_access(req, label).map_err(|err| {
+            if self.status.is_empty() { err.message().to_owned() } else { self.status.clone() }
+        })
+    }
+
+    /// Splitting moves everything right of the column, so access covers that whole area and
+    /// formulas elsewhere that follow the move, as in the ribbon command.
+    fn ai_check_split(
+        &mut self,
+        si: usize,
+        split: &sheetcore::data_tools::SplitPastePlan,
+    ) -> Result<(), String> {
+        let Some(area) = split.expanded_rect else {
+            return Err("选区内没有可分列的数据".into());
+        };
+        if self.rect_overlaps_any_pivot(si, area) {
+            return Err("分列目标区域包含数据透视表，无法执行".into());
+        }
+        let mut req =
+            crate::tx_exec::AccessRequirements::for_sheet(si).with_content_rect(area);
+        if split.has_style_or_rich_change {
+            req = req.with_format_cells();
+        }
+        self.ai_preflight(&req, "分列")?;
+        self.status.clear();
+        if !self.preflight_formula_observers("分列", |wb| split.observer_cells(wb)) {
+            return Err(if self.status.is_empty() {
+                "分列会改写受保护或已锁定的公式，已取消".into()
+            } else {
+                self.status.clone()
+            });
+        }
+        Ok(())
+    }
+
+    /// Flash fill plan, checked against data validation like the ribbon command.
+    fn ai_plan_flash_fill(
+        &self,
+        si: usize,
+        rect: (u32, u32, u32, u32),
+    ) -> Result<(sheetcore::tx::SheetPasteIntent, String), String> {
+        ai_objects_ops::plan_flash_fill(&self.wb, si, rect, |plan| {
+            let notices = self.validate_flash_fill_in(si, std::slice::from_ref(plan), false)?;
+            Ok((!notices.cells.is_empty()).then(|| {
+                format!("；{} 格不符合数据验证：{}", notices.cells.len(), notices.first_message)
+            }))
+        })
+    }
+
+    fn ai_commit_sheet_paste_helper(
+        &mut self,
+        intent: sheetcore::tx::SheetPasteIntent,
+        label: &str,
+        focus: (usize, u32, u32),
+        edit_formats: bool,
+    ) -> Result<(bool, Option<u64>), String> {
+        let req = self.ai_check_sheet_paste(&intent, label, edit_formats)?;
         let queued_before = self.last_forward_paste_tx();
         match self.execute_sheet_paste_edit(intent, &req, label, focus) {
             Ok(crate::tx_exec::ValuesBatchOutcome::Committed(_)) => Ok((true, None)),
@@ -4283,8 +4361,10 @@ impl SheetApp {
         let Some(si) = self.resolve_sheet_index(sheet) else {
             return ("图片管理失败".into(), json!({"ok": false, "error": "未找到工作表"}));
         };
-        let op = match crate::ai_runtime::patch::spec_action(spec) {
-            Ok(op) => op.unwrap_or_else(|| "delete".to_owned()),
+        let op = match crate::ai_runtime::patch::spec_action(spec)
+            .and_then(|op| op.ok_or_else(|| ai_objects_ops::IMAGE_ACTION_MISSING.to_owned()))
+        {
+            Ok(op) => op,
             Err(e) => return ("图片管理失败".into(), json!({"ok": false, "error": e})),
         };
         match op.as_str() {
@@ -4521,19 +4601,22 @@ impl SheetApp {
             }
             op if ai_reorder::is_reorder(op) => return self.run_ai_reorder(si, rect, args),
             "text_to_columns" => {
-                let (intent, summary) =
-                    match ai_objects_ops::plan_text_to_columns_paste(&self.wb, si, rect, args) {
+                let (split, summary) =
+                    match ai_objects_ops::plan_text_to_columns_paste(&self.wb, si, rect, args)
+                        .and_then(|plan| self.ai_check_split(si, &plan.0).map(|()| plan))
+                    {
                         Ok(v) => v,
                         Err(e) => return ("分列失败".into(), json!({"ok": false, "error": e})).into(),
                     };
-                return match self.ai_commit_sheet_paste_helper(intent, "AI 分列", (si, r1, c1), true) {
+                let formats = split.has_style_or_rich_change;
+                return match self.ai_commit_sheet_paste_helper(split.intent, "AI 分列", (si, r1, c1), formats) {
                     Ok((changed, Some(id))) => (summary.clone(), json!({"ok": true, "pending_room_tx": id, "pending_conditional_paste": true, "changed": changed})).into(),
                     Ok((changed, None)) => (summary.clone(), json!({"ok": true, "summary": summary, "changed": changed})).into(),
                     Err(e) => ("分列失败".into(), json!({"ok": false, "error": e})).into(),
                 };
             }
             "flash_fill" => {
-                let (intent, summary) = match ai_objects_ops::plan_flash_fill(&self.wb, si, rect) {
+                let (intent, summary) = match self.ai_plan_flash_fill(si, rect) {
                     Ok(v) => v,
                     Err(e) => return ("智能填充失败".into(), json!({"ok": false, "error": e})).into(),
                 };
@@ -4563,8 +4646,10 @@ impl SheetApp {
                         Ok(v) => v,
                         Err(e) => return ("填充空白失败".into(), json!({"ok": false, "error": e})).into(),
                     };
-                return match self.ai_commit_cell_batch_helper(intent, "AI 填充空白", (si, r1, c1)) {
-                    Ok(changed) => (summary.clone(), json!({"ok": true, "summary": summary, "filled": filled, "changed": changed})).into(),
+                let formats = intent.writes.iter().any(|w| w.style.is_some());
+                return match self.ai_commit_sheet_paste_helper(intent, "AI 填充空白", (si, r1, c1), formats) {
+                    Ok((changed, Some(id))) => (summary.clone(), json!({"ok": true, "pending_room_tx": id, "pending_conditional_paste": true, "filled": filled, "changed": changed})).into(),
+                    Ok((changed, None)) => (summary.clone(), json!({"ok": true, "summary": summary, "filled": filled, "changed": changed})).into(),
                     Err(e) => ("填充空白失败".into(), json!({"ok": false, "error": e})).into(),
                 };
             }

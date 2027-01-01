@@ -113,6 +113,59 @@ mod fixtures {
         })
         .is_empty()
     }
+
+    /// Preview only: what the confirmation card would say, or why the request is refused.
+    pub(super) fn preview(app: &mut SheetApp, ctx: &egui::Context, tool: &str, args: JsonValue) -> Result<PatchPreview, String> {
+        let patch = crate::ai_runtime::tools::parse_patch_for_test(tool, &args)?;
+        let (tx, rx) = mpsc::sync_channel(1);
+        app.handle_host_preview_patch(patch, CancelToken::new(), tx, ctx);
+        until_answer(app, ctx, &rx)
+    }
+
+    fn until_answer<T>(app: &mut SheetApp, ctx: &egui::Context, rx: &mpsc::Receiver<Result<T, String>>) -> Result<T, String> {
+        let start = Instant::now();
+        loop {
+            if let Ok(answer) = rx.try_recv() {
+                return answer;
+            }
+            app.advance_pending_host_ops(ctx);
+            assert!(start.elapsed() < Duration::from_secs(10), "no answer");
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    }
+
+    /// Department by amount, with a department filter and a rank on the amount.
+    pub(super) fn with_pivot(ctx: &egui::Context) -> Box<SheetApp> {
+        use sheetcore::pivot_engine::{TopNFilter, TopNKind};
+        let mut app = seeded(ctx);
+        let sh = app.wb.sheet_mut(0);
+        sh.set(0, 2, text("月份"));
+        for r in 1..5 {
+            sh.set(r, 2, text(if r % 2 == 0 { "二月" } else { "一月" }));
+        }
+        run(&mut app, ctx, "manage_pivot", json!({"range": "A1:C5", "operation": "create",
+            "row_columns": [1], "values": [{"column": 2, "aggregation": "count"},
+                {"column": 2, "aggregation": "sum", "label": "合计金额", "num_format": "0.00"}],
+            "filter_columns": [{"column": 3, "keep": ["一月"]}], "new_sheet": true, "name": "汇总"}))
+        .expect("pivot");
+        let mut pivots = app.wb.pivots.to_vec();
+        pivots[0].options.row_ext[0].top_n = Some(TopNFilter::items(TopNKind::Top, 1, 1));
+        app.wb.pivots = pivots.into();
+        app
+    }
+
+    pub(super) fn pivot_cell(app: &SheetApp) -> String {
+        let (r, c, ..) = app.wb.pivots[0].rect;
+        crate::cell_name(r, c)
+    }
+
+    pub(super) fn update_pivot(app: &mut SheetApp, ctx: &egui::Context, fields: JsonValue) -> Result<PatchPreview, String> {
+        let model = &app.wb.pivots[0];
+        let mut args = json!({"sheet": app.wb.sheet(model.target_sheet).name, "range": pivot_cell(app),
+            "operation": "update"});
+        args.as_object_mut().unwrap().extend(fields.as_object().unwrap().clone());
+        run(app, ctx, "manage_pivot", args).map(|(preview, _)| preview)
+    }
 }
 
 use fixtures::*;
@@ -726,4 +779,400 @@ fn a_requested_table_name_is_not_dropped_silently() {
         json!({"op": "table", "range": "A1:B5", "action": "create", "table_name": "预算表"}))
     .expect("table");
     assert!(preview.summary.contains("未采用「预算表」"), "{}", preview.summary);
+}
+
+#[test]
+fn arguments_beside_a_spec_count_and_must_not_contradict_it() {
+    let _env = TestEnv::new("ai-spec-arguments");
+    let ctx = egui::Context::default();
+    let mut app = seeded(&ctx);
+    let conflict = json!({"op": "table", "range": "A1:B5", "spec": {"action": "create", "range": "A1:B3"}});
+    assert!(patch(&mut app, &ctx, conflict).is_err());
+    assert!(app.wb.sheet(0).tables.is_empty());
+    patch(&mut app, &ctx, json!({"op": "table", "action": "create", "spec": {"range": "A1:B5"}}))
+        .expect("the action may stand outside the spec");
+    assert_eq!(app.wb.sheet(0).tables[0].range, (0, 0, 4, 1));
+    // Without an action nothing may be guessed, least of all one that removes something.
+    for op in [json!({"op": "manage_images", "spec": {"index": 0}}), json!({"op": "sheet_protection", "spec": {}})] {
+        if op["op"] == "sheet_protection" {
+            app.wb.sheet_mut(0).protection = Some(sheetcore::protection::SheetProtection::default());
+        }
+        let refusal = patch(&mut app, &ctx, op.clone()).expect_err("no action");
+        assert!(refusal.contains("action"), "{op}: {refusal}");
+    }
+    assert!(app.wb.sheet(0).protection.is_some());
+}
+
+#[test]
+fn unnamed_writes_stay_on_the_turns_sheet_while_the_user_looks_elsewhere() {
+    let _env = TestEnv::new("ai-turn-sheet");
+    let ctx = egui::Context::default();
+    for step in [
+        json!({"action": "move", "name": "三", "to_index": 0}),
+        json!({"action": "hide", "name": "三"}),
+        json!({"action": "delete", "name": "三"}),
+    ] {
+        let mut app = seeded(&ctx);
+        app.add_sheet();
+        app.add_sheet();
+        for (si, name) in ["一", "二", "三"].into_iter().enumerate() {
+            app.wb.sheet_mut(si).name = name.into();
+        }
+        app.load_sheet_view(0);
+        app.ai.runtime_turn_view = Some(app.ai_view_now());
+        app.load_sheet_view(1);
+        run(&mut app, &ctx, "manage_sheet", step.clone()).expect("tab change");
+        run(&mut app, &ctx, "set_cells", json!({"edits": [{"cell": "D9", "value": 7}]})).expect("write");
+        let written: Vec<_> = app.wb.sheets.iter()
+            .filter(|s| s.value(8, 3) == Value::Number(7.)).map(|s| s.name.clone()).collect();
+        assert_eq!(written, ["一"], "{step}");
+    }
+    // The turn's own sheet is gone: the open one takes over.
+    let mut app = seeded(&ctx);
+    app.add_sheet();
+    app.wb.sheet_mut(1).name = "二".into();
+    app.load_sheet_view(0);
+    app.ai.runtime_turn_view = Some(app.ai_view_now());
+    let first = app.wb.sheet(0).name.clone();
+    run(&mut app, &ctx, "manage_sheet", json!({"action": "hide", "name": first})).expect("hide");
+    run(&mut app, &ctx, "set_cells", json!({"edits": [{"cell": "D9", "value": 7}]})).expect("write");
+    assert_eq!(app.wb.sheet(1).value(8, 3), Value::Number(7.));
+}
+
+#[test]
+fn a_table_preview_counts_headers_and_totals_it_replaces() {
+    let _env = TestEnv::new("ai-table-effects");
+    let ctx = egui::Context::default();
+    let mut app = seeded(&ctx);
+    app.wb.sheet_mut(0).set(0, 1, text("部门"));
+    let (create, _) = patch(&mut app, &ctx, json!({"op": "table", "range": "A1:B5", "action": "create"}))
+        .expect("table");
+    assert_eq!(create.overwritten_non_blank_cells, 1, "the repeated header is renamed");
+    assert!(create.risk >= RiskLevel::BulkOrStructural);
+    let name = app.wb.sheet(0).tables[0].name.clone();
+    let totals = |on: bool| json!({"op": "table", "range": "J20:K21",
+        "spec": {"action": "update", "table_name": name, "totals_row": on}});
+    patch(&mut app, &ctx, totals(true)).expect("totals");
+    let row = app.wb.sheet(0).tables[0].range.2;
+    // The label and formulas the table wrote itself are no loss.
+    let own = {
+        let parsed = json!({"summary": "测试", "ops": [totals(false)]});
+        preview(&mut app, &ctx, "apply_workbook_patch", parsed).expect("preview")
+    };
+    assert_eq!(own.overwritten_non_blank_cells, 0, "{:?}", own.sheet_previews);
+    app.wb.sheet_mut(0).set(row, 1, text("手写备注"));
+    let (off, _) = patch(&mut app, &ctx, totals(false)).expect("totals off");
+    assert_eq!(off.overwritten_non_blank_cells, 1);
+    assert_eq!(off.sheet_previews[0].rects[0].0, 0, "the card points at the table, not at the given range");
+}
+
+#[test]
+fn joined_cells_say_what_becomes_text_and_refuse_to_lose_values() {
+    let _env = TestEnv::new("ai-merge-contents");
+    let ctx = egui::Context::default();
+    let merge = json!({"op": "merge_contents", "range": "A2:B2", "separator": "-"});
+    let mut app = seeded(&ctx);
+    let (done, _) = run(&mut app, &ctx, "data_operation", merge.clone()).expect("merge");
+    assert!(format!("{} {:?}", done.summary, done.sheet_previews).contains("转为固定文本"), "{done:?}");
+    assert_eq!(app.wb.display_cell(0, 1, 0), "财务-300");
+    // A value its format hides would vanish without a trace.
+    let mut app = seeded(&ctx);
+    run(&mut app, &ctx, "style_range", json!({"range": "B2", "format": ";;;"})).expect("format");
+    assert!(run(&mut app, &ctx, "data_operation", merge.clone()).is_err());
+    assert_eq!(app.wb.sheet(0).value(1, 1), Value::Number(300.));
+    // Part of an array formula.
+    let mut app = seeded(&ctx);
+    app.wb.sheet_mut(0).arrays.push((CellRef::new(1, 1), (1, 1, 2, 1)));
+    assert!(run(&mut app, &ctx, "data_operation", merge).is_err());
+}
+
+#[test]
+fn splitting_and_filling_follow_the_ribbon_rules() {
+    let _env = TestEnv::new("ai-split-fill");
+    let ctx = egui::Context::default();
+    let split = json!({"op": "text_to_columns", "range": "D1:D2", "delimiter": "-"});
+    let parts = |app: &mut SheetApp| {
+        let sh = app.wb.sheet_mut(0);
+        sh.set(0, 3, text("甲-1"));
+        sh.set(1, 3, text("乙-2"));
+    };
+    let mut app = attach_direct_ai_app(&ctx);
+    parts(&mut app);
+    app.wb.sheet_mut(0).set(0, 4, text("占用"));
+    let (shown, _) = run(&mut app, &ctx, "data_operation", split.clone()).expect("split");
+    assert!(shown.overwritten_non_blank_cells >= 1, "{shown:?}");
+    let mut app = attach_direct_ai_app(&ctx);
+    parts(&mut app);
+    app.wb.sheet_mut(0).hidden_rows.insert(1);
+    assert!(run(&mut app, &ctx, "data_operation", split).is_err(), "filtered rows were split");
+
+    let mut app = attach_direct_ai_app(&ctx);
+    run(&mut app, &ctx, "set_cells", json!({"edits": [{"cell": "A1", "value": 0.5, "format": "0.0%"},
+        {"cell": "A3", "value": 2}]}))
+    .expect("seed");
+    run(&mut app, &ctx, "data_operation", json!({"op": "fill_blanks", "range": "A1:A3", "mode": "down"}))
+        .expect("fill");
+    assert_eq!(app.wb.display_cell(0, 1, 0), app.wb.display_cell(0, 0, 0), "the format comes along");
+    let relative = json!({"op": "fill_blanks", "range": "A1:B3", "mode": "value", "value": "=C1*2"});
+    assert!(run(&mut app, &ctx, "data_operation", relative).is_err());
+    assert_eq!(app.wb.sheet(0).value(0, 1), Value::Empty);
+}
+
+#[test]
+fn links_write_their_text_into_the_named_cell() {
+    let _env = TestEnv::new("ai-link-text");
+    let ctx = egui::Context::default();
+    let mut app = seeded(&ctx);
+    let set = |cell: &str, extra: JsonValue| {
+        let mut op = json!({"action": "set", "cell": cell, "target": "https://example.com/a"});
+        op.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+        json!({"op": "hyperlinks", "ops": [op]})
+    };
+    patch(&mut app, &ctx, set("D1", json!({}))).expect("link on an empty cell");
+    assert_eq!(app.wb.display_cell(0, 0, 3), "https://example.com/a");
+    patch(&mut app, &ctx, set("D2", json!({"text": "查看"}))).expect("link with text");
+    assert_eq!(app.wb.display_cell(0, 1, 3), "查看");
+}
+
+#[test]
+fn rules_refuse_formulas_and_format_keys_they_cannot_use() {
+    let _env = TestEnv::new("ai-rule-inputs");
+    let ctx = egui::Context::default();
+    let mut app = seeded(&ctx);
+    for (tool, args) in [
+        ("set_conditional_format", json!({"range": "B2:B5", "operation": "formula", "formula": "=没有的表!B2>1", "fill_hex": "#FFFF00"})),
+        ("set_conditional_format", json!({"range": "B2:B5", "operation": "duplicate", "dxf": {"background": "#FFFF00"}})),
+        ("set_validation", json!({"range": "B2:B5", "kind": "custom", "formula1": "=没有的表!B2>1"})),
+        ("set_validation", json!({"range": "B2:B5", "kind": "list", "formula1": "=没有的表!A1:A3"})),
+    ] {
+        assert!(run(&mut app, &ctx, tool, args.clone()).is_err(), "{args} was accepted");
+    }
+    assert!(app.wb.sheet(0).cf.blocks.is_empty() && app.wb.sheet(0).dv.is_empty());
+    for args in [
+        json!({"range": "B2:B5", "kind": "whole", "operator": "between", "formula1": "1", "formula2": "10"}),
+        json!({"range": "C2:C5", "kind": "date", "operator": "greater_than", "formula1": "2026-01-05"}),
+        json!({"range": "D2:D5", "kind": "list", "items": ["甲", "乙"]}),
+        json!({"range": "E2:E5", "kind": "list", "formula1": "=$A$2:$A$5"}),
+    ] {
+        run(&mut app, &ctx, "set_validation", args.clone()).unwrap_or_else(|e| panic!("{args}: {e}"));
+    }
+    run(&mut app, &ctx, "set_conditional_format", json!({"range": "B2:B5", "operation": "duplicate",
+        "dxf": {"fill_hex": "#FFFF00", "num_fmt": "0.00", "bold": true}}))
+    .expect("supported keys");
+}
+
+#[test]
+fn a_linked_dropdown_preview_shows_where_it_goes_and_what_it_replaces() {
+    let _env = TestEnv::new("ai-cascade-preview");
+    let ctx = egui::Context::default();
+    let mut app = attach_direct_ai_app(&ctx);
+    for (r, (a, b)) in (0..).zip([("省", "市"), ("广东", "广州"), ("江苏", "南京")]) {
+        app.wb.sheet_mut(0).set(r, 0, text(a));
+        app.wb.sheet_mut(0).set(r, 1, text(b));
+    }
+    run(&mut app, &ctx, "set_validation", json!({"range": "E2:E10", "kind": "list", "items": ["旧"]}))
+        .expect("existing rule");
+    let shown = preview(&mut app, &ctx, "set_validation", json!({"range": "A1:B3", "kind": "cascade",
+        "target_ranges": ["E2:E10", "F2:F10"]}))
+    .expect("preview");
+    let card = &shown.sheet_previews[0];
+    assert!(card.rects.contains(&(1, 4, 9, 4)) && !card.rects.contains(&(0, 0, 2, 1)), "{card:?}");
+    assert!(format!("{card:?}").contains("1 条验证"), "{card:?}");
+}
+
+#[test]
+fn updating_pivot_fields_keeps_filters_and_formats_of_those_that_stay() {
+    let _env = TestEnv::new("ai-pivot-update");
+    let ctx = egui::Context::default();
+    let mut app = with_pivot(&ctx);
+    // The count goes away, so the amount moves from index 1 to 0 and the rank follows it.
+    update_pivot(&mut app, &ctx, json!({"row_columns": [1], "values": [{"column": 2, "aggregation": "sum"}],
+        "filter_columns": [3]}))
+    .expect("update");
+    let model = &app.wb.pivots[0];
+    assert_eq!(model.options.row_ext[0].top_n.as_ref().map(|t| t.value_idx), Some(0));
+    assert_eq!(model.spec.values[0].label.as_deref(), Some("合计金额"));
+    assert_eq!(model.options.val_ext[0].num_format.as_deref(), Some("0.00"));
+    assert_eq!(model.spec.filters[0].keep.len(), 1);
+    // Moving the field to the columns keeps its rank too. Dropping the filter is announced.
+    let shown = update_pivot(&mut app, &ctx, json!({"row_columns": [], "col_columns": [1], "filter_columns": []}))
+        .expect("move");
+    assert!(app.wb.pivots[0].options.col_ext[0].top_n.is_some());
+    assert!(format!("{} {:?}", shown.summary, shown.sheet_previews).contains("移除筛选 「月份」"), "{shown:?}");
+}
+
+#[test]
+fn pivot_members_are_named_as_the_report_lists_them() {
+    let _env = TestEnv::new("ai-pivot-members");
+    let ctx = egui::Context::default();
+    let mut app = seeded(&ctx);
+    run(&mut app, &ctx, "set_cells", json!({"edits": [{"cell": "C1", "value": "日期"},
+        {"cell": "C2", "value": 46027, "format": "yyyy-mm-dd"}, {"cell": "C3", "value": 46027, "format": "yyyy-mm-dd"},
+        {"cell": "C4", "value": 46054, "format": "yyyy-mm-dd"}, {"cell": "C5", "value": 46054, "format": "yyyy-mm-dd"}]}))
+    .expect("dates");
+    let create = |keep: &str| json!({"range": "A1:C5", "operation": "create", "row_columns": [1],
+        "values": [{"column": 2}], "filter_columns": [{"column": 3, "keep": [keep]}], "new_sheet": true});
+    assert!(run(&mut app, &ctx, "manage_pivot", create("2030-01-01")).is_err(), "an empty report");
+    run(&mut app, &ctx, "manage_pivot", create("2026-01-05")).expect("pivot");
+    let sheet = app.wb.sheet(app.wb.pivots[0].target_sheet).name.clone();
+    let listed = run_host_read_for_test(&mut app, &ctx, "inspect_sheet_objects",
+        json!({"sheet": sheet, "kinds": ["pivots"]})).expect("list");
+    assert!(listed.to_string().contains("\"selected\":[\"2026/1/5\"]"), "{listed}");
+    let before = app.wb.pivots[0].spec.filters.clone();
+    // What the list shows selects the same members again.
+    update_pivot(&mut app, &ctx, json!({"filter_columns": [{"column": 3, "keep": ["2026/1/5"]}], "name": "一月"}))
+        .expect("write back");
+    assert!(app.wb.pivots[0].spec.filters == before);
+    let total = app.wb.pivots[0].rect;
+    assert_eq!(app.wb.display_cell(app.wb.pivots[0].target_sheet, total.2, total.3), "400");
+}
+
+#[test]
+fn pivots_refuse_repeated_fields_and_missing_sort_values() {
+    let _env = TestEnv::new("ai-pivot-fields");
+    let ctx = egui::Context::default();
+    let mut app = with_pivot(&ctx);
+    let before = app.wb.pivots[0].spec.clone();
+    for fields in [
+        json!({"row_columns": [1, 1]}),
+        json!({"col_columns": [1]}),
+        json!({"row_columns": [1, 3]}),
+        json!({"row_columns": [{"column": 1, "sort": "value_desc", "sort_value_index": 5}]}),
+    ] {
+        assert!(update_pivot(&mut app, &ctx, fields.clone()).is_err(), "{fields} was accepted");
+    }
+    assert!(app.wb.pivots[0].spec == before);
+    let sheet = app.wb.sheet(app.wb.pivots[0].target_sheet).name.clone();
+    let at = pivot_cell(&app);
+    let refusal = run(&mut app, &ctx, "manage_pivot", json!({"sheet": sheet, "range": at,
+        "operation": "add_slicer", "column": 1, "timeline": true}))
+    .expect_err("departments are not dates");
+    assert!(refusal.contains("日期"), "{refusal}");
+}
+
+#[test]
+fn chart_updates_follow_the_panel_and_say_what_changes() {
+    use sheetcore::charts::ChartKind;
+    let _env = TestEnv::new("ai-chart-update");
+    let ctx = egui::Context::default();
+    let mut app = seeded(&ctx);
+    app.wb.sheet_mut(0).set(0, 2, text("占比"));
+    for r in 1..5 {
+        app.wb.sheet_mut(0).set(r, 2, number(0.1 * f64::from(r)));
+    }
+    run(&mut app, &ctx, "manage_chart", json!({"range": "A1:C5", "operation": "create", "kind": "column",
+        "title": "图"}))
+    .expect("chart");
+    let update = |app: &mut SheetApp, fields: JsonValue| {
+        let mut args = json!({"range": "A1:C5", "operation": "update", "target": "图"});
+        args.as_object_mut().unwrap().extend(fields.as_object().unwrap().clone());
+        run(app, &ctx, "manage_chart", args).map(|(p, _)| format!("{} {:?}", p.summary, p.sheet_previews))
+    };
+    for bad in [
+        json!({"y_axis": {"log_base": 1.5}}),
+        json!({"y_axis": {"log_base": 2000}}),
+        json!({"trendline": {"kind": "moving_average", "period": 60}}),
+        json!({"kind": "pie", "trendline": {"kind": "linear"}}),
+        json!({"kind": "waterfall", "ref_lines": [{"value": 250}]}),
+    ] {
+        assert!(update(&mut app, bad.clone()).is_err(), "{bad} was accepted");
+    }
+    let shown = update(&mut app, json!({"y_axis": {"log_base": 10}, "trendline": {"kind": "linear"},
+        "ref_lines": [{"value": 250, "label": "目标线", "color_hex": "#CC0000"}]}))
+    .expect("axis");
+    for part in ["纵轴", "趋势线", "参考线"] {
+        assert!(shown.contains(part), "{part} missing in {shown}");
+    }
+    update(&mut app, json!({"kind": "combo"})).expect("combo");
+    let chart = app.wb.sheet(0).charts[0].clone();
+    assert!(chart.series.iter().any(|s| s.kind == Some(ChartKind::Line) && s.secondary), "one plain series type");
+    update(&mut app, json!({"kind": "doughnut"})).expect("doughnut");
+    let chart = &app.wb.sheet(0).charts[0];
+    assert!(chart.analytics.show_center_kpi && chart.series.iter().all(|s| s.kind.is_none()));
+    assert!(sheetcore::chart_engine::chart_has_visible_data_labels(chart));
+}
+
+#[test]
+fn blank_text_fields_leave_every_style_setting_alone() {
+    let _env = TestEnv::new("ai-style-blanks");
+    let ctx = egui::Context::default();
+    let mut app = seeded(&ctx);
+    run(&mut app, &ctx, "style_range", json!({"range": "B2", "font": "黑体", "font_hex": "#123456",
+        "halign": "center", "border_left": "thin"}))
+    .expect("style");
+    let style = |app: &SheetApp| app.wb.styles.get(app.wb.sheet(0).style_of(1, 1)).clone();
+    let before = style(&app);
+    run(&mut app, &ctx, "style_range", json!({"range": "B2", "bold": true, "font": "", "font_hex": "",
+        "halign": "", "valign": "", "borders": "", "border_style": "", "border_left": "", "fill_pattern": "",
+        "diagonal": ""}))
+    .expect("blank fields");
+    assert_eq!(style(&app), sheetcore::style::CellStyle { bold: true, ..before });
+    run(&mut app, &ctx, "style_range", json!({"range": "B2", "font": "default", "font_hex": "auto"}))
+        .expect("resets");
+    assert!(style(&app).font.is_empty() && style(&app).color != [0x12, 0x34, 0x56], "{:?}", style(&app));
+}
+
+#[test]
+fn object_lists_describe_pivot_filters_and_skip_slow_pictures() {
+    let _env = TestEnv::new("ai-object-lists");
+    let ctx = egui::Context::default();
+    let mut app = with_pivot(&ctx);
+    let source = app.wb.sheet(0).name.clone();
+    let target = app.wb.sheet(app.wb.pivots[0].target_sheet).name.clone();
+    let list = |app: &mut SheetApp, sheet: &str, kind: &str| {
+        run_host_read_for_test(app, &ctx, "inspect_sheet_objects", json!({"sheet": sheet, "kinds": [kind]}))
+            .expect("list")
+    };
+    let pivots = list(&mut app, &target, "pivots").to_string();
+    for part in ["\"has_active_filter\":true", "\"selected\":[\"一月\"]", "\"rank\"", "\"value_index\":1"] {
+        assert!(pivots.contains(part), "{part} missing in {pivots}");
+    }
+    run(&mut app, &ctx, "set_cells", json!({"sheet": source, "edits": [
+        {"cell": "F1", "formula": "=IMAGE(\"https://example.com/\"&A1)"}]}))
+    .expect("picture");
+    let images = list(&mut app, &source, "images").to_string();
+    assert!(images.contains("\"unresolved\":true"), "{images}");
+    // With a range, the sheet's extent is not read, so a teammate's edit elsewhere cannot
+    // invalidate what the answer was based on.
+    for (args, whole) in [(json!({"sheet": source, "range": "A1:B2"}), false), (json!({"sheet": source}), true)] {
+        let read = run_host_read_for_test(&mut app, &ctx, "inspect_sheet", args).expect("read");
+        assert_eq!(!read["used_bounds"].is_null(), whole, "{read}");
+    }
+}
+
+#[test]
+fn a_sort_reads_the_header_like_the_sort_dialog() {
+    let _env = TestEnv::new("ai-sort-header");
+    let ctx = egui::Context::default();
+    let mut app = attach_direct_ai_app(&ctx);
+    // Text in every row: only the table says that the first one is a header.
+    for (r, (a, b)) in (0..).zip([("丁", "x"), ("丙", "z"), ("乙", "y"), ("甲", "w")]) {
+        app.wb.sheet_mut(0).set(r, 0, text(a));
+        app.wb.sheet_mut(0).set(r, 1, text(b));
+    }
+    patch(&mut app, &ctx, json!({"op": "table", "range": "A1:B4", "action": "create"})).expect("table");
+    run(&mut app, &ctx, "data_operation", json!({"op": "multi_sort", "range": "A1:B4",
+        "sort_keys": [{"col": "B", "asc": true}]}))
+    .expect("sort");
+    assert_eq!(column(&app.wb, 1, 4), ["x", "w", "y", "z"]);
+}
+
+#[test]
+fn a_waiting_room_edit_refuses_new_ones_before_asking() {
+    let env = TestEnv::new("ai-room-waiting");
+    let ctx = egui::Context::default();
+    let (_host, mut guest) = sort_apps_with_baseline(&env, |wb| {
+        wb.sheet_mut(0).set(0, 0, text("甲-1"));
+        wb.sheet_mut(0).set(0, 1, text("乙"));
+    });
+    attach_ai(&mut guest);
+    run(&mut guest, &ctx, "data_operation", json!({"op": "merge_cells", "range": "D1:E1"})).expect("first edit");
+    assert!(!guest.doc.collab.shift_intro.conditional_queue.is_empty(), "nothing is waiting");
+    for args in [
+        json!({"op": "merge_contents", "range": "A1:B1"}),
+        json!({"op": "text_to_columns", "range": "A1:A1", "delimiter": "-"}),
+    ] {
+        let refusal = preview(&mut guest, &ctx, "data_operation", args.clone()).expect_err("must wait");
+        assert!(refusal.contains("确认"), "{args}: {refusal}");
+    }
 }

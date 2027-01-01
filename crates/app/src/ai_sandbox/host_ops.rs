@@ -47,6 +47,51 @@ use super::protocol::{
 };
 use super::{SandboxCancel, SandboxHost};
 
+/// Formatting a script may pass next to `format`, `bold`, `fill_hex` and `font_hex`.
+const EXT_STYLE_KEYS: &[&str] = &[
+    "font",
+    "font_family",
+    "font_name",
+    "size",
+    "font_size",
+    "italic",
+    "underline",
+    "double_underline",
+    "accounting_underline",
+    "strikethrough",
+    "vert_align",
+    "rotation",
+    "text_rotation",
+    "vertical_text",
+    "fill_rgb",
+    "fill_pattern",
+    "font_rgb",
+    "color_hex",
+    "halign",
+    "valign",
+    "wrap",
+    "wrap_text",
+    "shrink_to_fit",
+    "indent",
+    "borders",
+    "border_style",
+    "border_color",
+    "border_color_hex",
+    "border_hex",
+    "border_left",
+    "border_right",
+    "border_top",
+    "border_bottom",
+    "diagonal",
+    "locked",
+    "hidden",
+];
+/// The other keys of one `wb_set_cells` entry.
+const CELL_EDIT_KEYS: &[&str] = &[
+    "cell", "row", "col", "sheet", "value", "formula", "format", "bold", "fill_hex", "font_hex",
+    "style", "rich_runs", "runs",
+];
+
 pub const MAX_TOTAL_CELL_WRITES: usize = 20_000;
 pub const MAX_IMAGES_PER_SCRIPT: usize = 500;
 pub const MAX_TOTAL_IMAGE_BYTES: usize = 128 * 1024 * 1024;
@@ -2091,46 +2136,9 @@ impl WorkbookBridge {
         })
     }
 
-    fn parse_host_extended_style<'a>(
+    pub(crate) fn parse_host_extended_style<'a>(
         entries: impl Iterator<Item = (&'a String, &'a JsonValue)>,
     ) -> Result<crate::ai_agent::style::AiStyleSpec, HostResponse> {
-        const EXT_STYLE_KEYS: &[&str] = &[
-            "font",
-            "font_family",
-            "font_name",
-            "size",
-            "font_size",
-            "italic",
-            "underline",
-            "double_underline",
-            "accounting_underline",
-            "strikethrough",
-            "vert_align",
-            "rotation",
-            "text_rotation",
-            "vertical_text",
-            "fill_rgb",
-            "fill_pattern",
-            "font_rgb",
-            "halign",
-            "valign",
-            "wrap",
-            "wrap_text",
-            "shrink_to_fit",
-            "indent",
-            "borders",
-            "border_style",
-            "border_color",
-            "border_color_hex",
-            "border_hex",
-            "border_left",
-            "border_right",
-            "border_top",
-            "border_bottom",
-            "diagonal",
-            "locked",
-            "hidden",
-        ];
         let mut filtered = serde_json::Map::new();
         for (k, v) in entries {
             if k == "style" {
@@ -2712,6 +2720,13 @@ impl WorkbookBridge {
             let Some(obj) = item.as_object() else {
                 return HostResponse::type_error(format!("edits[{idx}] must be a dict"));
             };
+            if let Some(key) = obj.keys().find(|k| {
+                !CELL_EDIT_KEYS.contains(&k.as_str()) && !EXT_STYLE_KEYS.contains(&k.as_str())
+            }) {
+                return HostResponse::value_error(format!(
+                    "edits[{idx}] has an unknown key '{key}'"
+                ));
+            }
             let si = match obj.get("sheet") {
                 None | Some(JsonValue::Null) => default_si,
                 Some(JsonValue::String(s)) => match self.resolve_sheet_idx(Some(s)) {
@@ -4651,6 +4666,25 @@ names
         assert!(app.apply_ai_write_tool_for_test(&call, true).is_err());
         assert_eq!(app.wb.sheet(0).value(0, 1), Value::Empty);
         assert!(app.wb.styles.get(app.wb.sheet(0).style_of(0, 1)).bold);
+    }
+
+    #[test]
+    fn python_cell_entries_take_the_color_key_reads_return_and_refuse_unknown_ones() {
+        let _env = crate::test_env::TestEnv::new("python-cell-keys");
+        let mut app = SheetApp::new_with_context(&egui::Context::default(), None);
+        let mut bridge = WorkbookBridge::from_app(&app, &[], None).unwrap();
+        let cells = json!([{"cell": "A1", "value": 1, "color_hex": "#102030", "italic": true}]);
+        unwrap_ok(bridge.handle_call(req("wb_set_cells", vec![cells], vec![])));
+        let typo = json!([{"cell": "A2", "value": 2}, {"cell": "A3", "value": 3, "fil_hex": "#FFFFFF"}]);
+        assert!(matches!(
+            bridge.handle_call(req("wb_set_cells", vec![typo], vec![])),
+            HostResponse::Err { .. }
+        ));
+        bridge.into_patch().commit_to_app(&mut app).unwrap();
+        let sheet = app.wb.sheet(0);
+        let style = app.wb.styles.get(sheet.style_of(0, 0));
+        assert!(style.italic && style.color == [0x10, 0x20, 0x30], "{style:?}");
+        assert_eq!(sheet.value(1, 0), Value::Empty, "nothing of a refused batch is written");
     }
 
     #[test]

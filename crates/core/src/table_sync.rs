@@ -607,37 +607,7 @@ fn apply_make_table_on_draft(
         return Err(TablePatchError::InvalidTable("表格样式名过长"));
     }
 
-    // Build unique column names from header row using `Workbook::display_cell`.
-    let mut raw_displays: Vec<(String, bool)> = Vec::with_capacity((c2 - c1 + 1) as usize);
-    for c in c1..=c2 {
-        let v = draft.display_cell(sheet, r1, c);
-        let was_empty = v.trim().is_empty();
-        let col_name = if was_empty {
-            format!("列{}", c - c1 + 1)
-        } else {
-            v
-        };
-        raw_displays.push((col_name, was_empty));
-    }
-    let mut names: Vec<String> = Vec::with_capacity(raw_displays.len());
-    let mut write_headers: Vec<(u32, String)> = Vec::new();
-    let mut seen: HashSet<String> = HashSet::with_capacity(raw_displays.len());
-    for (idx, (orig, was_empty)) in raw_displays.into_iter().enumerate() {
-        let mut base = orig.clone();
-        let mut k = 2usize;
-        while seen.contains(&base.to_lowercase()) {
-            base = format!("{orig}_{k}");
-            k += 1;
-        }
-        if !valid_excel_label(&base) {
-            return Err(TablePatchError::DuplicateColumn);
-        }
-        seen.insert(base.to_lowercase());
-        if was_empty || base != orig {
-            write_headers.push((c1 + idx as u32, base.clone()));
-        }
-        names.push(base);
-    }
+    let (names, write_headers) = new_table_headers(draft, sheet, (r1, c1, r2, c2))?;
 
     // Check cell lock protection on any header cell we will auto-populate.
     for &(col, _) in &write_headers {
@@ -687,6 +657,46 @@ fn apply_make_table_on_draft(
         paint_table_theme_cells(draft, sheet, (r1, c1, r2, c2), effective_style, true, false)?;
     }
     Ok((name, (r1, c1, r2, c2)))
+}
+
+/// Column names a new table at `range` would get, and the header cells that creating it
+/// rewrites (empty and repeated headers), as `(column, new text)`.
+pub fn new_table_headers(
+    wb: &Workbook,
+    sheet: usize,
+    (r1, c1, _, c2): (u32, u32, u32, u32),
+) -> Result<(Vec<String>, Vec<(u32, String)>), TablePatchError> {
+    let mut raw_displays: Vec<(String, bool)> = Vec::with_capacity((c2 - c1 + 1) as usize);
+    for c in c1..=c2 {
+        let v = wb.display_cell(sheet, r1, c);
+        let was_empty = v.trim().is_empty();
+        let col_name = if was_empty {
+            format!("列{}", c - c1 + 1)
+        } else {
+            v
+        };
+        raw_displays.push((col_name, was_empty));
+    }
+    let mut names: Vec<String> = Vec::with_capacity(raw_displays.len());
+    let mut write_headers: Vec<(u32, String)> = Vec::new();
+    let mut seen: HashSet<String> = HashSet::with_capacity(raw_displays.len());
+    for (idx, (orig, was_empty)) in raw_displays.into_iter().enumerate() {
+        let mut base = orig.clone();
+        let mut k = 2usize;
+        while seen.contains(&base.to_lowercase()) {
+            base = format!("{orig}_{k}");
+            k += 1;
+        }
+        if !valid_excel_label(&base) {
+            return Err(TablePatchError::DuplicateColumn);
+        }
+        seen.insert(base.to_lowercase());
+        if was_empty || base != orig {
+            write_headers.push((c1 + idx as u32, base.clone()));
+        }
+        names.push(base);
+    }
+    Ok((names, write_headers))
 }
 
 fn paint_table_theme_cells(
@@ -2771,6 +2781,32 @@ mod tests {
             ),
             Err(TablePatchError::Overlap(_))
         ));
+    }
+
+    /// A preview built from `new_table_headers` must match what creating the table writes.
+    #[test]
+    fn predicted_headers_are_the_ones_a_new_table_writes() {
+        let mut wb = sample_wb();
+        wb.sheets[0].set(0, 1, Cell { value: Value::text("Item"), formula: None });
+        wb.sheets[0].set(0, 2, Cell::default());
+        let (names, writes) = new_table_headers(&wb, 0, (0, 0, 2, 2)).unwrap();
+        assert_eq!(names, ["Item", "Item_2", "列3"]);
+        assert_eq!(writes, [(1, "Item_2".to_owned()), (2, "列3".to_owned())]);
+        WorkbookTx::execute(
+            &mut wb,
+            TxIntent::from_table(TableIntent::MakeTable {
+                sheet: 0,
+                range: (0, 0, 2, 2),
+                style_name: None,
+                paint_cells: false,
+            }),
+            (0, 0, 0),
+        )
+        .unwrap();
+        assert_eq!(wb.sheets[0].tables[0].columns, names);
+        for (c, name) in writes {
+            assert_eq!(wb.display_cell(0, 0, c), name);
+        }
     }
 
     #[test]

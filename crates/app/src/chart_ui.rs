@@ -1201,12 +1201,27 @@ fn same_chart_source(original: &str, proposed: &str, sheets: &[sheetcore::Sheet]
     resolve(original).is_some_and(|source| resolve(proposed) == Some(source))
 }
 
-fn set_chart_kind(chart: &mut sheetcore::charts::Chart, kind: ChartKind) {
+/// Switches the chart type and turns on the labels the new type needs to be readable.
+pub(crate) fn set_chart_kind(chart: &mut sheetcore::charts::Chart, kind: ChartKind) {
     chart.kind = kind;
     if kind != ChartKind::Combo {
         for series in &mut chart.series {
             series.kind = None;
         }
+    }
+    if kind == ChartKind::Doughnut {
+        chart.analytics.show_center_kpi = true;
+    }
+    if matches!(
+        kind,
+        ChartKind::Waterfall
+            | ChartKind::Funnel
+            | ChartKind::Treemap
+            | ChartKind::Pie
+            | ChartKind::Doughnut
+    ) && !chart_has_visible_data_labels(chart)
+    {
+        enable_default_data_labels(chart);
     }
 }
 
@@ -3082,20 +3097,6 @@ impl SheetApp {
                         return false;
                     }
                     set_chart_kind(ch, k);
-                    if k == ChartKind::Doughnut {
-                        ch.analytics.show_center_kpi = true;
-                    }
-                    if matches!(
-                        k,
-                        ChartKind::Waterfall
-                            | ChartKind::Funnel
-                            | ChartKind::Treemap
-                            | ChartKind::Pie
-                            | ChartKind::Doughnut
-                    ) && !chart_has_visible_data_labels(ch)
-                    {
-                        enable_default_data_labels(ch);
-                    }
                     true
                 });
             }
@@ -5190,20 +5191,6 @@ impl SheetApp {
                         {
                             self.mutate_chart_at(ci, "切换图表类型", |ch| {
                                 set_chart_kind(ch, k);
-                                if k == ChartKind::Doughnut {
-                                    ch.analytics.show_center_kpi = true;
-                                }
-                                if matches!(
-                                    k,
-                                    ChartKind::Waterfall
-                                        | ChartKind::Funnel
-                                        | ChartKind::Treemap
-                                        | ChartKind::Pie
-                                        | ChartKind::Doughnut
-                                ) && !chart_has_visible_data_labels(ch)
-                                {
-                                    enable_default_data_labels(ch);
-                                }
                                 true
                             });
                         }
@@ -8050,20 +8037,6 @@ impl SheetApp {
         if let Some((i, k)) = retype
             && self.mutate_chart_at(i, "切换图表类型", |ch| {
                 set_chart_kind(ch, k);
-                if k == ChartKind::Doughnut {
-                    ch.analytics.show_center_kpi = true;
-                }
-                if matches!(
-                    k,
-                    ChartKind::Waterfall
-                        | ChartKind::Funnel
-                        | ChartKind::Treemap
-                        | ChartKind::Pie
-                        | ChartKind::Doughnut
-                ) && !chart_has_visible_data_labels(ch)
-                {
-                    enable_default_data_labels(ch);
-                }
                 true
             })
         {

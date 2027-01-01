@@ -2116,7 +2116,7 @@ fn ai_gaps_item4_cf_charts_pivots_filters_dv_data_ops_and_comments() {
     .expect("cf icon_set");
     assert_eq!(app.wb.sheet(0).cf.blocks.len(), 2);
 
-    // 2. Chart: create waterfall with subtitle/theme/legend_pos/ref_lines, update, delete.
+    // 2. Chart: create waterfall with subtitle/theme/legend_pos, update, delete.
     let (_, _) = preview_and_commit_tool_for_test(
         &mut app,
         &ctx,
@@ -2128,8 +2128,7 @@ fn ai_gaps_item4_cf_charts_pivots_filters_dv_data_ops_and_comments() {
             "title": "部门资金瀑布",
             "subtitle": "Q1",
             "legend_pos": "bottom",
-            "theme": "financial",
-            "ref_lines": [{"value": 250, "label": "目标线", "color_hex": "#CC0000"}]
+            "theme": "financial"
         }),
     )
     .expect("chart create waterfall");

@@ -372,7 +372,7 @@ impl ToolRuntime for ReadOnlyWorkbookTool {
             },
             ReadOnlyToolKind::InspectSheet => ToolDefinition {
                 name: self.name().to_owned(),
-                description: "只读检查指定工作表或 A1 区域的单元格值、类型、公式、数字格式，以及可选的视觉样式（include_styles）、富文本分段（include_rich）与合并/超链接/隐藏行列元数据（include_meta）。返回 used_bounds 与 truncated 标志。".to_owned(),
+                description: "只读检查指定工作表或 A1 区域的单元格值、类型、公式、数字格式，以及可选的视觉样式（include_styles）、富文本分段（include_rich）与合并/超链接/隐藏行列元数据（include_meta）。返回 truncated 标志；省略 range 时另返回整表已用区域 used_bounds。".to_owned(),
                 parameters: json!({
                     "type": "object",
                     "properties": {
@@ -1248,7 +1248,7 @@ impl ToolRuntime for PatchTool {
                         "percent": bool_schema,
                         "formula": str_schema,
                         "stop_if_true": bool_schema,
-                        "dxf": {"type": "object"},
+                        "dxf": {"type": "object", "description": "命中时的格式，可用键：fill_hex、font_hex、bold、italic、num_fmt（数字格式）、font（字体名）、border_hex（细边框颜色）"},
                         "fill_hex": str_schema,
                         "font_hex": str_schema,
                         "bold": bool_schema,
@@ -1468,10 +1468,14 @@ fn assess_workbook_patch(
     }
 
     preview.risk = risk;
-    let is_pure_cell_or_formula_write = patch
-        .ops
-        .iter()
-        .all(|op| matches!(op, PatchOp::SetCells { .. } | PatchOp::FillFormulaRange { .. }));
+    // Formats and rich text change how filled cells look, so they are not "filling blanks".
+    let is_pure_cell_or_formula_write = patch.ops.iter().all(|op| match op {
+        PatchOp::SetCells { edits, .. } => {
+            edits.iter().all(|edit| edit.style.is_empty() && edit.rich_runs.is_none())
+        }
+        PatchOp::FillFormulaRange { .. } => true,
+        _ => false,
+    });
 
     let needs_prompt = match ctx.approval_policy {
         ApprovalPolicy::Never => preview.lifts_sheet_protection,
@@ -2720,15 +2724,7 @@ fn parse_cell_patch(val: &JsonValue) -> Result<CellPatch, String> {
         }
     };
 
-    let style = if let Some(style_val) = obj.get("style") {
-        if style_val.is_null() {
-            StylePatch::default()
-        } else {
-            parse_style_patch(expect_object(style_val)?)?
-        }
-    } else {
-        parse_style_patch(obj)?
-    };
+    let style = parse_style_patch(obj)?;
 
     Ok(CellPatch {
         cell,
@@ -2872,11 +2868,7 @@ fn parse_fill_formula_op(obj: &serde_json::Map<String, JsonValue>) -> Result<Pat
 fn parse_style_range_op(obj: &serde_json::Map<String, JsonValue>) -> Result<PatchOp, String> {
     let sheet = opt_sheet_name(obj)?;
     let range = req_non_empty_str(obj, "range")?;
-    let style = if let Some(style_val) = obj.get("style") {
-        parse_style_patch(expect_object(style_val)?)?
-    } else {
-        parse_style_patch(obj)?
-    };
+    let style = parse_style_patch(obj)?;
     if style.is_empty() {
         return Err("style_range 至少需要指定一项样式属性".to_owned());
     }
@@ -3108,12 +3100,10 @@ fn parse_filter_cmp_op(raw: &str) -> Result<FilterCompareOp, String> {
 }
 
 fn parse_filter_op(obj: &serde_json::Map<String, JsonValue>) -> Result<PatchOp, String> {
-    let sheet = opt_sheet_name(obj)?.unwrap_or_default();
-    let range = req_non_empty_str(obj, "range")?;
-    let spec_obj = match obj.get("spec") {
-        Some(v) => expect_object(v)?,
-        None => obj,
-    };
+    let nested = nested_spec(obj, "filter")?;
+    let spec_obj = nested.as_ref().unwrap_or(obj);
+    let sheet = opt_sheet_name(spec_obj)?.unwrap_or_default();
+    let range = req_non_empty_str(spec_obj, "range")?;
     let operation = req_non_empty_str(spec_obj, "operation")?;
     let spec = match operation.as_str() {
         "enable" => FilterOpSpec::Enable,
@@ -3133,10 +3123,12 @@ fn parse_filter_op(obj: &serde_json::Map<String, JsonValue>) -> Result<PatchOp, 
             let operator2 = opt_non_empty_str(spec_obj, "operator2")?
                 .map(|s| parse_filter_cmp_op(&s))
                 .transpose()?;
-            let value2 = spec_obj
-                .get("value2")
-                .and_then(JsonValue::as_str)
-                .map(str::to_owned);
+            let value2 = match spec_obj.get("value2") {
+                None | Some(JsonValue::Null) => None,
+                Some(JsonValue::String(s)) => Some(s.clone()),
+                Some(JsonValue::Number(n)) => Some(n.to_string()),
+                Some(_) => return Err("参数 value2 必须是字符串或数字".to_owned()),
+            };
             let and_op = opt_bool(spec_obj, "and_op")?;
             FilterOpSpec::Compare {
                 column,
@@ -3200,12 +3192,10 @@ fn parse_filter_op(obj: &serde_json::Map<String, JsonValue>) -> Result<PatchOp, 
 }
 
 fn parse_cf_op(obj: &serde_json::Map<String, JsonValue>) -> Result<PatchOp, String> {
-    let sheet = opt_sheet_name(obj)?.unwrap_or_default();
-    let range = req_non_empty_str(obj, "range")?;
-    let spec_obj = match obj.get("spec") {
-        Some(v) => expect_object(v)?,
-        None => obj,
-    };
+    let nested = nested_spec(obj, "conditional_format")?;
+    let spec_obj = nested.as_ref().unwrap_or(obj);
+    let sheet = opt_sheet_name(spec_obj)?.unwrap_or_default();
+    let range = req_non_empty_str(spec_obj, "range")?;
     let operation = req_non_empty_str(spec_obj, "operation")?;
     let has_extended = spec_obj.keys().any(|k| {
         !matches!(
@@ -3247,12 +3237,10 @@ fn parse_cf_op(obj: &serde_json::Map<String, JsonValue>) -> Result<PatchOp, Stri
 }
 
 fn parse_validation_op(obj: &serde_json::Map<String, JsonValue>) -> Result<PatchOp, String> {
-    let sheet = opt_sheet_name(obj)?.unwrap_or_default();
-    let range = req_non_empty_str(obj, "range")?;
-    let spec_obj = match obj.get("spec") {
-        Some(v) => expect_object(v)?,
-        None => obj,
-    };
+    let nested = nested_spec(obj, "validation")?;
+    let spec_obj = nested.as_ref().unwrap_or(obj);
+    let sheet = opt_sheet_name(spec_obj)?.unwrap_or_default();
+    let range = req_non_empty_str(spec_obj, "range")?;
     let kind = req_non_empty_str(spec_obj, "kind")?;
     if !matches!(
         kind.as_str(),
@@ -3357,12 +3345,10 @@ fn extract_chart_options(spec_obj: &serde_json::Map<String, JsonValue>) -> Optio
 }
 
 fn parse_chart_op(obj: &serde_json::Map<String, JsonValue>) -> Result<PatchOp, String> {
-    let sheet = opt_sheet_name(obj)?.unwrap_or_default();
-    let range = req_non_empty_str(obj, "range")?;
-    let spec_obj = match obj.get("spec") {
-        Some(v) => expect_object(v)?,
-        None => obj,
-    };
+    let nested = nested_spec(obj, "chart")?;
+    let spec_obj = nested.as_ref().unwrap_or(obj);
+    let sheet = opt_sheet_name(spec_obj)?.unwrap_or_default();
+    let range = req_non_empty_str(spec_obj, "range")?;
     let operation = req_non_empty_str(spec_obj, "operation")?;
     let spec = match operation.as_str() {
         "create" => {
@@ -3400,12 +3386,10 @@ fn parse_chart_op(obj: &serde_json::Map<String, JsonValue>) -> Result<PatchOp, S
 }
 
 fn parse_pivot_op(obj: &serde_json::Map<String, JsonValue>) -> Result<PatchOp, String> {
-    let sheet = opt_sheet_name(obj)?.unwrap_or_default();
-    let range = req_non_empty_str(obj, "range")?;
-    let spec_obj = match obj.get("spec") {
-        Some(v) => expect_object(v)?,
-        None => obj,
-    };
+    let nested = nested_spec(obj, "pivot")?;
+    let spec_obj = nested.as_ref().unwrap_or(obj);
+    let sheet = opt_sheet_name(spec_obj)?.unwrap_or_default();
+    let range = req_non_empty_str(spec_obj, "range")?;
     let operation = req_non_empty_str(spec_obj, "operation")?;
     let spec = match operation.as_str() {
         "create" => {
@@ -3690,39 +3674,62 @@ fn parse_hyperlinks_op(obj: &serde_json::Map<String, JsonValue>) -> Result<Patch
 fn strip_outer_patch_op(obj: &serde_json::Map<String, JsonValue>) -> JsonValue {
     let mut map = obj.clone();
     map.remove("op");
+    map.remove("spec");
     JsonValue::Object(map)
 }
 
-fn parse_table_op(obj: &serde_json::Map<String, JsonValue>) -> Result<PatchOp, String> {
-    let sheet = opt_sheet_name(obj)?;
-    let spec = match obj.get("spec") {
-        Some(v) if v.is_object() => v.clone(),
-        Some(_) => return Err("table.spec 必须是对象".to_owned()),
+/// An op may write its arguments beside `op` or inside `spec`. Returns them as one
+/// object when `spec` is used, so that a sheet or action given in the other place is
+/// not lost. Two different values for one argument are refused.
+fn nested_spec(
+    obj: &serde_json::Map<String, JsonValue>,
+    tool: &str,
+) -> Result<Option<serde_json::Map<String, JsonValue>>, String> {
+    let mut spec = match obj.get("spec") {
+        None | Some(JsonValue::Null) => return Ok(None),
+        Some(JsonValue::Object(spec)) => spec.clone(),
+        Some(_) => return Err(format!("{tool}.spec 必须是对象")),
+    };
+    for (key, value) in obj {
+        if matches!(key.as_str(), "op" | "spec") || value.is_null() {
+            continue;
+        }
+        match spec.get(key) {
+            None | Some(JsonValue::Null) => {
+                spec.insert(key.clone(), value.clone());
+            }
+            Some(inner) if inner == value => {}
+            Some(_) => return Err(format!("{tool} 的 {key} 在 spec 内外取值不同，请只保留一个")),
+        }
+    }
+    Ok(Some(spec))
+}
+
+/// The same for the object tools, which take all their arguments as one value.
+fn object_spec(
+    obj: &serde_json::Map<String, JsonValue>,
+    tool: &str,
+) -> Result<(Option<String>, JsonValue), String> {
+    let spec = match nested_spec(obj, tool)? {
+        Some(spec) => JsonValue::Object(spec),
         None => strip_outer_patch_op(obj),
     };
-    let range = opt_non_empty_str(obj, "range")?
-        .or_else(|| spec["range"].as_str().map(|s| s.trim().to_owned()))
-        .unwrap_or_default();
+    Ok((opt_sheet_name(expect_object(&spec)?)?, spec))
+}
+
+fn parse_table_op(obj: &serde_json::Map<String, JsonValue>) -> Result<PatchOp, String> {
+    let (sheet, spec) = object_spec(obj, "table")?;
+    let range = opt_non_empty_str(expect_object(&spec)?, "range")?.unwrap_or_default();
     Ok(PatchOp::Table { sheet, range, spec })
 }
 
 fn parse_shape_op(obj: &serde_json::Map<String, JsonValue>) -> Result<PatchOp, String> {
-    let sheet = opt_sheet_name(obj)?;
-    let spec = match obj.get("spec") {
-        Some(v) if v.is_object() => v.clone(),
-        Some(_) => return Err("shape.spec 必须是对象".to_owned()),
-        None => strip_outer_patch_op(obj),
-    };
+    let (sheet, spec) = object_spec(obj, "shape")?;
     Ok(PatchOp::Shape { sheet, spec })
 }
 
 fn parse_sparkline_op(obj: &serde_json::Map<String, JsonValue>) -> Result<PatchOp, String> {
-    let sheet = opt_sheet_name(obj)?;
-    let spec = match obj.get("spec") {
-        Some(v) if v.is_object() => v.clone(),
-        Some(_) => return Err("sparkline.spec 必须是对象".to_owned()),
-        None => strip_outer_patch_op(obj),
-    };
+    let (sheet, spec) = object_spec(obj, "sparkline")?;
     Ok(PatchOp::Sparkline { sheet, spec })
 }
 
@@ -3741,22 +3748,12 @@ fn parse_defined_names_op(obj: &serde_json::Map<String, JsonValue>) -> Result<Pa
 }
 
 fn parse_manage_images_op(obj: &serde_json::Map<String, JsonValue>) -> Result<PatchOp, String> {
-    let sheet = opt_sheet_name(obj)?;
-    let spec = match obj.get("spec") {
-        Some(v) if v.is_object() => v.clone(),
-        Some(_) => return Err("manage_images.spec 必须是对象".to_owned()),
-        None => strip_outer_patch_op(obj),
-    };
+    let (sheet, spec) = object_spec(obj, "manage_images")?;
     Ok(PatchOp::ManageImages { sheet, spec })
 }
 
 fn parse_sheet_protection_op(obj: &serde_json::Map<String, JsonValue>) -> Result<PatchOp, String> {
-    let sheet = opt_sheet_name(obj)?;
-    let spec = match obj.get("spec") {
-        Some(v) if v.is_object() => v.clone(),
-        Some(_) => return Err("sheet_protection.spec 必须是对象".to_owned()),
-        None => strip_outer_patch_op(obj),
-    };
+    let (sheet, spec) = object_spec(obj, "sheet_protection")?;
     Ok(PatchOp::SheetProtection { sheet, spec })
 }
 

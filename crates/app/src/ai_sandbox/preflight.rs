@@ -100,6 +100,7 @@ fn kwonly_params(name: &str) -> &'static [&'static str] {
             "fill_pattern",
             "fill_rgb",
             "font_rgb",
+            "color_hex",
             "halign",
             "valign",
             "wrap",

@@ -84,6 +84,19 @@ impl Check<'_> {
     }
 }
 
+/// A limit or list source of a data validation. `literals` allows plain numbers, dates and
+/// times, which the validation engine reads itself.
+pub(super) fn validation_operand(wb: &Workbook, raw: &str, literals: bool) -> Result<(), String> {
+    let text = raw.trim();
+    if literals
+        && !text.starts_with('=')
+        && matches!(parse_cell_input(text, "", wb.date_system).value, Value::Number(_) | Value::Bool(_))
+    {
+        return Ok(());
+    }
+    check(wb, text)
+}
+
 /// The value of a "cell is" rule as the rule engine reads it. Plain words and
 /// dates are what a person would type into the dialog, not formulas: left as
 /// they are, 财务 is an unknown name and 2026-01-05 a subtraction.

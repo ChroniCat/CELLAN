@@ -73,7 +73,6 @@ impl AiReorder {
     pub(super) fn parse(sheet: &Sheet, rect: Rect, args: &JsonValue) -> Result<Self, String> {
         let (r1, c1, r2, c2) = rect;
         let header_arg = header_argument(args)?;
-        let header = || header_arg.unwrap_or_else(|| sort_filter::has_header(sheet, r1, c1, r2, c2));
         match args.get("op").and_then(JsonValue::as_str).unwrap_or("") {
             op @ ("sort_asc" | "sort_desc") => {
                 let (col, asc) = (ai_sort_key(args, c1, c2)?, op == "sort_asc");
@@ -100,7 +99,10 @@ impl AiReorder {
                     keys.push(key);
                     described.push(text);
                 }
-                Ok(Self::Keys { keys, header: header(), described: described.join("、") })
+                // The same default as the sort dialog, which knows tables and filters.
+                let header = header_arg
+                    .unwrap_or_else(|| crate::data_dialogs_ui::default_sort_header(sheet, rect, false));
+                Ok(Self::Keys { keys, header, described: described.join("、") })
             }
             "deduplicate" => {
                 let cols = dedup_columns(args, rect)?;
@@ -112,7 +114,9 @@ impl AiReorder {
                         format!("按 {} 列比较", names.join("/"))
                     }
                 });
-                Ok(Self::Dedup { cols, header: header(), described })
+                let header = header_arg
+                    .unwrap_or_else(|| sort_filter::has_header(sheet, r1, c1, r2, c2));
+                Ok(Self::Dedup { cols, header, described })
             }
             other => Err(format!("不支持的重排操作 '{other}'")),
         }

@@ -1,5 +1,5 @@
 use super::{JsonValue, Region, SheetApp, text};
-use crate::ai_agent::formula_refs::rule_operand;
+use crate::ai_agent::formula_refs::{check as check_formula, rule_operand, validation_operand};
 #[cfg(test)]
 use super::json;
 use sheetcore::{
@@ -203,14 +203,23 @@ fn apply_dxf_fields(src: &JsonValue, out: &mut Dxf, any_set: &mut bool) -> Resul
     Ok(())
 }
 
+const DXF_KEYS: [&str; 12] = [
+    "fill_hex", "fill", "font_hex", "font_color", "color", "bold", "italic", "format", "num_fmt",
+    "font", "font_name", "border_hex",
+];
+
 fn parse_dxf(args: &JsonValue) -> Result<Dxf, String> {
     let mut out = Dxf::default();
     let mut any_set = false;
     if let Some(obj) = args.get("dxf")
         && !obj.is_null()
     {
-        if !obj.is_object() {
-            return Err("dxf 应为格式对象".into());
+        let fields = obj.as_object().ok_or("dxf 应为格式对象")?;
+        // Unread, such a key would leave the default red highlight in its place.
+        if let Some(key) = fields.iter().find_map(|(key, v)| {
+            (!v.is_null() && key != "border" && !DXF_KEYS.contains(&key.as_str())).then_some(key)
+        }) {
+            return Err(format!("dxf 不支持 {key}，可用：{}", DXF_KEYS.join("、")));
         }
         apply_dxf_fields(obj, &mut out, &mut any_set)?;
     }
@@ -840,12 +849,19 @@ fn validation_plan(
         }
         format!("\"{joined}\"")
     } else {
-        scalar_text(args, "formula1")?.ok_or("缺少或无效的 formula1")?
+        let raw = scalar_text(args, "formula1")?.ok_or("缺少或无效的 formula1")?;
+        let literals = !matches!(kind, DvKind::List | DvKind::Custom);
+        validation_operand(wb, &raw, literals).map_err(|e| {
+            if kind == DvKind::List { format!("{e}（固定选项请用 items）") } else { e }
+        })?;
+        raw
     };
     let f2 = if !matches!(kind, DvKind::Any | DvKind::List | DvKind::Custom)
         && matches!(op, DvOp::Between | DvOp::NotBetween)
     {
-        scalar_text(args, "formula2")?.ok_or("缺少或无效的 formula2")?
+        let raw = scalar_text(args, "formula2")?.ok_or("缺少或无效的 formula2")?;
+        validation_operand(wb, &raw, true)?;
+        raw
     } else {
         String::new()
     };
@@ -1174,10 +1190,20 @@ fn conditional_plan(wb: &Workbook, args: &JsonValue) -> Result<RulePlan, String>
         }
         "formula" => {
             let formula = text(args, "formula")?.to_owned();
+            check_formula(wb, &formula)?;
             (CfKind::Expr { formula, dxf: 0 }, Some(parse_dxf(args)?))
         }
         _ => return Err("未知条件格式操作".into()),
     };
+    let limits: Vec<&Cfvo> = match &kind {
+        CfKind::Bar { min, max, .. } => vec![min, max],
+        CfKind::Scale { points } => points.iter().map(|(limit, _)| limit).collect(),
+        CfKind::IconSet { thresholds, .. } => thresholds.iter().collect(),
+        _ => Vec::new(),
+    };
+    for limit in limits.into_iter().filter(|limit| limit.kind == CfvoKind::Formula) {
+        check_formula(wb, &limit.formula)?;
+    }
     Ok(RulePlan::Conditional(ConditionalPlan::Add {
         kind,
         dxf,
@@ -1364,18 +1390,43 @@ impl RulePlan {
                         .unwrap_or_else(|| "清除验证".into()),
                 )
             }
-            Self::CascadeValidation { preview, .. } => {
+            Self::CascadeValidation { intent, preview } => {
                 let levels = if preview.level3_formula.is_some() { 3 } else { 2 };
+                let targets = &intent.dv_rects_to_clear;
+                let replaced = sh
+                    .dv
+                    .iter()
+                    .filter(|d| {
+                        d.ranges.iter().any(|&r| targets.iter().any(|&target| intersects(r, target)))
+                    })
+                    .count();
+                let places: Vec<_> = targets
+                    .iter()
+                    .map(|t| super::range_label((t.0, t.1), (t.2, t.3)))
+                    .collect();
                 (
-                    "无多级联动验证".into(),
+                    if replaced == 0 {
+                        "目标区域无数据验证".into()
+                    } else {
+                        format!("目标区域已有 {replaced} 条验证，将被替换")
+                    },
                     format!(
-                        "设置 {levels} 级联动下拉（生成 {} 个名称，辅助区 {}×{}）",
+                        "在 {} 设置 {levels} 级联动下拉（生成 {} 个名称，辅助区 {}×{}）",
+                        places.join("、"),
                         preview.defined_name_count,
                         preview.helper_rows_needed,
                         preview.helper_cols_needed
                     ),
                 )
             }
+        }
+    }
+
+    /// The cells a linked dropdown is set on. The command's own range is its source list.
+    pub(super) fn target_rects(&self) -> Option<&[Region]> {
+        match self {
+            Self::CascadeValidation { intent, .. } => Some(&intent.dv_rects_to_clear),
+            _ => None,
         }
     }
 

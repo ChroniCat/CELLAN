@@ -484,6 +484,13 @@ where
 // 条件格式
 // ---------------------------------------------------------------------------
 
+/// Ids below 164 name built-in formats, 0 being General. A dxf carries its own code, so the id
+/// only has to be a custom one that is the same for the same code.
+fn dxf_num_fmt_id(code: &str) -> u32 {
+    let hash = code.bytes().fold(0x811C_9DC5u32, |h, b| (h ^ u32::from(b)).wrapping_mul(0x0100_0193));
+    164 + hash % 32_000
+}
+
 pub fn dxf_xml(d: &crate::cf::Dxf) -> String {
     let mut out = String::from("<dxf>");
     if d.bold || d.italic || d.color.is_some() || d.font.is_some() {
@@ -502,14 +509,19 @@ pub fn dxf_xml(d: &crate::cf::Dxf) -> String {
         }
         out.push_str("</font>");
     }
+    // CT_Dxf is a sequence: font, numFmt, fill, border.
+    if let Some(code) = &d.num_fmt {
+        out.push_str(&format!(
+            "<numFmt numFmtId=\"{}\" formatCode=\"{}\"/>",
+            dxf_num_fmt_id(code),
+            crate::xml_text::attr(code)
+        ));
+    }
     if let Some(f) = d.fill {
         out.push_str(&format!(
             "<fill><patternFill patternType=\"solid\"><bgColor rgb=\"FF{:02X}{:02X}{:02X}\"/></patternFill></fill>",
             f[0], f[1], f[2]
         ));
-    }
-    if let Some(code) = &d.num_fmt {
-        out.push_str(&format!("<numFmt numFmtId=\"0\" formatCode=\"{}\"/>", crate::xml_text::attr(code)));
     }
     if let Some(b) = &d.border {
         // 四边各自写各自的 style/颜色，不再拿最后一条套满四边
@@ -1077,6 +1089,25 @@ mod tests {
         assert!(x.contains("<b/>"));
         assert!(x.contains("FF9C0006"));
         assert!(x.contains("FFFFC7CE"));
+    }
+
+    /// Excel repairs the file when the parts of a dxf are out of order, and reads id 0 as General.
+    #[test]
+    fn dxf_parts_are_in_schema_order_with_a_custom_number_format_id() {
+        let d = crate::cf::Dxf {
+            bold: true,
+            fill: Some([255, 255, 0]),
+            num_fmt: Some("0.00".into()),
+            border: Some(crate::cf::DxfBorder { sides: std::array::from_fn(|_| Some(("thin".into(), [1, 2, 3]))) }),
+            ..Default::default()
+        };
+        let x = dxf_xml(&d);
+        let at = |tag: &str| x.find(tag).unwrap_or_else(|| panic!("{tag} missing in {x}"));
+        assert!(at("<font>") < at("<numFmt") && at("<numFmt") < at("<fill>") && at("<fill>") < at("<border"), "{x}");
+        let id: u32 = x.split("numFmtId=\"").nth(1).unwrap().split('"').next().unwrap().parse().unwrap();
+        assert!(id >= 164, "{x}");
+        assert_eq!(x, dxf_xml(&d.clone()));
+        assert_ne!(dxf_num_fmt_id("0.00"), dxf_num_fmt_id("0.0%"));
     }
 
     #[test]

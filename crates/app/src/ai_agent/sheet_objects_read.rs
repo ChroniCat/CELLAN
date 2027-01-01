@@ -11,7 +11,8 @@ use sheetcore::cf::CfKind;
 use sheetcore::layout::HiddenIndices;
 use sheetcore::model::{cell_name, col_label, Sheet, SheetVisibility, Workbook};
 use sheetcore::pic::PicturePlacement;
-use sheetcore::pivot_engine::{PivotTableModel, ReportLayout};
+use sheetcore::pivot_engine::{AxisFieldExt, PivotTableModel, ReportLayout, TopNKind, TopNMode};
+use sheetcore::pivot_multi::AxisField;
 use sheetcore::pivot_parse::external::{ExternalPivot, SourceKind};
 use sheetcore::richtext::runs_text;
 use sheetcore::sort_filter::{ColorFilter, Filter};
@@ -151,37 +152,74 @@ fn report_layout_name(layout: ReportLayout) -> &'static str {
     }
 }
 
+/// Members as the pivot shows them. Stored keys carry a type tag, and dates a serial number.
+fn pivot_members_json(wb: &Workbook, keys: &[String]) -> JsonValue {
+    let sample: Vec<String> = keys
+        .iter()
+        .take(20)
+        .map(|key| {
+            sheetcore::pivot::member_date(key)
+                .and_then(|d| sheetcore::pivot_engine::format_date_serial_label_in(d, wb.date_system))
+                .unwrap_or_else(|| sheetcore::pivot::member_caption(key).into_owned())
+        })
+        .collect();
+    json!({ "count": keys.len(), "items": sample })
+}
+
+fn pivot_axis_json(
+    wb: &Workbook,
+    p: &PivotTableModel,
+    fields: &[AxisField],
+    exts: &[AxisFieldExt],
+) -> Vec<JsonValue> {
+    fields
+        .iter()
+        .enumerate()
+        .map(|(i, f)| {
+            let mut obj = json!({
+                "column": col_label(f.col),
+                "name": pivot_col_header(wb, p, f.col),
+            });
+            if !matches!(f.group, sheetcore::pivot::GroupBy::None) {
+                obj["group_by"] = json!(f.group.label());
+            }
+            let Some(ext) = exts.get(i).filter(|ext| ext.is_filtered()) else {
+                return obj;
+            };
+            let mut filter = json!({});
+            if !ext.hidden_items.is_empty() {
+                filter["hidden"] = pivot_members_json(wb, &ext.hidden_items);
+            }
+            if let Some(top) = &ext.top_n {
+                filter["rank"] = json!({
+                    "kind": match top.kind { TopNKind::Top => "top", TopNKind::Bottom => "bottom" },
+                    "by": match top.mode {
+                        TopNMode::Items => "items",
+                        TopNMode::Percent => "percent",
+                        TopNMode::Sum => "sum",
+                    },
+                    "threshold": top.threshold,
+                    "value_index": top.value_idx,
+                });
+            }
+            for (key, set) in [
+                ("label_condition", ext.label_filter.is_some()),
+                ("date_condition", ext.date_filter.is_some()),
+                ("value_condition", ext.value_filter.is_some()),
+            ] {
+                if set {
+                    filter[key] = json!(true);
+                }
+            }
+            obj["filter"] = filter;
+            obj
+        })
+        .collect()
+}
+
 fn pivot_model_json(wb: &Workbook, p: &PivotTableModel) -> JsonValue {
-    let rows: Vec<JsonValue> = p
-        .spec
-        .rows
-        .iter()
-        .map(|f| {
-            let mut obj = json!({
-                "column": col_label(f.col),
-                "name": pivot_col_header(wb, p, f.col),
-            });
-            if !matches!(f.group, sheetcore::pivot::GroupBy::None) {
-                obj["group_by"] = json!(f.group.label());
-            }
-            obj
-        })
-        .collect();
-    let cols: Vec<JsonValue> = p
-        .spec
-        .cols
-        .iter()
-        .map(|f| {
-            let mut obj = json!({
-                "column": col_label(f.col),
-                "name": pivot_col_header(wb, p, f.col),
-            });
-            if !matches!(f.group, sheetcore::pivot::GroupBy::None) {
-                obj["group_by"] = json!(f.group.label());
-            }
-            obj
-        })
-        .collect();
+    let rows = pivot_axis_json(wb, p, &p.spec.rows, &p.options.row_ext);
+    let cols = pivot_axis_json(wb, p, &p.spec.cols, &p.options.col_ext);
     let values: Vec<JsonValue> = p
         .spec
         .values
@@ -211,15 +249,18 @@ fn pivot_model_json(wb: &Workbook, p: &PivotTableModel) -> JsonValue {
         .filters
         .iter()
         .map(|f| {
-            let keep_sample: Vec<&str> = f.keep.iter().take(20).map(String::as_str).collect();
             let mut obj = json!({
                 "column": col_label(f.col),
                 "name": pivot_col_header(wb, p, f.col),
                 "selected_count": f.keep.len(),
-                "selected": keep_sample,
             });
-            if f.keep.len() > 20 {
-                obj["selected_truncated"] = json!(true);
+            if f.keep.is_empty() {
+                obj["all"] = json!(true);
+            } else {
+                obj["selected"] = pivot_members_json(wb, &f.keep)["items"].take();
+                if f.keep.len() > 20 {
+                    obj["selected_truncated"] = json!(true);
+                }
             }
             obj
         })
@@ -230,9 +271,10 @@ fn pivot_model_json(wb: &Workbook, p: &PivotTableModel) -> JsonValue {
         .as_deref()
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| p.options.style_theme.ooxml_name());
-    json!({
+    let mut out = json!({
         "name": p.name,
         "rect": rect_a1(p.rect),
+        "has_active_filter": p.has_active_filter(),
         "source_sheet": p.source_sheet,
         "source_range": rect_a1(p.spec.source),
         "rows": rows,
@@ -241,7 +283,28 @@ fn pivot_model_json(wb: &Workbook, p: &PivotTableModel) -> JsonValue {
         "filters": filters,
         "layout": report_layout_name(p.options.report_layout),
         "style": style,
-    })
+    });
+    let slicers: Vec<JsonValue> = p
+        .options
+        .slicer_filters
+        .iter()
+        .filter(|(_, keep)| !keep.is_empty())
+        .map(|(&col, keep)| {
+            json!({
+                "column": col_label(col),
+                "name": pivot_col_header(wb, p, col),
+                "selected": pivot_members_json(wb, keep),
+            })
+        })
+        .collect();
+    if !slicers.is_empty() {
+        out["slicer_filters"] = json!(slicers);
+    }
+    if !p.options.calc_fields.is_empty() {
+        out["calculated_fields"] =
+            json!(p.options.calc_fields.iter().map(|(name, _)| name).collect::<Vec<_>>());
+    }
+    out
 }
 
 fn external_pivot_json(ep: &ExternalPivot) -> JsonValue {
@@ -447,6 +510,24 @@ fn serialize_filter(f: &Filter, hidden_row_count: usize) -> JsonValue {
 }
 
 const MAX_EMBEDDED_IMAGE_RESOLVES: usize = SHEET_OBJECT_LIST_LIMIT * 4;
+/// Listing runs on the interface thread.
+const EMBEDDED_IMAGE_BUDGET: std::time::Duration = std::time::Duration::from_millis(150);
+
+/// Whether an image call has to calculate other cells to find its picture. A formula that is
+/// the call itself is evaluated without the results on screen, whatever it depends on.
+fn needs_calculation(formula: &str) -> bool {
+    if !sheetcore::cell_images::is_direct_image_formula(formula) {
+        return false;
+    }
+    let args = formula.split_once('(').map_or("", |(_, args)| args);
+    let mut quoted = false;
+    args.chars().any(|ch| {
+        if ch == '"' {
+            quoted = !quoted;
+        }
+        !quoted && !matches!(ch, '"' | ',' | ')' | ' ' | '.' | '-' | '0'..='9')
+    })
+}
 
 struct EmbeddedImagesReport {
     items: Vec<JsonValue>,
@@ -512,6 +593,7 @@ fn collect_embedded_images(wb: &Workbook, si: usize, sh: &Sheet) -> EmbeddedImag
     let mut embedded = Vec::new();
     let mut truncated = false;
     let mut resolve_attempts = 0usize;
+    let started = std::time::Instant::now();
     for (r, c, formula_opt) in candidates {
         if embedded.len() >= SHEET_OBJECT_LIST_LIMIT {
             truncated = true;
@@ -527,6 +609,10 @@ fn collect_embedded_images(wb: &Workbook, si: usize, sh: &Sheet) -> EmbeddedImag
         if resolve_attempts >= MAX_EMBEDDED_IMAGE_RESOLVES {
             truncated = true;
             break;
+        }
+        if needs_calculation(&formula) || started.elapsed() > EMBEDDED_IMAGE_BUDGET {
+            embedded.push(json!({ "cell": cell_name(r, c), "unresolved": true }));
+            continue;
         }
         resolve_attempts += 1;
         let Some(spec) = resolver

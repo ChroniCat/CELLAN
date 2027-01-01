@@ -3,7 +3,10 @@ use super::{JsonValue, Region, SheetApp, text};
 use super::json;
 use crate::{cell_name, pivot_ui::{PivotCreateWizard, validate_output}, range_label};
 use sheetcore::{
-    chart_engine::{build_smart_chart, infer_source_rect, switch_row_column},
+    chart_engine::{
+        build_smart_chart, chart_control_capabilities, infer_source_rect, split_combo_series,
+        switch_row_column,
+    },
     charts::{
         AxisConfig, Chart, ChartKind, ChartPlacement, ChartThemeId, LineDash, RefLineAxis,
         RefLineMode, ReferenceLine, Trendline, TrendlineKind, needs_sheet_quotes, parse_ref_rect,
@@ -12,7 +15,7 @@ use sheetcore::{
     pivot_engine::{
         AxisFieldExt, ComputedPivot, FieldSortMode, PivotPreset, PivotSlicerSpec, PivotStyleTheme,
         PivotTableModel, PivotTableOptions, ReportLayout, SubtotalPos, ValueFieldExt,
-        compute_table_with_styles, next_pivot_id,
+        compute_table_with_styles, distinct_field_items_with_styles, next_pivot_id,
     },
     pivot_multi::{AxisField, FilterField, PivotLayout, PivotSpec2, ShowAs, ValueField},
     sync::{MAX_COLS, MAX_ROWS},
@@ -539,9 +542,9 @@ fn apply_axis_config(ax: &mut AxisConfig, obj: &JsonValue, name: &str) -> Result
     }
     if let Some(log_base) = opt_finite_f64(obj, "log_base")? {
         if let Some(b) = log_base
-            && b <= 1.0
+            && !(2.0..=1000.0).contains(&b)
         {
-            return Err(format!("{name}.log_base 必须大于 1"));
+            return Err(format!("{name}.log_base 应在 2..=1000 之间"));
         }
         ax.log_base = log_base;
     }
@@ -704,6 +707,9 @@ fn apply_chart_options(
                 s.trendlines.clear();
             }
         } else {
+            if !chart_control_capabilities(chart.kind).trendlines {
+                return Err(format!("{}不支持趋势线", chart.kind.label()));
+            }
             let obj = tl_val.as_object().ok_or("trendline 应为配置对象或 null")?;
             let kind_str = obj
                 .get("kind")
@@ -726,7 +732,7 @@ fn apply_chart_options(
                 "polynomial" => TrendlineKind::Polynomial(order_or_period(2, 2, 4, "order")?),
                 "power" => TrendlineKind::Power,
                 "moving_average" => {
-                    TrendlineKind::MovingAverage(order_or_period(2, 2, 255, "order/period")?)
+                    TrendlineKind::MovingAverage(order_or_period(2, 2, 30, "order/period")?)
                 }
                 other => return Err(format!("不支持的趋势线类型：{other}")),
             };
@@ -779,6 +785,9 @@ fn apply_chart_options(
 
     if let Some(rl_val) = args.get("ref_lines").filter(|v| !v.is_null()) {
         let arr = rl_val.as_array().ok_or("ref_lines 应为数组")?;
+        if !arr.is_empty() && !chart_control_capabilities(chart.kind).reference_lines {
+            return Err(format!("{}不支持参考线", chart.kind.label()));
+        }
         let mut parsed = Vec::with_capacity(arr.len());
         for (idx, item) in arr.iter().enumerate() {
             let obj = item
@@ -984,6 +993,42 @@ fn resolve_chart_source_range(
         return Ok((si, rect));
     }
     Err("source_range 应为有效的 A1 区域".into())
+}
+
+/// What a chart update changes besides its type and title, for the preview.
+fn chart_changes(old: &Chart, new: &Chart) -> String {
+    let mut out = Vec::new();
+    if old.source_range != new.source_range {
+        out.push(format!("数据源改为 {}", new.source_range));
+    }
+    if old.style.switch_row_col != new.style.switch_row_col {
+        out.push("行列互换".to_owned());
+    }
+    if old.anchor != new.anchor {
+        out.push(format!("位置改为 {}", describe(new.anchor)));
+    }
+    let lines = |chart: &Chart| -> Vec<Vec<Trendline>> {
+        chart.series.iter().map(|s| s.trendlines.clone()).collect()
+    };
+    for (changed, what) in [
+        (old.subtitle != new.subtitle, "副标题"),
+        ((old.legend, &old.legend_pos) != (new.legend, &new.legend_pos), "图例"),
+        (
+            old.show_labels != new.show_labels || old.label_opts != new.label_opts,
+            "数据标签",
+        ),
+        (old.x_axis != new.x_axis, "横轴"),
+        (old.y_axis != new.y_axis, "纵轴"),
+        (old.y2_axis != new.y2_axis, "次纵轴"),
+        (old.style.theme != new.style.theme, "主题"),
+        (lines(old) != lines(new), "趋势线"),
+        (old.ref_lines != new.ref_lines, "参考线"),
+    ] {
+        if changed {
+            out.push(format!("修改{what}"));
+        }
+    }
+    if out.is_empty() { String::new() } else { format!("：{}", out.join("、")) }
 }
 
 fn chart_plan(
@@ -1262,6 +1307,12 @@ fn chart_plan(
         } else if let Some(k) = kind {
             updated.kind = k;
         }
+        if let Some(k) = kind.filter(|&k| k != chart.kind) {
+            crate::chart_ui::set_chart_kind(&mut updated, k);
+            if k == ChartKind::Combo {
+                split_combo_series(&mut updated.series);
+            }
+        }
         apply_chart_options(&mut updated, sh, args)?;
         if updated == *chart {
             return Err("图表属性与请求相同".into());
@@ -1271,7 +1322,12 @@ fn chart_plan(
         }
         let next_area = updated.anchor;
         (
-            format!("{}「{}」", updated.kind.label(), updated.title),
+            format!(
+                "{}「{}」{}",
+                updated.kind.label(),
+                updated.title,
+                chart_changes(chart, &updated)
+            ),
             next_area,
             Action::EditChart {
                 id,
@@ -1437,7 +1493,52 @@ fn parse_axis_columns(
     Ok((fields, exts))
 }
 
-fn parse_filter_columns(arr: &JsonValue, source: Region) -> Result<Vec<FilterField>, String> {
+/// Keys of the field members written as the report shows them. A name without a member would
+/// leave the report empty.
+fn pivot_members(
+    wb: &sheetcore::Workbook,
+    sheet: &sheetcore::Sheet,
+    source: Region,
+    col: u32,
+    names: &[String],
+) -> Result<Vec<String>, String> {
+    use sheetcore::pivot::{member_date, member_matches};
+    if names.is_empty() {
+        return Ok(Vec::new());
+    }
+    let items = sheetcore::formula::with_date_system(wb.date_system, || {
+        distinct_field_items_with_styles(sheet, Some(&wb.styles), source, col, &GroupBy::None)
+    });
+    let mut keys = Vec::new();
+    for name in names {
+        let date = sheetcore::clipboard_xmlss::iso_to_serial(wb.date_system, name)
+            .map(|(serial, _)| serial);
+        let found = keys.len();
+        keys.extend(
+            items
+                .iter()
+                .filter(|item| {
+                    item.label == *name
+                        || member_matches(&item.key, name)
+                        || (date.is_some() && member_date(&item.key) == date)
+                })
+                .map(|item| item.key.clone()),
+        );
+        if keys.len() == found {
+            return Err(format!("筛选字段中没有「{name}」这一项"));
+        }
+    }
+    let mut seen = std::collections::HashSet::new();
+    keys.retain(|key| seen.insert(key.clone()));
+    Ok(keys)
+}
+
+fn parse_filter_columns(
+    wb: &sheetcore::Workbook,
+    sheet: &sheetcore::Sheet,
+    arr: &JsonValue,
+    source: Region,
+) -> Result<Vec<FilterField>, String> {
     let items = arr
         .as_array()
         .ok_or("filter_columns 应为数组")?;
@@ -1462,7 +1563,7 @@ fn parse_filter_columns(arr: &JsonValue, source: Region) -> Result<Vec<FilterFie
                     })
                     .collect::<Result<Vec<_>, _>>()?,
             };
-            out.push(FilterField { col, keep });
+            out.push(FilterField { col, keep: pivot_members(wb, sheet, source, col, &keep)? });
         } else {
             let col = parse_relative_col_val(item, "filter_columns", source)?;
             out.push(FilterField {
@@ -1545,6 +1646,173 @@ fn parse_value_fields(
         });
     }
     Ok((fields, exts))
+}
+
+/// Whether entry `i` of a field list names one of `keys` itself.
+fn names_key(items: &JsonValue, i: usize, keys: &[&str]) -> bool {
+    items[i]
+        .as_object()
+        .is_some_and(|o| keys.iter().any(|k| o.get(*k).is_some_and(|v| !v.is_null())))
+}
+
+/// Replaces the fields of a pivot. A field that stays keeps its filters, sorting, captions and
+/// formats unless the request names them, and rankings follow their value field.
+fn update_pivot_fields(
+    wb: &sheetcore::Workbook,
+    sheet: &sheetcore::Sheet,
+    model: &mut PivotTableModel,
+    args: &JsonValue,
+) -> Result<(), String> {
+    let source = model.spec.source;
+    let given = |key: &str| args.get(key).filter(|v| !v.is_null());
+    if let Some(items) = given("values") {
+        let (mut values, mut exts) = parse_value_fields(items, source)?;
+        let old = std::mem::take(&mut model.spec.values);
+        let old_ext = std::mem::take(&mut model.options.val_ext);
+        let mut moved: Vec<Option<usize>> = vec![None; old.len()];
+        // An entry with an aggregation means exactly that field; one without takes the next
+        // remaining field of its column.
+        for by_agg in [true, false] {
+            for i in 0..values.len() {
+                if names_key(items, i, &["aggregation", "agg"]) != by_agg {
+                    continue;
+                }
+                let Some(j) = old.iter().enumerate().position(|(j, o)| {
+                    moved[j].is_none()
+                        && o.col == values[i].col
+                        && (!by_agg || o.agg == values[i].agg)
+                }) else {
+                    continue;
+                };
+                moved[j] = Some(i);
+                let (value, prior) = (&mut values[i], &old[j]);
+                value.agg = prior.agg;
+                if !names_key(items, i, &["label", "name"]) {
+                    value.label = prior.label.clone();
+                }
+                if !names_key(items, i, &["show_as"]) {
+                    value.show_as = prior.show_as;
+                    value.base = prior.base.clone();
+                }
+                let format = std::mem::take(&mut exts[i]).num_format;
+                exts[i] = old_ext.get(j).cloned().unwrap_or_default();
+                if names_key(items, i, &["num_format"]) {
+                    exts[i].num_format = format;
+                }
+            }
+        }
+        let count = values.len();
+        model.options.remap_value_indices(|k| {
+            moved.get(k).copied().unwrap_or_else(|| Some(k - old.len() + count))
+        });
+        model.spec.values = values;
+        model.options.val_ext = exts;
+    }
+    let old: Vec<(AxisField, AxisFieldExt)> = model
+        .spec
+        .rows
+        .iter()
+        .cloned()
+        .zip(model.options.row_ext.iter().cloned())
+        .chain(model.spec.cols.iter().cloned().zip(model.options.col_ext.iter().cloned()))
+        .collect();
+    let mut used = vec![false; old.len()];
+    for (key, is_row) in [("row_columns", true), ("col_columns", false)] {
+        let Some(items) = given(key) else {
+            continue;
+        };
+        let (mut fields, mut exts) = parse_axis_columns(items, key, source)?;
+        for i in 0..fields.len() {
+            let grouped = names_key(items, i, &["group_by"]);
+            let Some(j) = old.iter().enumerate().position(|(j, (o, _))| {
+                !used[j] && o.col == fields[i].col && (!grouped || *o == fields[i])
+            }) else {
+                continue;
+            };
+            used[j] = true;
+            fields[i] = old[j].0.clone();
+            let sort = exts[i].sort;
+            exts[i] = old[j].1.clone();
+            if names_key(items, i, &["sort"]) {
+                exts[i].sort = sort;
+            }
+        }
+        let (spec, ext, collapsed) = if is_row {
+            (&mut model.spec.rows, &mut model.options.row_ext, &mut model.options.collapsed_rows)
+        } else {
+            (&mut model.spec.cols, &mut model.options.col_ext, &mut model.options.collapsed_cols)
+        };
+        if *spec != fields {
+            // Collapsed paths are positions in the previous field order.
+            collapsed.clear();
+        }
+        *spec = fields;
+        *ext = exts;
+    }
+    if let Some(items) = given("filter_columns") {
+        let mut filters = parse_filter_columns(wb, sheet, items, source)?;
+        for (i, filter) in filters.iter_mut().enumerate() {
+            if !names_key(items, i, &["keep"])
+                && let Some(prior) = model.spec.filters.iter().find(|f| f.col == filter.col)
+            {
+                filter.keep = prior.keep.clone();
+            }
+        }
+        model.spec.filters = filters;
+    }
+    Ok(())
+}
+
+/// Refuse field lists the report or its file cannot hold: one field with the same grouping
+/// twice, a report filter that is also a row or column, and a sort by a value that is not there.
+fn check_pivot_fields(
+    spec: &PivotSpec2,
+    options: &PivotTableOptions,
+    header: impl Fn(u32) -> String,
+) -> Result<(), String> {
+    let axes: Vec<&AxisField> = spec.rows.iter().chain(&spec.cols).collect();
+    for (i, field) in axes.iter().enumerate() {
+        if axes[..i].contains(field) {
+            return Err(format!("字段「{}」在行、列区域中重复", header(field.col)));
+        }
+    }
+    for (i, filter) in spec.filters.iter().enumerate() {
+        if spec.filters[..i].iter().any(|f| f.col == filter.col)
+            || axes.iter().any(|f| f.col == filter.col)
+        {
+            return Err(format!(
+                "字段「{}」不能重复用作筛选，或同时用作筛选和行、列",
+                header(filter.col)
+            ));
+        }
+    }
+    let count = spec.values.len() + options.calc_fields.len();
+    for ext in options.row_ext.iter().chain(&options.col_ext) {
+        if let FieldSortMode::ValueAsc(i) | FieldSortMode::ValueDesc(i) = ext.sort
+            && i >= count
+        {
+            return Err(format!("sort_value_index {i} 超出值字段数量（共 {count} 个，从 0 开始）"));
+        }
+    }
+    Ok(())
+}
+
+/// Columns filtered before an update and no longer filtered after it.
+fn dropped_filters(old: &PivotTableModel, new: &PivotTableModel) -> Vec<u32> {
+    let filtered = |model: &PivotTableModel| -> Vec<u32> {
+        let axis = |fields: &[AxisField], exts: &[AxisFieldExt]| -> Vec<u32> {
+            fields.iter().zip(exts).filter(|(_, e)| e.is_filtered()).map(|(f, _)| f.col).collect()
+        };
+        let mut cols = axis(&model.spec.rows, &model.options.row_ext);
+        cols.extend(axis(&model.spec.cols, &model.options.col_ext));
+        cols.extend(model.spec.filters.iter().filter(|f| !f.keep.is_empty()).map(|f| f.col));
+        cols
+    };
+    let kept = filtered(new);
+    let mut out: Vec<u32> = filtered(old).into_iter().filter(|col| !kept.contains(col)).collect();
+    out.sort_unstable();
+    out.dedup();
+    out
 }
 
 fn apply_pivot_options(
@@ -1691,7 +1959,7 @@ fn pivot_plan(
         };
 
         let filters = if let Some(fc) = args.get("filter_columns").filter(|v| !v.is_null()) {
-            parse_filter_columns(fc, rect)?
+            parse_filter_columns(wb, sh, fc, rect)?
         } else {
             Vec::new()
         };
@@ -1800,6 +2068,9 @@ fn pivot_plan(
         );
         model.options = opts;
         model.ensure_ext_synced();
+        check_pivot_fields(&model.spec, &model.options, |col| {
+            sheetcore::style::format_cell_display(sh, &wb.styles, wb.date_system, rect.0, col)
+        })?;
         let computed = sheetcore::formula::with_date_system(wb.date_system, || {
             compute_table_with_styles(sh, &wb.styles, &model)
         });
@@ -1946,6 +2217,9 @@ fn pivot_plan(
             parse_relative_col_val(col_arg, "column", src_rect)?
         };
         let timeline = opt_bool(args, "timeline")?.unwrap_or(false);
+        if timeline && !crate::pivot_ui::source_col_is_dates(wb, source_sheet, src_rect, col) {
+            return Err("日程表只能用于每一项都是日期的字段".into());
+        }
         if current
             .options
             .slicers
@@ -2095,6 +2369,7 @@ fn pivot_plan(
         .ok_or("透视表数据源已不存在")?;
     let source = wb.sheet(source_idx);
     let mut model = current.clone();
+    let mut dropped = String::new();
     let (r1, c1, r2, c2) = model.spec.source;
     if r1 > r2 || c1 > c2 || r2 >= MAX_ROWS || c2 >= MAX_COLS
         || model.anchor.0 >= MAX_ROWS || model.anchor.1 >= MAX_COLS
@@ -2103,26 +2378,12 @@ fn pivot_plan(
     }
     model.ensure_ext_synced();
     model.spec.source = crate::pivot_ui::resolved_pivot_source(wb, source_idx, &model)?;
+    let header_row = model.spec.source.0;
+    let header_of = |col: u32| {
+        sheetcore::style::format_cell_display(source, &wb.styles, wb.date_system, header_row, col)
+    };
     if op == "update" {
-        let src_rect = model.spec.source;
-        if let Some(rc) = args.get("row_columns").filter(|v| !v.is_null()) {
-            let (rows, row_ext) = parse_axis_columns(rc, "row_columns", src_rect)?;
-            model.spec.rows = rows;
-            model.options.row_ext = row_ext;
-        }
-        if let Some(cc) = args.get("col_columns").filter(|v| !v.is_null()) {
-            let (cols, col_ext) = parse_axis_columns(cc, "col_columns", src_rect)?;
-            model.spec.cols = cols;
-            model.options.col_ext = col_ext;
-        }
-        if let Some(fc) = args.get("filter_columns").filter(|v| !v.is_null()) {
-            model.spec.filters = parse_filter_columns(fc, src_rect)?;
-        }
-        if let Some(vs) = args.get("values").filter(|v| !v.is_null()) {
-            let (values, val_ext) = parse_value_fields(vs, src_rect)?;
-            model.spec.values = values;
-            model.options.val_ext = val_ext;
-        }
+        update_pivot_fields(wb, source, &mut model, args)?;
         if args.get("name").is_some_and(|v| !v.is_null()) {
             model.name = validate_pivot_name(wb, text(args, "name")?, Some(current.id))?;
         }
@@ -2134,11 +2395,24 @@ fn pivot_plan(
         {
             return Err("透视表至少需要保留一个行字段、列字段或值字段".into());
         }
+        if ["row_columns", "col_columns", "filter_columns", "values"]
+            .iter()
+            .any(|key| args.get(*key).is_some_and(|v| !v.is_null()))
+        {
+            check_pivot_fields(&model.spec, &model.options, header_of)?;
+        }
         if model.spec == current.spec
             && model.options == current.options
             && model.name == current.name
         {
             return Err("透视表配置与请求相同".into());
+        }
+        let lost: Vec<_> = dropped_filters(current, &model)
+            .into_iter()
+            .map(|col| format!("「{}」", header_of(col)))
+            .collect();
+        if !lost.is_empty() {
+            dropped = format!("。移除筛选 {}", lost.join("、"));
         }
     }
     let computed = sheetcore::formula::with_date_system(wb.date_system, || {
@@ -2185,7 +2459,7 @@ fn pivot_plan(
     Ok(ObjectPlan {
         before,
         after: format!(
-            "从 {}!{} {verb}至 {}。结果预览 {preview_sample}{}",
+            "从 {}!{} {verb}至 {}{dropped}。结果预览 {preview_sample}{}",
             source.name,
             describe(src_rect),
             describe(new_rect),
