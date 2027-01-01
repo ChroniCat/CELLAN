@@ -1605,6 +1605,10 @@ struct SheetApp {
 }
 
 impl structural_ops::StructuralOpsHost for SheetApp {
+    fn try_external_history(&mut self, redo: bool) -> Option<bool> {
+        self.apply_external_pivot_history(redo)
+    }
+
     fn flush_before_ordered_change(&mut self) -> bool {
         self.flush_before_ordered_change().is_ok()
     }
@@ -3773,16 +3777,6 @@ impl SheetApp {
         self.net.as_ref().is_some_and(|n| !n.hosting)
     }
 
-    // The legacy room protocol acknowledges cell clocks. Other workbook edits can
-    // coexist with a cell generation, including metadata handlers which don't bump it.
-    pub(crate) fn block_unsynced_guest_edit(&mut self, what: &str) -> bool {
-        if self.is_collab_guest() {
-            self.status = format!("协作访客暂不支持同步「{what}」，请由主持人操作，或先「断开协作」/「另存为」本地副本");
-            return true;
-        }
-        false
-    }
-
     fn sheet_layout_revs(sh: &sheetcore::model::Sheet) -> (u64, u64, u64, u64, u64) {
         collab_session::sheet_layout_revs(sh)
     }
@@ -3868,18 +3862,6 @@ impl SheetApp {
     pub(crate) fn confirm_export_path(path: &std::path::Path) -> anyhow::Result<Option<sheetcore::xlsx::SaveTarget>> { doc_io::save::confirm_export_path(path) }
     fn confirm_bound_export(target: sheetcore::xlsx::SaveTarget) -> Option<sheetcore::xlsx::SaveTarget> { doc_io::save::confirm_bound_export(target) }
     fn pick_save_path(wb: &Workbook, offer_text: bool) -> Result<Option<sheetcore::xlsx::SaveTarget>, String> { doc_io::save::pick_save_path(wb, offer_text) }
-    fn start_document_save(
-        wb: &mut Workbook,
-        tasks: &mut DocumentTasks,
-        diagnostic: Option<&sheetcore::xlsx::LoadDiag>,
-        force_dialog: bool,
-        other_paths: &[PathBuf],
-        host: Option<(String, u64, Option<(u64, usize)>)>,
-        generation: u64,
-        deps: Option<std::sync::Arc<sheetcore::formula::deps::Deps>>,
-    ) -> Result<String, String> {
-        doc_io::save::start_document_save(wb, tasks, diagnostic, force_dialog, other_paths, host, generation, deps)
-    }
     fn start_document_save_to(
         wb: &mut Workbook,
         tasks: &mut DocumentTasks,
@@ -4090,10 +4072,10 @@ impl SheetApp {
 
     /// 每帧定时增量备份调度与后台备份结果轮询。
     pub(crate) fn tick_backup_center(&mut self, ctx: &egui::Context) {
-        let is_live_collab_guest =
+        let shared_original =
             |doc_uid: u64, wb_path: Option<&PathBuf>, net: Option<&net::Net>, collab: &doc_session::DocCollabState| {
                 crate::collab_session::is_doc_delegated_collab_client(doc_uid, wb_path, net, collab)
-                    || (net.is_some_and(|n| !n.hosting && n.is_live())
+                    || (wb_path.is_none() && net.is_some_and(|n| !n.hosting && n.is_live())
                         && !collab.room_lost
                         && collab.joined_doc)
             };
@@ -4123,7 +4105,7 @@ impl SheetApp {
         if self.app.prefs.backup_enabled && self.workspace.has_open_workbook {
             let mut candidates = Vec::with_capacity(self.workspace.tabs.len().max(1));
             if !self.wb.lacks_local_open_password()
-                && !is_live_collab_guest(
+                && !shared_original(
                     self.doc_uid,
                     self.wb.path.as_ref(),
                     self.net.as_ref(),
@@ -4142,7 +4124,7 @@ impl SheetApp {
             for tab in &self.workspace.tabs {
                 if let TabSlot::Parked(doc) = tab
                     && !doc.core.wb.lacks_local_open_password()
-                    && !is_live_collab_guest(
+                    && !shared_original(
                         doc.core.doc_uid,
                         doc.core.wb.path.as_ref(),
                         doc.core.net.as_ref(),
@@ -6251,8 +6233,10 @@ impl SheetApp {
         }
     }
 
-    fn add_revision(&mut self, path: &std::path::Path, mut entry: sheetcore::revision::Entry) {
-        if !self.protected_workbook() {
+    fn add_revision(&mut self, mut entry: sheetcore::revision::Entry) {
+        // Invitation-only workbooks have no local audit file. Keep the same bounded
+        // in-session history without borrowing the other computer's path.
+        if let Some(path) = &self.wb.path && !self.protected_workbook() {
             let legacy = !entry.remote && debug_flags::is_set("SC_REV_REVERT");
             let live = entry.live.take(); // never send process-local pointers to the file queue
             self.app.revision_writer
@@ -6283,9 +6267,9 @@ impl SheetApp {
     ) {
         self.audit_note_remote_ops(ops);
         self.audit_note_remote_steps(ops, &befores);
-        let Some(path) = self.wb.path.clone() else {
+        if self.wb.path.is_none() && self.net.is_none() {
             return;
-        };
+        }
         let mut befores_iter = befores.into_iter();
         let mut current_group: Option<(u32, usize, sheetcore::revision::Entry, usize)> = None;
         for op in ops {
@@ -6302,7 +6286,7 @@ impl SheetApp {
                         if total > sheetcore::revision::MAX_CELLS {
                             entry.note = format!("共修改 {total} 个单元格");
                         }
-                        self.add_revision(&path, entry);
+                        self.add_revision(entry);
                     }
                 }
                 let who = self.peer_display_name(op.site);
@@ -6337,7 +6321,7 @@ impl SheetApp {
                 if total > sheetcore::revision::MAX_CELLS {
                     entry.note = format!("共修改 {total} 个单元格");
                 }
-                self.add_revision(&path, entry);
+                self.add_revision(entry);
             }
         }
     }
@@ -6353,9 +6337,9 @@ impl SheetApp {
             return;
         }
         self.audit_note_remote_step(site, label, sheet_idx, &note);
-        let Some(path) = self.wb.path.clone() else {
+        if self.wb.path.is_none() && self.net.is_none() {
             return;
-        };
+        }
         let Some(sheet) = self.wb.sheets.get(sheet_idx) else {
             return;
         };
@@ -6363,7 +6347,7 @@ impl SheetApp {
         let mut e = sheetcore::revision::Entry::new(&who, site, label, &sheet.name);
         e.remote = true;
         e.note = note;
-        self.add_revision(&path, e);
+        self.add_revision(e);
     }
 
     /// 把一次动作写进修订日志（本地动作）
@@ -6400,9 +6384,9 @@ impl SheetApp {
         deltas: &[sheetcore::undo::CellDelta],
         total: usize,
     ) {
-        let Some(path) = self.wb.path.clone() else {
-            return; // 没保存过的新文件还不知道日志放哪
-        };
+        if self.wb.path.is_none() && self.net.is_none() {
+            return;
+        }
         let sheet_idx = deltas.first().map(|d| d.sheet).unwrap_or(self.sheet_idx);
         let sheet = self.wb.sheet(sheet_idx).name.clone();
         let my_site = self.net.as_ref().map(|n| n.site).unwrap_or(0);
@@ -6444,7 +6428,7 @@ impl SheetApp {
             e.keep_exact(deltas.iter().map(|d| (d.before.clone(), d.after.clone())));
         }
         let key = e.local_key(self.doc_uid);
-        self.add_revision(&path, e);
+        self.add_revision(e);
         let top = self.undo.top_undo_id();
         self.doc.audit.audit_state.link_last_revision(top, self.doc.audit.rev.len(), key);
     }
@@ -7556,12 +7540,68 @@ impl SheetApp {
                         .and_then(|p| session_lock::read_cached_nonblocking(p, ctx))
                         .map(|i| i.host)
                 })
-                .or_else(|| {
-                    let a = self.dialogs.collab_chart_app.join_addr.trim();
-                    (!a.is_empty()).then(|| a.to_string())
-                })
         };
         (addr, net.share_secret.clone())
+    }
+
+    fn share_state(&self) -> Option<members_ui::ShareState> {
+        use members_ui::ShareState;
+        let net = self.net.as_ref()?;
+        let room = &self.doc.collab;
+        Some(if !net.hosting && room.room_lost && !room.in_snapshot {
+            if room.pending_host_start.is_some() {
+                ShareState::TakingOver
+            } else {
+                ShareState::Lost
+            }
+        } else if (net.hosting && net.is_live() && !room.room_lost)
+            || collab_session::is_live_collab_guest_session(Some(net), room)
+        {
+            ShareState::Live
+        } else {
+            ShareState::Connecting
+        })
+    }
+
+    fn can_take_over_room(&self) -> bool {
+        self.share_state() == Some(members_ui::ShareState::Lost)
+    }
+
+    fn share_panel_info(&self, ctx: &egui::Context) -> Option<backstage_ui::BackstageShareInfo> {
+        let net = self.net.as_ref()?;
+        let state = self.share_state()?;
+        let (addr, secret) = if state == members_ui::ShareState::Live {
+            self.active_share_addr_and_secret_with_ctx(Some(ctx))
+        } else {
+            (None, String::new())
+        };
+        let doc_name = self.net.as_ref().filter(|n| !n.hosting)
+            .and_then(|n| n.connected_doc_title())
+            .unwrap_or_else(|| self.tab_title(self.workspace.active_tab));
+        Some(backstage_ui::BackstageShareInfo {
+            state,
+            hosting: net.hosting,
+            peer_count: self.doc.collab.peers_list.len().max(1),
+            addr,
+            secret,
+            doc_name,
+        })
+    }
+
+    fn save_shared_original_from_panel(&mut self) {
+        if self.share_state() != Some(members_ui::ShareState::Live) {
+            self.set_status_warn(i18n::pick(
+                "协作连接尚未就绪，原文件未保存。",
+                "Not connected. The shared original was not saved.",
+            ));
+            return;
+        }
+        if self.net.as_ref().is_some_and(|n| n.hosting) {
+            // 与访客的面板按钮一致，跳过 Ctrl+S 提交当前输入的步骤。
+            doc_io::save::save_committed(self, false, None);
+        } else {
+            self.request_host_save();
+        }
     }
 
     /// 局域网实时协作中心：单文件一键局域网共享（不暴露同目录其他文件）、粘贴邀请码秒加、在线成员与锁定定位
@@ -7586,15 +7626,10 @@ impl SheetApp {
                 probe_path: &mut self.doc.collab.collab_ui_probe_path,
             },
         );
-        let (active_addr, share_secret) = self.active_share_addr_and_secret_with_ctx(Some(ctx));
-        let host_addr = active_addr.or_else(|| cached_lock_host.clone());
         let current_doc_name = self.tab_title(self.workspace.active_tab);
-        let remote_doc_name = self
-            .net
-            .as_ref()
-            .filter(|n| !n.hosting)
-            .and_then(|n| n.connected_doc_title())
-            .unwrap_or_else(|| current_doc_name.clone());
+        let (share_state, host_addr, share_secret, remote_doc_name) = self.share_panel_info(ctx)
+            .map(|s| (s.state, s.addr, s.secret, s.doc_name))
+            .unwrap_or_default();
         let join_err = self
             .dialogs
             .collab_chart_app
@@ -7666,6 +7701,7 @@ impl SheetApp {
             };
         let has_unsaved_local_edits = self.wb.dirty;
         let source = members_ui::MemberSource {
+            share_state,
             doc_uid: self.doc_uid,
             edits: self.doc_gen.wrapping_sub(self.doc.calc.silent_recalc_gen_bumps),
             instance: self.doc.instance_epoch,
@@ -7796,9 +7832,16 @@ impl SheetApp {
                 members_ui::MembersUiAction::LeaveSession => {
                     self.leave_session_when_saved();
                 }
-                members_ui::MembersUiAction::RequestHostSave => {
-                    self.request_host_save();
+                members_ui::MembersUiAction::PromoteHost => {
+                    if self.can_take_over_room() {
+                        self.promote_to_host();
+                    }
                 }
+                members_ui::MembersUiAction::SaveStandaloneCopy => {
+                    self.dialogs.collab_chart_app.members_open = false;
+                    doc_io::save::save_standalone_copy(self);
+                }
+                members_ui::MembersUiAction::RequestHostSave => self.save_shared_original_from_panel(),
                 members_ui::MembersUiAction::OpenFirewallPort => {
                     self.open_firewall_port();
                 }
@@ -7870,7 +7913,8 @@ impl SheetApp {
             .net
             .as_ref()
             .is_some_and(net::Net::supports_conditional_paste);
-        if in_collab && !can_sync_cf && self.block_unsynced_guest_edit("条件格式") {
+        if in_collab && !can_sync_cf {
+            self.set_status_warn("当前协作连接暂不支持同步条件格式，请更新协作端或另存为独立文件后再修改");
             return false;
         }
         let room_original = if in_collab && can_sync_cf {
@@ -7909,17 +7953,6 @@ impl SheetApp {
             Vec::new(),
         );
         self.invalidate_render_caches_with(crate::grid_render_cache::RenderCacheInvalidation::CF);
-        if in_collab && !can_sync_cf {
-            self.set_status_warn("当前协作会话版本较旧，暂不支持同步条件格式，本次修改仅保留在本机");
-            self.set_notice(NoticeBanner {
-                level: NoticeLevel::Warn,
-                title: "条件格式修改仅保留在本机".into(),
-                detail: "当前协作会话版本较旧（未协商条件粘贴协议），条件格式修改暂不会同步给已在线成员；请升级所有协作者版本。".into(),
-                actions: Vec::new(),
-                tag: Some("collab_cf_legacy_local_only"),
-                target_doc_uid: Some(self.doc_uid),
-            });
-        }
         true
     }
 
@@ -12388,6 +12421,11 @@ impl SheetApp {
     }
 
     pub(crate) fn request_start_host(&mut self, open_members: bool) {
+        // 首次取名期间，目录发现任务可能已经把此文档加入会话。
+        if self.net.is_some() {
+            self.dialogs.collab_chart_app.members_open = true;
+            return;
+        }
         if self.needs_display_name_onboarding() {
             self.open_name_onboarding(app_state::NameOnboardingAction::StartHost { open_members });
             return;
@@ -12458,10 +12496,7 @@ impl SheetApp {
     ) {
         match action {
             app_state::NameOnboardingAction::StartHost { open_members } => {
-                self.start_host();
-                if open_members {
-                    self.dialogs.collab_chart_app.members_open = true;
-                }
+                self.request_start_host(open_members);
             }
             app_state::NameOnboardingAction::JoinShared => {
                 self.join_shared();
@@ -14383,18 +14418,7 @@ impl SheetApp {
             Vec::new()
         };
         let share = if page == 5 {
-            self.net.as_ref().map(|net| {
-                let hosting = net.hosting;
-                let (addr, secret) = self.active_share_addr_and_secret_with_ctx(Some(ctx));
-                let doc_name = self.tab_title(self.workspace.active_tab);
-                backstage_ui::BackstageShareInfo {
-                    hosting,
-                    peer_count: self.doc.collab.peers_list.len().max(1),
-                    addr,
-                    secret,
-                    doc_name,
-                }
-            })
+            self.share_panel_info(ctx)
         } else {
             None
         };
@@ -14458,6 +14482,10 @@ impl SheetApp {
                         self.open_version_history_sidebar(ctx, &path);
                     }
                 }
+                backstage_ui::BackstageAction::OpenEditHistory => {
+                    self.open_audit_panel();
+                    close = true;
+                }
                 backstage_ui::BackstageAction::OpenRecovery => {
                     self.open_backup_center(Some(backup_center::types::BackupCenterTab::CrashRecovery));
                     close = true;
@@ -14518,11 +14546,21 @@ impl SheetApp {
                     self.dialogs.page_setup.preview_page = 0;
                     self.dialogs.page_setup.print_preview = true;
                 }
-                backstage_ui::BackstageAction::StartHost => {
-                    self.request_start_host(true);
-                }
                 backstage_ui::BackstageAction::OpenMembers => {
                     self.dialogs.collab_chart_app.members_open = true;
+                }
+                backstage_ui::BackstageAction::SaveSharedOriginal => self.save_shared_original_from_panel(),
+                backstage_ui::BackstageAction::PromoteHost => {
+                    if self.can_take_over_room() {
+                        self.promote_to_host();
+                    }
+                    self.dialogs.collab_chart_app.members_open = true;
+                }
+                backstage_ui::BackstageAction::ConfirmStop => {
+                    if let Some(net) = self.net.as_ref().filter(|n| n.hosting) {
+                        members_ui::confirm_stop_in_panel(ctx, self.doc_uid, net.handle_id());
+                        self.dialogs.collab_chart_app.members_open = true;
+                    }
                 }
                 backstage_ui::BackstageAction::OpenNewWindow => {
                     match collab_session::spawn_new_window() {
@@ -14539,7 +14577,11 @@ impl SheetApp {
                     }
                     .into();
                 }
-                backstage_ui::BackstageAction::LeaveSession => self.leave_session_when_saved(),
+                backstage_ui::BackstageAction::LeaveSession => {
+                    if self.net.as_ref().is_some_and(|n| !n.hosting) {
+                        self.leave_session_when_saved();
+                    }
+                }
                 backstage_ui::BackstageAction::OpenFirewall => self.open_firewall_port(),
                 backstage_ui::BackstageAction::CloseCurrentTab => {
                     let idx = self.workspace.active_tab;
@@ -14704,6 +14746,7 @@ impl SheetApp {
             return;
         }
         let before_calc = self.wb.capture_calc_settings();
+        let before_autosave = self.app.autosave;
         let actions = {
             let mut octx = backstage_ui::OptionsCtx {
                 open: &mut self.dialogs.collab_chart_app.options_dlg_open,
@@ -14722,6 +14765,9 @@ impl SheetApp {
             };
             backstage_ui::show_options_dialog(ctx, &mut octx)
         };
+        if before_autosave != self.app.autosave {
+            frame_pipeline::sync_autosave_defaults(&self.workspace, self.net.as_ref(), &self.tasks, self.app.autosave);
+        }
         for act in actions {
             match act {
                 backstage_ui::OptionsAction::SavePrefs => {
@@ -19027,7 +19073,7 @@ impl frame_pipeline::FramePipelineHost for SheetApp {
         self.show_my_templates(ctx);
         self.advance_save_and_exit(ctx);
         mandatory_update::expire_unconfirmed_saves(
-            self.doc_uid, &mut self.doc.collab, &mut self.workspace.tabs, &mut self.status,
+            self.doc_uid, &mut self.doc.collab, &mut self.doc.load, &mut self.workspace.tabs, &mut self.status,
         );
         ctx.request_repaint_after(std::time::Duration::from_millis(250));
 
@@ -22087,6 +22133,9 @@ impl doc_io::DocIoHost for SheetApp {
     }
     fn shared_source_requires_host(&self) -> bool { SheetApp::shared_source_requires_host(self) }
     fn guest_send_audit_attest_before_save(&mut self) { SheetApp::guest_send_audit_attest_before_save(self); }
+    fn save_parked_room_original(&mut self, idx: usize) -> bool {
+        self.with_parked_doc_shielded(idx, |app| doc_io::save::request_host_save(app)).unwrap_or(false)
+    }
     fn leave_session_at(&mut self, source: Option<&std::path::Path>) { SheetApp::leave_session_at(self, source); }
     fn detach_session_for_navigation(&mut self) { SheetApp::detach_session_for_navigation(self); }
     fn release_lock(&mut self) { SheetApp::release_lock(self); }

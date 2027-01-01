@@ -418,8 +418,8 @@ fn invited_guest_is_asked_to_protect_the_local_copy_of_a_protected_workbook() {
     assert!(guest.dialogs.security.enc_dlg.is_none() && guest.tasks.saving.is_none());
     assert!(!copy.exists() && guest.wb.encryption.is_none());
 
-    // 明确选择不加密。
-    guest.save(true);
+    // 显式导出副本不切换原工作簿。
+    doc_io::save::save_standalone_copy(&mut *guest);
     let mut draw = |ctx: &egui::Context| doc_io::dialogs::encrypt_dialog_ui(&mut *guest, ctx);
     click(&ctx, "不加密", &mut draw);
     until(&mut guest, |g| {
@@ -428,7 +428,8 @@ fn invited_guest_is_asked_to_protect_the_local_copy_of_a_protected_workbook() {
     });
     assert!(copy.exists() && !crypto::needs_password(&copy), "{}", guest.status);
 
-    // 设了密码：副本加密，协作不断开，之后保存也不再问。
+    assert!(guest.net.is_some() && guest.wb.path.is_none());
+    // 另存为：副本加密，切到独立文件，之后保存也不再问。
     let locked = env.path("加密副本.xlsx");
     env.sc("SC_SAVE_AS", locked.to_str().unwrap());
     guest.save(true);
@@ -437,7 +438,7 @@ fn invited_guest_is_asked_to_protect_the_local_copy_of_a_protected_workbook() {
         g.poll_save();
         g.tasks.saving.is_none()
     });
-    assert!(guest.net.is_some(), "给副本设密码不该断开协作");
+    assert!(guest.net.is_none() && guest.wb.path.as_ref() == Some(&locked));
     assert!(crypto::needs_password(&locked), "{}", guest.status);
     let back = xlsx::load_with_password(&locked, "副本密码").unwrap();
     assert_eq!(back.sheet(0).value(1, 0).display(), "主持.xlsx");

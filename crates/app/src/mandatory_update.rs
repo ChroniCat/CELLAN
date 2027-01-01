@@ -279,24 +279,29 @@ impl UpdateUiState {
 pub(crate) fn expire_unconfirmed_saves(
     active_uid: u64,
     active: &mut crate::doc_session::DocCollabState,
+    active_load: &mut crate::doc_session::DocLoadState,
     tabs: &mut [crate::TabSlot],
     status: &mut String,
 ) {
     for tab in tabs {
-        let (uid, collab) = match tab {
-            crate::TabSlot::Active => (active_uid, &mut *active),
-            crate::TabSlot::Parked(d) => (d.core.doc_uid, &mut d.state.collab),
+        let (uid, collab, load) = match tab {
+            crate::TabSlot::Active => (active_uid, &mut *active, &mut *active_load),
+            crate::TabSlot::Parked(d) => (d.core.doc_uid, &mut d.state.collab, &mut d.state.load),
         };
         if collab
             .delegated_save_pending
             .is_some_and(|(owner, t)| owner == uid && t.elapsed() >= Duration::from_secs(8))
         {
             collab.delegated_save_pending = None;
-            *status = tr(
-                "主持人尚未确认保存。请重试或另存为副本。",
-                "The host did not confirm the save. Retry or save a copy.",
+            let detail = tr(
+                "尚未收到共享原件的保存回执。请重试或另存为副本。",
+                "No save confirmation for the shared original yet. Retry or save a copy.",
             )
-            .into();
+            .to_string();
+            load.push_notice(crate::doc_io::save::unconfirmed_original_notice(uid, detail.clone()));
+            if uid == active_uid {
+                *status = detail;
+            }
         }
     }
 }

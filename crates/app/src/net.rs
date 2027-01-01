@@ -21,6 +21,8 @@ mod net_seeder;
 mod net_cursor;
 #[path = "net_snapshot_cache.rs"]
 mod net_snapshot_cache;
+mod room_autosave;
+use room_autosave::RoomAutosave;
 pub(crate) use cell_shift::{
     ATOMIC_XLINKS_NEEDS_UPGRADE, AXIS_INVERSE_NEEDS_UPGRADE, NATIVE_SHIFT_NEEDS_UPGRADE,
     BAND_DELETE_NEEDS_UPGRADE, CELL_FLOAT_NEEDS_UPGRADE, MOVED_RULES_NEED_UPGRADE, PIVOT_DYNAMIC_NEEDS_UPGRADE, PASTE_ARRAYS_LINKS_NEEDS_UPGRADE, ROOM_EDIT_RACED, cell_shift_ops,
@@ -290,6 +292,8 @@ pub enum NetEvent {
     LockRelease { site: u32, sheet: usize, row: u32, col: u32 },
     /// 协作者请求宿主将权威状态写回原文件
     SaveRequested { site: u32, name: String },
+    /// 仅应用主持人确认的原件开关，切勿在处理事件时再发请求。
+    RoomAutosave(bool),
     /// 宿主拒绝协作者的远程保存请求（如宿主尚未保存过文件或写盘失败）
     SaveRejected { reason: String },
     /// 宿主已完成原文件保存，通知在线成员清除脏状态
@@ -2065,6 +2069,7 @@ fn is_bulk_write_inbound_msg(msg: &Msg) -> bool {
             | Msg::CellShiftRequest { .. }
             | Msg::RoomTxRequest { .. }
             | Msg::PivotSyncRequest { .. }
+            | Msg::RoomAutosaveReq { .. }
     )
 }
 
@@ -2305,6 +2310,7 @@ const DEPARTED_PEER_AUTH_TTL: Duration = Duration::from_secs(3600);
 
 struct RoomRoster {
     host_site: u32,
+    room_autosave: RoomAutosave,
     next_conn_id: u64,
     peers: HashMap<u32, (u64, LiveSender, Weak<TcpStream>)>,
     senders_snapshot: Arc<[(u32, LiveSender)]>,
@@ -2348,6 +2354,7 @@ impl RoomRoster {
         names.insert(host_site, (Arc::<str>::from(canonical), (host_site % 7) as u8));
         Self {
             host_site,
+            room_autosave: RoomAutosave::default(),
             next_conn_id: 0,
             peers: HashMap::new(),
             senders_snapshot: Arc::from([]),
@@ -2519,6 +2526,7 @@ impl RoomRoster {
         if self.connecting.get(&site).is_some_and(|(id, _)| *id == conn_id) {
             self.connecting.remove(&site);
             self.peers.insert(site, (conn_id, tx, Arc::downgrade(stream)));
+            self.room_autosave.mark_shared();
             self.refresh_senders_snapshot();
         }
         self.peers
@@ -2934,6 +2942,14 @@ impl EvtTx {
     /// Accepted writes the host's workbook has not taken in yet.
     fn has_pending_writes(&self) -> bool {
         self.pending_host_writes.as_ref().is_some_and(|n| n.load(Ordering::Acquire) != 0)
+    }
+
+    /// Bridge a validation/commit round trip. Once the commit event is queued,
+    /// its own write unit keeps the snapshot barrier up until the UI applies it.
+    fn hold_pending_host_write(&self) -> Option<ApplyingHostWrite> {
+        let pending = self.pending_host_writes.as_ref()?;
+        pending.fetch_add(1, Ordering::Release);
+        Some(ApplyingHostWrite { pending: pending.clone(), units: 1 })
     }
 
     /// Only reader threads wait. A window close can still be cancelled, so leave the message
@@ -5447,6 +5463,7 @@ impl GuestTakeover {
 
 pub struct Net {
     pub site: u32,
+    room_autosave: RoomAutosave,
     structure_seen: Mutex<StructureProgress>,
     guest_display_name: Option<Arc<Mutex<String>>>,
     shift_seq: AtomicU64,
@@ -11780,11 +11797,6 @@ impl Net {
         }
     }
 
-    /// Host: put a save request behind the edits still waiting for the UI.
-    pub(crate) fn requeue_save_request(&self, site: u32, name: String) {
-        let _ = self.evt_tx.send(NetEvent::SaveRequested { site, name });
-    }
-
     /// The watermark a save has to reach to cover every edit this member made so far.
     pub(crate) fn needed_save_watermark(&self) -> u64 {
         self.min_saved_watermark.load(Ordering::Acquire)
@@ -11795,18 +11807,17 @@ impl Net {
     }
 
     /// 客户端请求宿主代为将权威合并状态写入共享原文件
-    pub fn request_save(&self) {
-        if self.hosting {
-            return;
+    pub fn request_save(&self) -> bool {
+        if self.hosting || !self.is_live() {
+            return false;
         }
         {
             let _room = lock_unpoison(&self.connected_room_id);
             self.requested_watermark.store(self.needed_save_watermark(), Ordering::Release);
         }
         let msg = Msg::SaveReq { site: self.site };
-        if let Ok(s) = serde_json::to_string(&msg) {
-            let _ = self.cmd.send(Cmd::Broadcast(s));
-        }
+        serde_json::to_string(&msg)
+            .is_ok_and(|s| self.cmd.send(Cmd::Broadcast(s)).is_ok())
     }
 
     /// Gen 6 访客请求宿主开启编辑审计（`strict == false`）或升级严格防篡改模式（`strict == true`）。
@@ -12061,12 +12072,7 @@ impl Net {
 
     #[cfg(test)]
     pub(crate) fn hold_pending_host_write_for_test(&self) -> Option<ApplyingHostWrite> {
-        let pending = self.evt_tx.pending_host_writes.as_ref()?;
-        pending.fetch_add(1, Ordering::Release);
-        Some(ApplyingHostWrite {
-            pending: pending.clone(),
-            units: 1,
-        })
+        self.evt_tx.hold_pending_host_write()
     }
 
     pub(crate) fn has_unconfirmed_guest_edits(&self) -> bool {
@@ -14845,6 +14851,7 @@ fn host_initialized(
     let listener_closed = new_stop_signal();
 
     let roster = Arc::new(Mutex::new(RoomRoster::new(site, name)));
+    let room_autosave = lock_unpoison(&roster).room_autosave.clone();
     let roster_for_self = roster.clone();
     let room_order = Arc::new(Mutex::new(()));
     let sheet_names: Arc<Mutex<Vec<String>>> = Default::default();
@@ -16165,12 +16172,13 @@ fn host_initialized(
                                         .collect();
                                 let active_cursors: Vec<Cursor> =
                                     lock_unpoison(&cursors).values().cloned().collect();
-                                let other_peers = lock_unpoison(&roster).finish_admit(
-                                    site,
-                                    hello_conn_id,
-                                    live_tx,
-                                    &stream,
-                                );
+                                // Register the live sender and sample the setting together. Changes
+                                // after this point queue behind the introduction, even on delta resume.
+                                let (other_peers, initial_autosave) = {
+                                    let mut r = lock_unpoison(&roster);
+                                    let peers = r.finish_admit(site, hello_conn_id, live_tx, &stream);
+                                    (peers, r.room_autosave.value().filter(|_| caps.supports_room_autosave()))
+                                };
                                 drop(order);
                                 preauth_slot.take();
 
@@ -16739,6 +16747,12 @@ fn host_initialized(
                                         .is_ok()
                                     };
                                     if !end_ok {
+                                        break;
+                                    }
+                                }
+                                if let Some(enabled) = initial_autosave {
+                                    let line = serde_json::to_string(&Msg::RoomAutosave { enabled }).unwrap();
+                                    if tx.send(IntroFrame::Line(line)).is_err() {
                                         break;
                                     }
                                 }
@@ -18274,6 +18288,18 @@ fn host_initialized(
                                     });
                                 }
                             }
+                            Msg::RoomAutosaveReq { site, enabled } => {
+                                if hello_site != Some(site) {
+                                    continue;
+                                }
+                                let Some(_order) = evt_tx.host_commit_order(&room_order) else { break };
+                                let changed = lock_unpoison(&roster).request_room_autosave(
+                                    site, hello_conn_id, enabled, &host_dispatch,
+                                );
+                                if changed {
+                                    let _ = evt_tx.send(NetEvent::RoomAutosave(enabled));
+                                }
+                            }
                             Msg::SaveReq { site } => {
                                 let Some(conn_site) = hello_site else { break };
                                 if site != conn_site {
@@ -18856,6 +18882,7 @@ fn host_initialized(
 
     let net = Net {
         site,
+        room_autosave,
         cmd: cmd_tx,
         guest_display_name: None,
         host_dispatch: Some(host_dispatch_for_self),
@@ -19691,6 +19718,8 @@ fn join_session_with_preauth_timeout(
     let evt_tx_clone = evt_tx.clone();
     let alive = Arc::new(AtomicBool::new(true));
     let connected_flag = Arc::new(AtomicBool::new(false));
+    let room_autosave = RoomAutosave::default();
+    let room_autosave_reader = room_autosave.clone();
     let stop_signal = new_stop_signal();
     let connected_for_net = connected_flag.clone();
     let structural_ack = Arc::new(AtomicBool::new(false));
@@ -20315,6 +20344,7 @@ fn join_session_with_preauth_timeout(
                 let mut denied = false;
                 let mut host_closing: Option<(u32, String)> = None;
                 let mut got_welcome = false;
+                let mut accepts_room_autosave = false;
                 let mut negotiated_binary_v3 = false;
                 let mut axis_spans = false;
                 let mut in_initial_snapshot = false;
@@ -20749,6 +20779,8 @@ fn join_session_with_preauth_timeout(
                             }
                             let use_compact = caps.uses_compact_v3();
                             host_compact_flag.store(use_compact, Ordering::Release);
+                            accepts_room_autosave = caps.supports_room_autosave();
+                            room_autosave_reader.clear();
                             let new_conn_gen = reader_generation.fetch_add(1, Ordering::AcqRel) + 1;
                             lock_unpoison(&guest_media_reassembler_reader)
                                 .reset_for_connection(new_conn_gen);
@@ -21441,6 +21473,12 @@ fn join_session_with_preauth_timeout(
                         Msg::LockRelease { site, sheet, row, col } => {
                             let _ = evt_tx.send(NetEvent::LockRelease { site, sheet, row, col });
                         }
+                        Msg::RoomAutosave { enabled } => {
+                            if accepts_room_autosave && !in_initial_snapshot {
+                                room_autosave_reader.set(enabled);
+                                let _ = evt_tx.send(NetEvent::RoomAutosave(enabled));
+                            }
+                        }
                         Msg::Saved { clock, watermark_seq, biff8, ooxml_charts, ooxml_revision, .. } => {
                             let _ = evt_tx.send(NetEvent::Saved {
                                 acked_op_ts: acked_op_ts_for_reader.load(Ordering::Acquire),
@@ -21929,6 +21967,7 @@ fn join_session_with_preauth_timeout(
 
     Ok(Net {
         site,
+        room_autosave,
         cmd: cmd_tx,
         guest_display_name: Some(guest_display_name),
         host_dispatch: None,

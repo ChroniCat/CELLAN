@@ -1521,6 +1521,7 @@ fn load_rust_inner_opts<'a>(
         pivot_calc_fields: Vec::new(),
         pivots: Vec::new(),
         external_pivots: Vec::new(),
+        retired_external_pivots: Vec::new(),
         pivots_removed_parts: Vec::new(),
         calc_manual: crate::patch::calc_manual_xml(&workbook_xml),
         precision_as_displayed: crate::patch::precision_as_displayed_xml(&workbook_xml),
@@ -3631,6 +3632,9 @@ impl SaveReceipt {
                         true
                     }
                 });
+                // A saved deletion stripped the actual source definition. A later
+                // peer's stale removal list must never make it restorable again.
+                wb.retired_external_pivots.retain(|(p, _)| !pending.contains_key(p.part.as_str()));
             }
             let any_live_rebuild = wb.pivots.iter().any(|p| {
                 let source_exists = wb.sheets.iter().any(|s| {
@@ -8582,6 +8586,7 @@ fn try_load_ooxml_from_memory(
         pivot_calc_fields: Vec::new(),
         pivots: Vec::new(),
         external_pivots: Vec::new(),
+        retired_external_pivots: Vec::new(),
         pivots_removed_parts: Vec::new(),
         calc_manual: crate::patch::calc_manual_xml(&workbook_xml),
         precision_as_displayed: crate::patch::precision_as_displayed_xml(&workbook_xml),

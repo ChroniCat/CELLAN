@@ -154,7 +154,7 @@ fn autosave(
 ) {
     let h = peers.iter().position(|p| host(p)).unwrap();
     assert!(peers[h].wb.dirty);
-    peers[h].app.autosave = true;
+    assert!(peers[h].net.as_ref().unwrap().set_room_autosave(true));
     let mut started = false;
     wait(peers, ctx, "autosave", |ps| {
         ps[h].tick_autosave(None);
@@ -162,7 +162,7 @@ fn autosave(
         assert!(ps.iter().all(|p| host(p) || p.tasks.saving.is_none()));
         started && ps.iter().all(|p| !p.wb.dirty && p.tasks.saving.is_none())
     });
-    peers[h].app.autosave = false;
+    assert!(peers[h].net.as_ref().unwrap().set_room_autosave(false));
     drain_backups(peers, ctx);
     let disk = sheetcore::xlsx::load(path).unwrap();
     assert_eq!(disk.sheet(0).freeze, Some((2, 1)));
@@ -363,7 +363,7 @@ fn host_save_during_guest_edit_advances_only_after_covering_receipt() {
 
     // Hold the guest's UI queue until it has made a newer edit. The first
     // receipt may link two disk versions, but cannot acknowledge this edit.
-    peers[0].app.autosave = true;
+    assert!(peers[0].net.as_ref().unwrap().set_room_autosave(true));
     wait(&mut peers[..1], &ctx, "first_save", |ps| {
         ps[0].tick_autosave(None);
         !ps[0].wb.dirty && ps[0].tasks.saving.is_none()
@@ -428,9 +428,8 @@ fn successor_autosaves_a_replicated_edit_without_any_further_input() {
     });
 
     // Nobody types from here on. Only the successor's own timer may write the file.
-    for p in peers.iter_mut() {
-        p.app.autosave = true;
-    }
+    let successor = peers.iter().find(|p| host(p)).unwrap();
+    assert!(successor.net.as_ref().unwrap().set_room_autosave(true));
     let mut started = false;
     wait(&mut peers, &ctx, "idle_autosave", |ps| {
         for p in ps.iter_mut() {

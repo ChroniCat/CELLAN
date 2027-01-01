@@ -25,6 +25,7 @@ fn m5p2d_1157_copy_invite_dispatches_once_in_both_languages() {
             recent_entries: vec![],
             my_templates: vec![],
             share: Some(BackstageShareInfo {
+                state: crate::members_ui::ShareState::Live,
                 hosting: true,
                 peer_count: 1,
                 addr: Some("demo.invalid:8888".into()),

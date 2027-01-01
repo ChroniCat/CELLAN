@@ -340,6 +340,7 @@ enum FileMenuAction {
     PruneRecent,
     Save,
     SaveAs,
+    SaveCopy,
     BackupCenter,
     BackupNow,
     PrintPreview,
@@ -3731,7 +3732,7 @@ impl SheetApp {
         let mut sub_anchor_y = pos.y + 42.0;
 
         let has_resign = self.wb.document_signature_source.is_some();
-        let item_count = if has_resign { 23usize } else { 22usize };
+        let item_count = if has_resign { 24usize } else { 23usize };
         let (k_down, k_up, k_right, k_left, k_enter) = ctx.input_mut(|i| {
             (
                 i.consume_key(egui::Modifiers::NONE, Key::ArrowDown),
@@ -3881,6 +3882,13 @@ impl SheetApp {
                         }
                         let r_sa = row(ui, Icon::SaveAs, crate::i18n::pick("另存为…", "Save As…"), "F12", false, false);
                         emit(&r_sa, cur_i, FileMenuAction::SaveAs);
+                        cur_i += 1;
+                        let copy = row(ui, Icon::SaveAs, crate::i18n::pick("保存副本…", "Save a Copy…"), "", false, false)
+                            .on_hover_text(crate::i18n::pick(
+                                "导出当前内容，继续编辑原工作簿。",
+                                "Export the current contents and keep editing the original workbook.",
+                            ));
+                        emit(&copy, cur_i, FileMenuAction::SaveCopy);
                         cur_i += 1;
                         let orphan_cnt = self.app.recovery_orphans.len();
                         let bc_lbl = if orphan_cnt > 0 {
@@ -4160,6 +4168,7 @@ impl SheetApp {
                 }
                 FileMenuAction::Save => self.save(false),
                 FileMenuAction::SaveAs => self.save(true),
+                FileMenuAction::SaveCopy => crate::doc_io::save::save_standalone_copy(self),
                 FileMenuAction::BackupCenter => self.open_backup_center(None),
                 FileMenuAction::BackupNow => self.trigger_manual_backup_now(String::new()),
                 FileMenuAction::PrintPreview => {
@@ -4176,9 +4185,6 @@ impl SheetApp {
                     self.open_protect_sheet_dialog();
                 }
                 FileMenuAction::Share => {
-                    if self.net.is_none() {
-                        self.start_host();
-                    }
                     self.dialogs.collab_chart_app.members_open = true;
                 }
                 FileMenuAction::BackstageInfo => {
@@ -5903,9 +5909,6 @@ impl SheetApp {
                 if let Some(uid) = target_uid
                     && self.activate_tab_for_menu(uid)
                 {
-                    if self.net.is_none() {
-                        self.start_host();
-                    }
                     self.dialogs.collab_chart_app.members_open = true;
                 }
             }

@@ -1,4 +1,5 @@
-# Domain data-integrity manifest: core-sync-tx.txt (145 required regressions)
+# Domain data-integrity manifest: core-sync-tx.txt (146 required regressions)
+core-lib sync::tests::room_autosave_requires_explicit_negotiation_and_host_confirmation
 core-lib sync::delta::tests::delta_page_swap_preserves_lww_deletions_and_overlay
 core-lib sync::delta::tests::delta_stale_base_and_spill_overlay_preserve_local_state
 core-lib sync::delta::tests::delta_new_rich_projection_uses_normal_setter

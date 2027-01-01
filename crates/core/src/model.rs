@@ -6836,6 +6836,9 @@ pub struct Workbook {
     /// 现代化一等公民数据透视表对象集合（包含导入还原与会话新建，支持跨表/样式/下钻/持久化）
     pub pivots: Vec<crate::pivot_engine::PivotTableModel>,
     pub external_pivots: Vec<crate::pivot_parse::external::ExternalPivot>,
+    /// Undo can reattach a removed external report only while its original
+    /// package part is still present. Never send connection details to peers.
+    pub retired_external_pivots: Vec<(crate::pivot_parse::external::ExternalPivot, Option<crate::pivot_sync::ExternalReportChange>)>,
     /// 被用户修改或删除的导入透视表部件路径，保存时从基准包中干净剥离
     pub pivots_removed_parts: Vec<String>,
     /// 样式表（单元格只存索引，见 Sheet.styles）
@@ -7351,6 +7354,16 @@ impl Workbook {
         true
     }
 
+    /// Start a write that will adopt its receipt. The snapshot retains the full
+    /// dirty state for serialization. Future edits mark the live workbook again.
+    /// Failed writes must restore the original dirty state. A standalone export
+    /// uses an ordinary clone because it never adopts a receipt.
+    pub fn begin_save_snapshot(&mut self) -> Self {
+        let snapshot = self.clone();
+        self.dirty = false;
+        snapshot
+    }
+
     /// Clear workbook and per-sheet dirty flags after installing a clean host snapshot
     /// whose on-disk digest matches `self`'s bound package revision.
     pub fn clear_clean_snapshot_dirty_flags(&mut self) {
@@ -7416,6 +7429,7 @@ impl Workbook {
             pivot_calc_fields: Vec::new(),
             pivots: Vec::new(),
             external_pivots: Vec::new(),
+            retired_external_pivots: Vec::new(),
             pivots_removed_parts: Vec::new(),
             sheets: vec![Sheet::new_blank("Sheet1")],
             path: None,
@@ -8397,6 +8411,13 @@ impl Workbook {
     #[inline]
     pub fn external_sources(&self) -> &[crate::external::Source] {
         &self.sources
+    }
+
+    /// External definitions which are still in the shared OOXML package.
+    pub(crate) fn source_external_pivots(&self) -> impl Iterator<Item=&crate::pivot_parse::external::ExternalPivot> {
+        self.external_pivots.iter().chain(self.retired_external_pivots.iter()
+            .filter(|(p,_)| self.pivots_removed_parts.contains(&p.part))
+            .map(|(p,_)| p))
     }
 
     /// Read-only view of first-class pivot table models.

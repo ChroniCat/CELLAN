@@ -2163,9 +2163,12 @@ pub const CHART_FILTER_WIRE_VERSION: u16 = 1;
 /// Gen 12 peer, which would add the pictures but leave the cells filled.
 pub const PROTOCOL_GEN_CELL_FLOAT: u16 = 13;
 pub const CELL_FLOAT_WIRE_VERSION: u16 = 1;
-/// Earlier Gen 15 builds lack declarations in pivot deltas.
-/// Neither Hello nor Welcome may infer support from protocol_gen alone.
-pub const PIVOT_WIRE_VERSION: u16 = 1;
+/// Gen 15 extensions require explicit versions on both Hello and Welcome.
+/// Pivot v1 adds dynamic declarations, v2 also restores removed external pivots.
+pub const PIVOT_WIRE_VERSION: u16 = 2;
+/// 房间自动保存由主持人统一维护。早期 Gen 15 未声明该扩展，不能向其发送开关消息。
+pub const PROTOCOL_GEN_ROOM_AUTOSAVE: u16 = 15;
+pub const ROOM_AUTOSAVE_VERSION: u16 = 1;
 
 /// Registry for numeric, backward-compatible Hello and Welcome extensions.
 /// These are top-level wire fields like cell_float_version. Keeping their
@@ -2175,10 +2178,15 @@ pub const PIVOT_WIRE_VERSION: u16 = 1;
 pub struct HandshakeVersions {
     #[serde(default, skip_serializing_if = "is_legacy_wire_version")]
     pub pivot_wire_version: u16,
+    #[serde(default, skip_serializing_if = "is_legacy_wire_version")]
+    pub room_autosave_version: u16,
 }
 
 impl HandshakeVersions {
-    pub const CURRENT: Self = Self { pivot_wire_version: PIVOT_WIRE_VERSION };
+    pub const CURRENT: Self = Self {
+        pivot_wire_version: PIVOT_WIRE_VERSION,
+        room_autosave_version: ROOM_AUTOSAVE_VERSION,
+    };
 
     pub fn encode(self, msg: &Msg) -> serde_json::Result<String> {
         #[derive(Serialize)]
@@ -2599,6 +2607,7 @@ pub struct ProtocolCapabilities {
     pub chart_filter_version: u16,
     pub cell_float_version: u16,
     pub pivot_wire_version: u16,
+    pub room_autosave_version: u16,
     // --- Baseline capabilities (guaranteed true in Gen 3+) ---
     pub reorder_tx: bool,
     pub cell_shifts: bool,
@@ -2632,6 +2641,7 @@ impl ProtocolCapabilities {
             chart_filter_version: CHART_FILTER_WIRE_VERSION,
             cell_float_version: CELL_FLOAT_WIRE_VERSION,
             pivot_wire_version: PIVOT_WIRE_VERSION,
+            room_autosave_version: ROOM_AUTOSAVE_VERSION,
             reorder_tx: true,
             cell_shifts: true,
             sort_permutation: true,
@@ -2689,6 +2699,7 @@ impl ProtocolCapabilities {
                 chart_filter_version: negotiated_chart_filter_version(eff_gen, chart_filter_version),
                 cell_float_version: negotiated_cell_float_version(eff_gen, cell_float_version),
                 pivot_wire_version: 0,
+                room_autosave_version: 0,
                 ..Self::current_with_transport(binary_v3, compact)
             }
         } else {
@@ -2703,6 +2714,7 @@ impl ProtocolCapabilities {
                 chart_filter_version: negotiated_chart_filter_version(eff_gen, chart_filter_version),
                 cell_float_version: negotiated_cell_float_version(eff_gen, cell_float_version),
                 pivot_wire_version: 0,
+                room_autosave_version: 0,
                 reorder_tx: reorder_tx || eff_gen >= PROTOCOL_GEN_MIN_SUPPORTED,
                 cell_shifts,
                 sort_permutation,
@@ -2763,6 +2775,7 @@ impl ProtocolCapabilities {
                 chart_filter_version: negotiated_chart_filter_version(eff_gen, chart_filter_version),
                 cell_float_version: negotiated_cell_float_version(eff_gen, cell_float_version),
                 pivot_wire_version: 0,
+                room_autosave_version: 0,
                 ..Self::current_with_transport(binary_v3, compact)
             }
         } else {
@@ -2777,6 +2790,7 @@ impl ProtocolCapabilities {
                 chart_filter_version: negotiated_chart_filter_version(eff_gen, chart_filter_version),
                 cell_float_version: negotiated_cell_float_version(eff_gen, cell_float_version),
                 pivot_wire_version: 0,
+                room_autosave_version: 0,
                 reorder_tx: reorder_tx || eff_gen >= PROTOCOL_GEN_MIN_SUPPORTED,
                 cell_shifts,
                 sort_permutation,
@@ -2845,6 +2859,11 @@ impl ProtocolCapabilities {
     }
 
     pub fn with_handshake_versions(mut self, offer: HandshakeVersions) -> Self {
+        self.room_autosave_version = if self.protocol_gen >= PROTOCOL_GEN_ROOM_AUTOSAVE {
+            offer.room_autosave_version.min(ROOM_AUTOSAVE_VERSION)
+        } else {
+            0
+        };
         self.pivot_wire_version = if self.protocol_gen >= PROTOCOL_GEN_PIVOT_DYNAMIC && self.pivot_sync {
             offer.pivot_wire_version.min(PIVOT_WIRE_VERSION)
         } else {
@@ -2854,7 +2873,14 @@ impl ProtocolCapabilities {
     }
 
     pub fn handshake_versions(&self) -> HandshakeVersions {
-        HandshakeVersions { pivot_wire_version: self.pivot_wire_version }
+        HandshakeVersions {
+            pivot_wire_version: self.pivot_wire_version,
+            room_autosave_version: self.room_autosave_version,
+        }
+    }
+
+    pub const fn supports_room_autosave(&self) -> bool {
+        self.protocol_gen >= PROTOCOL_GEN_ROOM_AUTOSAVE && self.room_autosave_version >= 1
     }
 
     #[inline]
@@ -3475,6 +3501,10 @@ pub enum Msg {
     LockRelease { site: u32, sheet: usize, row: u32, col: u32 },
     /// 协作者请求宿主将权威合并状态及时写回共享原文件（避免多机同时写同一 SMB 文件冲突）
     SaveReq { site: u32 },
+    /// 访客设置原件自动保存。绝对值请求不触发保存，也不产生落盘回执。
+    RoomAutosaveReq { site: u32, enabled: bool },
+    /// 主持人向已协商的成员发布当前值，包括首次入房和断线重连。
+    RoomAutosave { enabled: bool },
     /// 宿主已将权威状态保存到共享原文件，通知全员清除未保存标记
     Saved {
         site: u32,
@@ -4229,6 +4259,7 @@ impl Msg {
                 return Err("访客不能发送主持人退场通知");
             }
             Msg::SaveRejected { .. }
+            | Msg::RoomAutosave { .. }
             | Msg::AuditModeRejected { .. }
             | Msg::RangeUnlockResult { .. } => {
                 return Err("访客不能发送主持人权威回执");
@@ -4658,6 +4689,8 @@ impl Msg {
             | Msg::ChallengeSalt { .. }
             | Msg::Denied { .. }
             | Msg::SaveReq { .. }
+            | Msg::RoomAutosaveReq { .. }
+            | Msg::RoomAutosave { .. }
             | Msg::Bye { .. } => true,
         }
     }
@@ -6131,6 +6164,8 @@ pub fn max_json_frame_bytes_for_tag(tag: &str) -> usize {
         | "LockDeny"
         | "LockRelease"
         | "SaveReq"
+        | "RoomAutosaveReq"
+        | "RoomAutosave"
         | "SaveRejected"
         | "UpdateAnnounce"
         | "UpdatePull"
@@ -6259,6 +6294,8 @@ pub fn msg_tag_name(msg: &Msg) -> &'static str {
         Msg::WriteDeny { .. } => "WriteDeny",
         Msg::LockRelease { .. } => "LockRelease",
         Msg::SaveReq { .. } => "SaveReq",
+        Msg::RoomAutosaveReq { .. } => "RoomAutosaveReq",
+        Msg::RoomAutosave { .. } => "RoomAutosave",
         Msg::Saved { .. } => "Saved",
         Msg::SaveRejected { .. } => "SaveRejected",
         Msg::UpdateAnnounce { .. } => "UpdateAnnounce",
@@ -11960,6 +11997,47 @@ mod tests {
                     offered.is_some_and(|v| v > 0)
                 );
             }
+        }
+    }
+
+    #[test]
+    fn room_autosave_requires_explicit_negotiation_and_host_confirmation() {
+        for tag in ["Hello", "Welcome"] {
+            for (generation, version, expected) in [
+                (14, Some(1), false),
+                (15, None, false),
+                (15, Some(0), false),
+                (15, Some(1), true),
+                (15, Some(9), true),
+            ] {
+                let mut raw = serde_json::json!({
+                    "t": tag, "site": 2, "name": "Member", "doc": "Book", "peers": [],
+                    "proof": "p", "protocol_gen": generation, "pivot_wire_version": 1
+                });
+                if let Some(version) = version {
+                    raw["room_autosave_version"] = version.into();
+                }
+                let mut versions = HandshakeVersions::default();
+                let msg = versions.decode(&serde_json::to_vec(&raw).unwrap()).unwrap();
+                let base = msg.effective_capabilities().unwrap();
+                assert!(!base.supports_room_autosave());
+                let caps = base.with_handshake_versions(versions);
+                assert_eq!(caps.supports_room_autosave(), expected);
+                let line = caps.handshake_versions().encode(&msg).unwrap();
+                let reply: serde_json::Value = serde_json::from_str(&line).unwrap();
+                assert_eq!(reply.get("room_autosave_version").and_then(|v| v.as_u64()), expected.then_some(1));
+                raw["room_autosave_version"] = true.into();
+                assert!(versions.decode(&serde_json::to_vec(&raw).unwrap()).is_none());
+            }
+        }
+        let request = Msg::RoomAutosaveReq { site: 2, enabled: false };
+        let confirmation = Msg::RoomAutosave { enabled: true };
+        assert!(request.validate_guest_write(0).is_ok());
+        assert!(confirmation.validate_guest_write(0).is_err());
+        for msg in [request, confirmation] {
+            assert!(msg.is_within_limits());
+            assert!(decode_msg_json_bounded(&serde_json::to_vec(&msg).unwrap()).is_some());
+            assert!(decode_msg_compact(&encode_msg_compact(&msg)).is_some());
         }
     }
 

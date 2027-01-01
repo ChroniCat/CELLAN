@@ -14696,12 +14696,15 @@ mod m5p3a_tests {
             name: "set_cells".into(),
             arguments: json!({"edits": [{"cell": "A1", "value": 5}]}),
         };
+        assert_eq!(app.undo.top_undo_id(), None);
         let AiToolOutput::Ready(_, res) = app.execute_ai_tool(&tool, &ctx) else {
             panic!("expected immediate tool execution");
         };
         assert_eq!(res["ok"], true);
         assert_eq!(app.wb.sheet(0).value(0, 0), Value::Number(5.0));
-        assert_eq!(app.ai.messages[1].undo_ids, vec![1]);
+        // Entry IDs are process-wide. This turn must own exactly the new entry.
+        let edit_id = app.undo.top_undo_id().expect("AI edit should record an undo entry");
+        assert_eq!(app.ai.messages[1].undo_ids, vec![edit_id]);
         assert!(app.undo.can_undo());
 
         // 1. Immediately after AI edit, the turn-undo button is shown.

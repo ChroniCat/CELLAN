@@ -498,6 +498,8 @@ pub enum GroupSelection<'a> {
 }
 
 pub struct UndoStack {
+    // One author can own the current deletion of a given package part.
+    external_steps: std::collections::HashMap<String, (u64, [u8; 32])>,
     done: TrackedEntries,
     undone: Vec<Entry>,
     pending_local_redo: Option<Box<PendingLocalRedo>>,
@@ -12530,6 +12532,7 @@ impl Default for UndoStack {
     fn default() -> Self {
         Self {
             done: TrackedEntries::default(),
+            external_steps: Default::default(),
             undone: Vec::new(),
             pending_local_redo: None,
             pending_compaction: false,
@@ -14501,17 +14504,42 @@ impl UndoStack {
     }
 
     pub fn confirm_room_tx_patch(&mut self, transaction: u64, redo: bool) -> bool {
+        let from = if redo { self.undone.last() } else { self.done.last() };
+        if !matches!(
+            from,
+            Some(Entry::Tx(_, tx)) if matches!(tx.delta, crate::tx::TxDelta::RoomPatch { transaction: tx_id, .. } if tx_id == transaction)
+        ) {
+            return false;
+        }
+        self.advance_confirmed_history(redo)
+    }
+
+    pub fn record_external_step(&mut self, e: &crate::pivot_sync::ExternalReportChange, id: Option<u64>) {
+        if let Some(id) = id.filter(|&id| self.top_undo_id() == Some(id)) {
+            self.external_steps.insert(e.part.clone(), (id, e.history_digest()));
+        } else {
+            self.external_steps.remove(&e.part);
+        }
+    }
+
+    pub fn owns_external_step(&self, e: &crate::pivot_sync::ExternalReportChange, id: u64) -> bool {
+        self.external_steps.get(&e.part) == Some(&(id, e.history_digest()))
+    }
+
+    pub fn confirm_external_pivot(&mut self, id: u64, redo: bool) -> bool {
+        let top = if redo { self.top_redo_id() } else { self.top_undo_id() };
+        if top != Some(id) || !self.peek_pivot_undo(redo).is_some_and(|(label,_)| label == crate::pivot_sync::EXTERNAL_DELETE) {
+            return false;
+        }
+        self.advance_confirmed_history(redo)
+    }
+
+    fn advance_confirmed_history(&mut self, redo: bool) -> bool {
         let (from, to) = if redo {
             (&mut self.undone, self.done.as_mut_vec())
         } else {
             (self.done.as_mut_vec(), &mut self.undone)
         };
-        if !matches!(
-            from.last(),
-            Some(Entry::Tx(_, tx)) if matches!(tx.delta, crate::tx::TxDelta::RoomPatch { transaction: tx_id, .. } if tx_id == transaction)
-        ) {
-            return false;
-        }
         let popped = from.pop().expect("verified history entry");
         Self::inflate_top_pivot_in(from);
         Self::compact_top_pivot_in(to);
@@ -17638,6 +17666,7 @@ impl UndoStack {
     }
 
     pub fn clear(&mut self) {
+        self.external_steps.clear();
         self.discard_pending_local_redo();
         self.pending_compaction = false;
         self.last_filter_adv_explicit = false;

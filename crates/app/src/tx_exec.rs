@@ -2873,6 +2873,15 @@ impl SheetApp {
         entry_id
     }
 
+    pub(crate) fn commit_confirmed_external_pivot(&mut self, edit: PivotUndoEdit, anchor: (u32, u32)) -> u64 {
+        let focus = (edit.target_sheet, anchor.0, anchor.1);
+        let mut commit = TxCommit::from_pivot(sheetcore::pivot_sync::EXTERNAL_DELETE, focus, edit)
+            .with_delivery(self.local_tx_delivery_state());
+        commit.effects.recalc = sheetcore::tx::RecalcScope::Full;
+        commit.effects.invalidate_deps = true;
+        self.finalize_local_commit(commit, LocalCommitOptions::local_only()).entry_id
+    }
+
     /// Commit a pre-applied `PivotUndoEdit` as a unified `Entry::Tx(TxDelta::Pivot)`
     /// through [`Self::finalize_local_commit`] (including coordinate-epoch & transient
     /// pivot popup cleanup when `!edit.inserted_sheets.is_empty()`).
@@ -4435,13 +4444,14 @@ impl SheetApp {
         self.commit_sandbox_cell_batch(combined, label)
     }
 
+    /// Track which edits the shared writer can confirm even when the member
+    /// also owns a local copy. Only that copy's own save can clear its dirty flag.
     pub(crate) fn is_delegated_or_live_remote_guest(&self) -> bool {
         self.doc.collab.peer.is_some()
             && crate::collab_session::is_live_collab_guest_session(
                 self.net.as_ref(),
                 &self.doc.collab,
             )
-            && (self.is_delegated_collab_client() || self.wb.path.is_none())
     }
 
     /// Whether the room gets the cells, formats and merges of the edit being made, now or after

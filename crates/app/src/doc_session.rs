@@ -774,8 +774,9 @@ pub(crate) struct DocCollabState {
     pub(crate) delegated_save_pending: Option<(u64, Instant)>,
     /// The user stopped sharing while a save was running. Leave once it is written.
     pub(crate) leave_when_saved: bool,
-    /// Clock and watermark a save must reach to answer `delegated_save_pending`.
-    pub(crate) delegated_save_covers: (u64, u64),
+    /// Clock, watermark and batch ACK at the time the member pressed Save.
+    /// Later inputs raise the threshold for clearing dirty, not for answering this save.
+    pub(crate) delegated_save_covers: (u64, u64, u64),
     /// The source and tab identified by the host's lock card when joining.
     pub(crate) shared_client_source: Option<(u64, PathBuf)>,
     /// Latest document generation reached exclusively through replicated cell edits.
@@ -976,7 +977,7 @@ impl DocCollabState {
             collab_ui_probe_path: None,
             delegated_save_pending: None,
             leave_when_saved: false,
-            delegated_save_covers: (0, 0),
+            delegated_save_covers: (0, 0, 0),
             shared_client_source: None,
             shared_cell_generation: None,
             synced_layout_revs: HashMap::new(),

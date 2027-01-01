@@ -154,6 +154,7 @@ pub(super) struct ShiftJournal {
     used_band_delete_tx: bool,
     used_paste_arrays_links: bool,
     used_pivot_dynamic: bool,
+    used_external_pivot: bool,
     // Not a Hello flag. The maximum generation required by committed document state
     // survives eviction of individual receipts (including an undo of the last image).
     min_content_gen: u16,
@@ -4184,6 +4185,7 @@ impl CellShiftHost {
         patch: &sheetcore::pivot_sync::PivotSyncPatch,
     ) -> Result<(), String> {
         if patch.cells.is_empty()
+            && patch.external.is_none()
             && patch.recompute_targets.is_empty()
             && patch.removed_sheets.is_empty()
         {
@@ -4191,6 +4193,12 @@ impl CellShiftHost {
         }
         let locks = lock_unpoison(&self.locks);
         let now = self.t0.elapsed().as_millis() as u64;
+        if let Some(e) = &patch.external {
+            let (a,b,c,d) = e.rect;
+            if locks.conflicts_rect(e.sheet,a,b,c,d,site,now).is_some() {
+                return Err("外部透视表区域正由其他成员编辑，请稍后重试".into());
+            }
+        }
         for &pre_sh in &patch.removed_sheets {
             if let Some(((r, c), holder)) = locks.conflicts_sheet(pre_sh, site, now) {
                 return Err(format!(
@@ -4365,8 +4373,14 @@ impl CellShiftHost {
         }
 
         // 4. Record merges on newly inserted sheets.
-        if patch.inserted_sheets.iter().any(|s| !s.merges.is_empty()) {
+        if patch.inserted_sheets.iter().any(|s| !s.merges.is_empty()) || patch.external.is_some() {
             let mut merges = lock_unpoison(&self.merges);
+            if let Some(e) = &patch.external {
+                for &rect in &e.merges {
+                    merges.push_back((e.sheet, rect.0, rect.1, rect.2, rect.3, e.restore));
+                    wm.record_merge(e.sheet, rect, e.restore);
+                }
+            }
             for ins in &patch.inserted_sheets {
                 for &rect in &ins.merges {
                     merges.push_back((ins.index, rect.0, rect.1, rect.2, rect.3, true));
@@ -4570,11 +4584,12 @@ impl CellShiftHost {
             state.get(&key).filter(|op| new(&key, op)).map(|_| (c.row, c.col))
         });
         written.or_else(|| {
-            let areas: Vec<_> = patch
+            let mut areas: Vec<_> = patch
                 .pivots
                 .iter()
                 .filter_map(|p| Some((patch.map_post_sheet_to_pre(p.target_sheet)?, p.rect)))
                 .collect();
+            if let Some(e) = &patch.external { areas.push((e.sheet,e.rect)); }
             state.into_iter().find_map(|(key, op)| {
                 let &(sheet, row, col) = key;
                 let covered = areas.iter().any(|&(s, r)| {
@@ -4664,6 +4679,7 @@ impl CellShiftHost {
             journal.record_layout(patch.needs_extended_layout());
             journal.used_paste_arrays_links |= patch.needs_moved_rules_gen13();
             journal.used_pivot_dynamic |= patch.needs_pivot_dynamic();
+            journal.used_external_pivot |= patch.external.is_some();
             journal.used_pivot_sheet_or_recompute |= patch.changes_sheets() || has_recompute;
             if patch.changes_sheets() {
                 journal.coord_ack_seq = seq;
@@ -4728,6 +4744,11 @@ impl CellShiftHost {
         &self,
         patch: &sheetcore::pivot_sync::PivotSyncPatch,
     ) -> Result<(), String> {
+        if patch.external.is_some()
+            && !lock_unpoison(&self.roster).all_peers_have_cap(|c| c.supports_pivot_dynamic() && c.pivot_wire_version >= 2)
+        {
+            return Err("请所有成员升级客户端后再操作外部透视表".into());
+        }
         if patch.needs_extended_layout()
             && !lock_unpoison(&self.roster).all_peers_have_cap(|c| c.supports_extended_layout())
         {
@@ -4809,6 +4830,13 @@ impl CellShiftHost {
             None
         };
         let (tx, rx) = channel();
+        // Saving can permanently remove an external report's backing parts.
+        // Do not allow a new save between validation and applying its commit.
+        let external_write = if patch.external.is_some() {
+            self.events.hold_pending_host_write()
+        } else {
+            None
+        };
         let observed = {
             let _order = lock_unpoison(&self.order);
             let roster = lock_unpoison(&self.roster);
@@ -4862,8 +4890,18 @@ impl CellShiftHost {
                 None
             }
         };
-        let _order = self.events.host_commit_order(&self.order)
-            .ok_or_else(|| "主持人正在结束共享".to_string())?;
+        let _order = if external_write.is_some() {
+            // A close waits for outstanding writes. Never wait for that close
+            // while holding a reservation for a not-yet-committed operation.
+            let order = lock_unpoison(&self.order);
+            if self.events.closing.load(Ordering::Acquire) || self.events.close_requested.load(Ordering::Acquire) {
+                return Err("共享正在结束，未提交外部透视表操作".into());
+            }
+            order
+        } else {
+            self.events.host_commit_order(&self.order)
+                .ok_or_else(|| "主持人正在结束共享".to_string())?
+        };
         {
             let roster = lock_unpoison(&self.roster);
             if conn.is_some_and(|cid| roster.peers.get(&site).is_none_or(|peer| peer.0 != cid)) {
@@ -4907,6 +4945,7 @@ impl CellShiftHost {
             journal.record_layout(canonical.needs_extended_layout());
             journal.used_paste_arrays_links |= canonical.needs_moved_rules_gen13();
             journal.used_pivot_dynamic |= canonical.needs_pivot_dynamic();
+            journal.used_external_pivot |= canonical.external.is_some();
             journal.used_pivot_sheet_or_recompute |= canonical.changes_sheets() || has_recompute;
             if canonical.changes_sheets() {
                 journal.coord_ack_seq = seq;
@@ -5072,6 +5111,9 @@ impl CellShiftHost {
                 }
                 if j.used_band_delete_tx && !caps.supports_band_delete_tx() {
                     return Err("该房间已使用多段单元格删除同步，请升级客户端后加入".into());
+                }
+                if j.used_external_pivot && (!caps.supports_pivot_dynamic() || caps.pivot_wire_version < 2) {
+                    return Err("该房间已同步外部透视表，请升级客户端后加入".into());
                 }
                 if j.used_pivot_dynamic && !caps.supports_pivot_dynamic() {
                     return Err(PIVOT_DYNAMIC_NEEDS_UPGRADE.into());
@@ -5974,6 +6016,9 @@ impl Net {
         }
         if !self.is_live() || !self.pivot_sync_cap.load(Ordering::Acquire) {
             return Err((false, "协作连接不可用或宿主不支持透视表同步".into()));
+        }
+        if patch.external.is_some() && (!self.supports_pivot_dynamic() || self.pivot_wire_cap.load(Ordering::Acquire) < 2) {
+            return Err((true, "请主持人升级客户端后再操作外部透视表".into()));
         }
         if patch.needs_pivot_dynamic() && !self.supports_pivot_dynamic() {
             return Err((true, PIVOT_DYNAMIC_NEEDS_UPGRADE.into()));

@@ -450,6 +450,7 @@ enum EncryptTask {
     Remove,
     /// 受邀者把主持人的加密工作簿另存到本机，位置已经选好
     GuestCopy {
+        keep_source: bool,
         force_dialog: bool,
         target: sheetcore::xlsx::SaveTarget,
         picture_copy: Option<Box<crate::document_tasks::PictureCopy>>,
@@ -490,7 +491,13 @@ impl EncryptDialog {
         target: sheetcore::xlsx::SaveTarget,
         picture_copy: Option<Box<crate::document_tasks::PictureCopy>>,
     ) -> Self {
-        Self::new(doc_uid, EncryptTask::GuestCopy { force_dialog, target, picture_copy })
+        Self::new(doc_uid, EncryptTask::GuestCopy { keep_source: false, force_dialog, target, picture_copy })
+    }
+
+    pub(super) fn export_copy(doc_uid: u64, target: sheetcore::xlsx::SaveTarget) -> Self {
+        Self::new(doc_uid, EncryptTask::GuestCopy {
+            keep_source: true, force_dialog: true, target, picture_copy: None,
+        })
     }
 }
 
@@ -632,8 +639,10 @@ enum SetChoice {
 
 fn finish_password_dialog(host: &mut impl DocIoHost, task: EncryptTask, password: Option<String>) {
     match (task, password) {
-        (EncryptTask::GuestCopy { force_dialog, target, picture_copy }, password) => {
-            if picture_copy.is_some() {
+        (EncryptTask::GuestCopy { keep_source, force_dialog, target, picture_copy }, password) => {
+            if keep_source {
+                save::export_snapshot(host, target, password);
+            } else if picture_copy.is_some() {
                 save::save_guest_copy_with_pictures(host, force_dialog, target, password, picture_copy);
             } else {
                 save::save_guest_copy(host, force_dialog, target, password);
@@ -852,13 +861,17 @@ pub(crate) fn tab_close_confirm_dialog<H: DocIoHost>(host: &mut H, ctx: &egui::C
         let retry = c.workspace.close_save_error.is_some();
         let (has_saveable_path, retry_copy, detached_pictures) = match &mut c.workspace.tabs[idx] {
             TabSlot::Active => (
-                c.tasks.can_save_original(c.wb),
+                crate::collab_session::saves_room_original(
+                    *c.doc_uid, c.wb.path.as_ref(), c.net.as_ref(), &c.doc.collab,
+                ) || c.tasks.can_save_original(c.wb),
                 c.tasks.close_save_as_uid == Some(uid),
                 c.net.is_none()
                     .then(|| save::shown_media_state(c.wb, c.tasks, &c.doc.collab.media)),
             ),
             TabSlot::Parked(doc) => (
-                doc.core.tasks.can_save_original(&doc.core.wb),
+                crate::collab_session::saves_room_original(
+                    doc.core.doc_uid, doc.core.wb.path.as_ref(), doc.core.net.as_ref(), &doc.state.collab,
+                ) || doc.core.tasks.can_save_original(&doc.core.wb),
                 doc.core.tasks.close_save_as_uid == Some(uid),
                 doc.core.net.is_none().then(|| {
                     save::shown_media_state(

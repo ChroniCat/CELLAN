@@ -1409,12 +1409,12 @@ impl SheetApp {
             self.finish_post_mutation_effects(&vis_scope, false, true, false, None);
         }
         if cells_only { self.doc.collab.shared_cell_generation = Some((self.doc_uid,self.doc_gen)); }
-        if let Some(path) = self.wb.path.clone() {
+        if self.wb.path.is_some() || self.net.is_some() {
             let mut entry = sheetcore::revision::Entry::new(&self.peer_display_name(site),site,"远端排序",&name);
             entry.remote = true;
             entry.cells = sample;
             entry.note = format!("变更 {changes} 格，格式 {} 格",batch.styles.len());
-            self.add_revision(&path,entry);
+            self.add_revision(entry);
         }
     }
 

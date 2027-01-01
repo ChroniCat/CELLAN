@@ -377,6 +377,7 @@ pub(crate) fn verify_workbook_field_coverage(wb: &Workbook) {
         pivot_shifts,
         pivots,
         external_pivots,
+        retired_external_pivots,
         sheets,
     } = wb;
 
@@ -450,6 +451,8 @@ pub(crate) fn verify_workbook_field_coverage(wb: &Workbook) {
     assert_field_participant(pivot_shifts, CoordParticipant::Pivots);
     assert_field_policy(external_pivots, FieldCoordPolicy::CoordBound);
     assert_field_participant(external_pivots, CoordParticipant::Pivots);
+    assert_field_policy(retired_external_pivots, FieldCoordPolicy::CoordBound);
+    assert_field_participant(retired_external_pivots, CoordParticipant::Pivots);
     assert_field_policy(pivots, FieldCoordPolicy::CoordBound);
     assert_field_participant(pivots, CoordParticipant::Pivots);
     assert_field_policy(sheets, FieldCoordPolicy::CoordBound);
@@ -1515,6 +1518,12 @@ impl CoordTransform {
         let axis = self.axis();
         let is_permute = matches!(self, Self::AxisPermute { .. });
 
+        // A removed report's history is tied to its original coordinates.
+        for (p, record) in &mut wb.retired_external_pivots {
+            if p.sheet_id == target_sid && (is_permute || self.map_rect(p.rect) != Some(p.rect)) {
+                *record = None;
+            }
+        }
         wb.external_pivots.retain_mut(|p| {
             if p.sheet_id != target_sid { return true }
             if let Some(rect) = self.map_rect(p.rect) {

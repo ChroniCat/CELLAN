@@ -143,8 +143,40 @@ pub(crate) fn build_peer_rows(
         .collect()
 }
 
+/// 连接句柄会跨断线和重连保留，只有 Live 才能展示邀请和保存入口。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum ShareState {
+    #[default]
+    Live,
+    Connecting,
+    Lost,
+    TakingOver,
+}
+
+impl ShareState {
+    pub(crate) fn message(self) -> &'static str {
+        let tr = crate::i18n::pick;
+        match self {
+            Self::Live => "",
+            Self::Connecting => tr(
+                "正在连接并同步工作簿。连接就绪后可复制邀请或保存共享原件。",
+                "Connecting and syncing the workbook. You can copy an invite or save the shared original once connected.",
+            ),
+            Self::Lost => tr(
+                "协作已断开。重连前可保存副本。若原主持人已离线，可接任主持人继续共享。",
+                "Disconnected. You can save a copy while offline. If the previous host is offline, you can take over and continue sharing.",
+            ),
+            Self::TakingOver => tr(
+                "正在检查原主持人和共享状态，请等待接任结果。",
+                "Checking the previous host and the shared workbook. Please wait for the result.",
+            ),
+        }
+    }
+}
+
 #[derive(Clone, Default, PartialEq)]
 pub(crate) struct MemberSource {
+    pub(crate) share_state: ShareState,
     pub(crate) doc_uid: u64,
     pub(crate) edits: u64,
     pub(crate) instance: u64,
@@ -167,6 +199,13 @@ fn confirmation_id() -> egui::Id {
 
 pub(crate) fn clear_confirmation(ctx: &egui::Context) {
     ctx.data_mut(|data| data.remove::<PendingConfirmation<MemberConfirmation>>(confirmation_id()));
+}
+
+/// 从文件后台页转到成员面板确认。切换标签或更换连接后，原确认自动失效。
+pub(crate) fn confirm_stop_in_panel(ctx: &egui::Context, doc_uid: u64, handle: u64) {
+    let mut pending = PendingConfirmation::default();
+    pending.request(MemberConfirmation::Stop { doc_uid, handle });
+    ctx.data_mut(|d| d.insert_temp(confirmation_id(), pending));
 }
 
 /// 成员协作窗口的最小渲染上下文。
@@ -220,6 +259,8 @@ pub(crate) enum MembersUiAction {
     SaveAsCopy,
     OpenNewWindow,
     LeaveSession,
+    PromoteHost,
+    SaveStandaloneCopy,
     RequestHostSave,
     OpenFirewallPort,
     CheckUpdate,
@@ -362,6 +403,15 @@ fn join_fields(
     }
 }
 
+pub(crate) fn save_shared_button(ui: &mut egui::Ui) -> bool {
+    ui_kit::secondary_button(ui, crate::i18n::pick("保存共享原件", "Save Shared Original"))
+        .on_hover_text(crate::i18n::pick(
+            "只将已提交的更改保存到共享原件。正在输入的内容不会写入，本地副本保持不变。",
+            "Save only committed edits to the shared original. This excludes text you are still typing and leaves your local copy unchanged.",
+        ))
+        .clicked()
+}
+
 /// 渲染「共享与局域网协作」/「加入局域网协作」窗口并返回待派发动作。
 pub(crate) fn show(
     ctx: &egui::Context,
@@ -387,6 +437,8 @@ pub(crate) fn show(
     let mut do_save_as_copy = false;
     let mut do_new_window = false;
     let mut do_leave = false;
+    let mut do_promote = false;
+    let mut do_save_standalone_copy = false;
     let mut do_request_host_save = false;
     let mut do_fw = false;
     let mut do_check_update = false;
@@ -396,7 +448,7 @@ pub(crate) fn show(
     let mut copied_status: Option<String> = None;
     let mut update_display_name: Option<String> = None;
 
-    let copied_id = egui::Id::new("share_panel_copied_at");
+    let copied_id = egui::Id::new(("share_panel_copied_at", state.source.doc_uid, state.source.session));
     let folder_opts_id = egui::Id::new("share_panel_folder_opts_open");
     let edit_name_open_id = egui::Id::new("share_panel_edit_name_open");
     let edit_name_buf_id = egui::Id::new("share_panel_edit_name_buf");
@@ -439,7 +491,7 @@ pub(crate) fn show(
         tr("共享与局域网协作", "Share & LAN Collaboration")
     };
 
-    let dlg_w = if en && state.connected && !state.hosting {
+    let dlg_w = if en && state.connected {
         520.0_f32
     } else if en {
         468.0_f32
@@ -901,8 +953,8 @@ pub(crate) fn show(
                         ui.add_space(5.0);
                         ui.label(
                             egui::RichText::new(tr(
-                                "文件留在你本机原位置，不共享文件夹，同目录其他文件对其他用户不可见；关闭标签页或停止共享即结束。",
-                                "The file stays on your PC. Other files in the folder remain private. Closing the tab or stopping sharing ends the session.",
+                                "仅共享当前工作簿，其他文件不可见。启用自动协作的共享盘成员可能在你停止共享后接任。",
+                                "Only this workbook is shared. When you stop sharing, another member using automatic collaboration on a shared drive may take over.",
                             ))
                             .size(12.0)
                             .color(pal.text_weak),
@@ -932,9 +984,10 @@ pub(crate) fn show(
                         });
                         ui.add_space(8.0);
                         ui.horizontal(|ui| {
-                            if ui_kit::primary_button(
+                            if ui_kit::primary_action_sized(
                                 ui,
                                 tr("共享当前文件", "Share This Workbook"),
+                                Vec2::from(crate::tokens::dialog::ACTION_MIN),
                             )
                             .clicked()
                             {
@@ -1116,6 +1169,32 @@ pub(crate) fn show(
                         }
                     },
                 );
+            } else if state.source.share_state != ShareState::Live {
+                ui.colored_label(pal.warn_fg, state.source.share_state.message());
+                if state.source.share_state == ShareState::Lost {
+                    if !state.has_file_path {
+                        ui.label(tr(
+                            "接任后将用本机现有内容继续共享。请复制新邀请发给其他成员。",
+                            "Takeover uses the workbook on this device. Copy the new invite and send it to the other members.",
+                        ));
+                    }
+                    ui.add_space(8.0);
+                    ui.horizontal_wrapped(|ui| {
+                        do_promote = ui_kit::primary_action_sized(
+                            ui,
+                            tr("接任主持人", "Take Over as Host"),
+                            Vec2::from(crate::tokens::dialog::ACTION_MIN),
+                        )
+                        .on_hover_text(tr(
+                            "先检查原主持人是否仍在线。共享盘上已有其他人接任时，将尝试加入其会话。",
+                            "Check whether the previous host is still online. On a shared drive, try joining another member who has already taken over.",
+                        ))
+                        .clicked();
+                        do_save_standalone_copy = ui_kit::secondary_button(
+                            ui, tr("保存副本…", "Save a Copy…"),
+                        ).clicked();
+                    });
+                }
             } else {
                 // 已连接 / 正在共享状态卡片
                 let (bg_col, bd_col, dot_col, headline, subtitle) = if state.hosting {
@@ -1137,21 +1216,21 @@ pub(crate) fn show(
                             )
                         },
                         tr(
-                            "仅共享此单个表格，本机其他文件不可见 · 关闭标签或停止共享即结束",
-                            "Only this workbook is shared · Closing the tab or stopping ends the session",
+                            "仅共享此工作簿，在线成员都可按 Ctrl+S 保存共享原件。停止共享后，启用自动协作的共享盘成员可能接任。",
+                            "Only this workbook is shared. Anyone in the session can save the shared original with Ctrl+S. Members on a shared drive may take over automatically when you stop sharing.",
                         )
                         .to_string(),
                     )
                 } else {
                     let sub = if !state.has_file_path {
                         tr(
-                            "你的修改实时同步至主持人原文件 · 仅访问此单个表格（Ctrl+S 可另存本地副本）",
-                            "Edits sync live to the host's workbook · Press Ctrl+S to save a local copy",
+                            "仅可访问主持人共享的此工作簿，修改实时同步。按 Ctrl+S 保存共享原件，按 Ctrl+Shift+S 另存副本。",
+                            "You can only access this workbook shared by the host. Edits sync live. Ctrl+S saves the shared original. Ctrl+Shift+S saves a separate copy.",
                         )
                     } else {
                         tr(
-                            "已接入共享文件实时协作，改动实时同步",
-                            "Connected to shared workbook — edits sync in real time",
+                            "修改实时同步。按 Ctrl+S 保存共享原件，已有独立本地副本时会一并保存。按 Ctrl+Shift+S 另存副本。",
+                            "Edits sync live. Ctrl+S saves the shared original and any separate local copy you have open. Ctrl+Shift+S saves a separate copy.",
                         )
                     };
                     (
@@ -1519,11 +1598,13 @@ pub(crate) fn show(
                         }
                     });
 
+            }
+            if state.connected && !state.show_home_join_card {
                 ui.add_space(10.0);
                 dlg_section(
                     ui,
                     tr(
-                        "加入其他共享表格（新标签打开，不断开当前共享）",
+                        "在新标签中加入其他共享表格",
                         "Join Another Shared Workbook (Opens in New Tab)",
                     ),
                 );
@@ -1533,7 +1614,7 @@ pub(crate) fn show(
                 ui.horizontal(|ui| {
                     if ui_kit::secondary_button(ui, tr("粘贴并在新标签加入", "Paste & Join New Tab"))
                         .on_hover_text(tr(
-                            "从剪贴板识别共享链接并在新标签页加入，当前标签页共享保持在线",
+                            "从剪贴板识别共享链接并在新标签页加入，保留当前标签页",
                             "Join a share link from clipboard in a new tab without disconnecting the current session",
                         ))
                         .clicked()
@@ -1567,85 +1648,52 @@ pub(crate) fn show(
                         ui.disable();
                         ctx.request_repaint();
                     }
-                    if state.hosting {
-                        if confirming {
-                            if ui_kit::secondary_button(ui, tr("取消", "Cancel")).clicked() {
-                                pending.clear();
-                            }
-                            if ui_kit::danger_button(ui, tr("确认停止共享", "Confirm Stop"), true).clicked()
-                                && ctx.output(|o| o.num_completed_passes == 0)
-                                && target.as_ref().is_some_and(|t| pending.take_matching(t))
-                            {
-                                do_leave = true;
-                            }
-                            ui.label(
-                                egui::RichText::new(tr(
-                                    "将断开所有成员",
-                                    "Disconnects all peers",
-                                ))
-                                .size(11.0)
-                                .color(pal.err_fg),
-                            );
-                        } else {
-                            if ui_kit::danger_button(ui, tr("停止共享", "Stop Sharing"), false).clicked()
-                                && !stale && let Some(current) = &target
-                            {
-                                pending.request(current.clone());
-                            }
-                            if ui_kit::secondary_button(ui, tr("放行防火墙", "Allow Firewall"))
-                                .on_hover_text(tr(
-                                    "若同事无法连接，点此自动配置本机局域网防火墙（协作端口 7878-7898）",
-                                    "Configure Windows Firewall for LAN collaboration ports (7878–7898)",
-                                ))
-                                .clicked()
-                            {
-                                do_fw = true;
-                            }
-                            if ui_kit::secondary_button(ui, tr("新建窗口", "New Window"))
-                                .on_hover_text(tr(
-                                    "打开独立 CELLAN 窗口，方便双窗并排对照",
-                                    "Open an independent CELLAN window for side-by-side work",
-                                ))
-                                .clicked()
-                            {
-                                do_new_window = true;
-                            }
+                    if state.hosting && confirming {
+                        if ui_kit::secondary_button(ui, tr("取消", "Cancel")).clicked() {
+                            pending.clear();
                         }
-                    } else {
-                        if ui_kit::secondary_button(
-                            ui,
-                            tr("请求主持人保存", "Request Host Save"),
-                        )
-                        .on_hover_text(tr(
-                            "请求主持人将当前协作内容保存到其原文件（按 Ctrl+S 仍可另存本地副本）",
-                            "Request the host to save the shared workbook (Ctrl+S still saves a local copy)",
-                        ))
-                        .clicked()
-                        {
-                            do_request_host_save = true;
-                        }
-                        if ui_kit::secondary_button(ui, tr("断开协作", "Leave Session")).clicked()
+                        if ui_kit::danger_button(ui, tr("确认停止共享", "Confirm Stop"), true).clicked()
+                            && ctx.output(|o| o.num_completed_passes == 0)
+                            && target.as_ref().is_some_and(|t| pending.take_matching(t))
                         {
                             do_leave = true;
                         }
-                        if ui_kit::secondary_button(ui, tr("放行防火墙", "Allow Firewall"))
-                            .on_hover_text(tr(
-                                "若同事无法连接，点此自动配置本机局域网防火墙（协作端口 7878-7898）",
-                                "Configure Windows Firewall for LAN collaboration ports (7878–7898)",
-                            ))
-                            .clicked()
+                        ui.label(
+                            egui::RichText::new(tr("将断开当前会话的所有成员", "Disconnects everyone in this session"))
+                                .size(11.0)
+                                .color(pal.err_fg),
+                        );
+                        return;
+                    }
+                    if state.source.share_state == ShareState::Live {
+                        do_request_host_save = save_shared_button(ui);
+                    }
+                    if state.hosting {
+                        if ui_kit::danger_button(ui, tr("停止共享", "Stop Sharing"), false).clicked()
+                            && !stale && let Some(current) = &target
                         {
-                            do_fw = true;
+                            pending.request(current.clone());
                         }
-                        if ui_kit::secondary_button(ui, tr("新建窗口", "New Window"))
-                            .on_hover_text(tr(
-                                "打开独立 CELLAN 窗口，方便双窗并排对照",
-                                "Open an independent CELLAN window for side-by-side work",
-                            ))
-                            .clicked()
-                        {
-                            do_new_window = true;
-                        }
+                    } else if ui_kit::secondary_button(ui, tr("断开协作", "Leave Session")).clicked() {
+                        do_leave = true;
+                    }
+                    if ui_kit::secondary_button(ui, tr("放行防火墙", "Allow Firewall"))
+                        .on_hover_text(tr(
+                            "若同事无法连接，点此自动配置本机局域网防火墙（协作端口 7878-7898）",
+                            "Configure Windows Firewall for LAN collaboration ports (7878–7898)",
+                        ))
+                        .clicked()
+                    {
+                        do_fw = true;
+                    }
+                    if ui_kit::secondary_button(ui, tr("新建窗口", "New Window"))
+                        .on_hover_text(tr(
+                            "打开独立 CELLAN 窗口，方便双窗并排对照",
+                            "Open an independent CELLAN window for side-by-side work",
+                        ))
+                        .clicked()
+                    {
+                        do_new_window = true;
                     }
                 });
             }
@@ -1669,7 +1717,7 @@ pub(crate) fn show(
     if do_cancel_home_join {
         actions.push(MembersUiAction::CancelHomeJoin);
     }
-    if do_host {
+    if open && do_host {
         actions.push(MembersUiAction::StartHost);
     }
     if do_paste_join {
@@ -1710,10 +1758,16 @@ pub(crate) fn show(
     if open && !do_paste_join_new_tab && do_join_new_tab {
         actions.push(MembersUiAction::JoinSharedInNewTab);
     }
-    if do_leave {
+    if open && do_promote {
+        actions.push(MembersUiAction::PromoteHost);
+    }
+    if open && do_save_standalone_copy {
+        actions.push(MembersUiAction::SaveStandaloneCopy);
+    }
+    if open && do_leave {
         actions.push(MembersUiAction::LeaveSession);
     }
-    if do_request_host_save {
+    if open && do_request_host_save {
         actions.push(MembersUiAction::RequestHostSave);
     }
     if do_fw {
@@ -1795,6 +1849,7 @@ mod tests {
         };
         let requested = || ctx.data(|d| d.get_temp::<PendingConfirmation<MemberConfirmation>>(confirmation_id()))
             .is_some_and(|p| p.requested().is_some());
+        assert_eq!(click(&mut state, "保存共享原件"), [MembersUiAction::RequestHostSave]);
         for change in ["tab", "room", "close", "cancel"] {
             assert!(click(&mut state, "停止共享").is_empty());
             assert!(requested());
@@ -1817,6 +1872,23 @@ mod tests {
         assert!(!requested());
 
         state.hosting = false;
+        assert_eq!(click(&mut state, "保存共享原件"), [MembersUiAction::RequestHostSave]);
+        state.share_secret = "old-invite".into();
+        for availability in [ShareState::Connecting, ShareState::TakingOver, ShareState::Lost] {
+            state.source.share_state = availability;
+            let _ = draw(&mut state, vec![]);
+            let (out, _) = draw(&mut state, vec![]);
+            let mut texts = vec![];
+            for shape in &out.shapes {
+                collect_painted_texts(&shape.shape, &mut texts);
+            }
+            assert!(texts.iter().all(|s| !s.contains("已加入") && !s.contains("old-invite")
+                && s != "复制邀请" && s != "保存共享原件"), "{texts:?}");
+            assert_eq!(texts.iter().any(|s| s == "接任主持人"), availability == ShareState::Lost);
+        }
+        assert_eq!(click(&mut state, "保存副本…"), [MembersUiAction::SaveStandaloneCopy]);
+        assert_eq!(click(&mut state, "接任主持人"), [MembersUiAction::PromoteHost]);
+        state.source.share_state = ShareState::Live;
         state.connected = false;
         state.source.host_handle = None;
         state.detected_host_addr = Some("127.0.0.1:7878".into());
@@ -1838,6 +1910,119 @@ mod tests {
         let actions = click(&mut state, "确认放弃并加入");
         assert_eq!(actions, [MembersUiAction::DiscardLocalAndJoinDetectedHost("127.0.0.1:7879".into())]);
         assert!(!requested());
+    }
+
+    #[test]
+    fn file_and_ribbon_share_open_the_panel_and_backstage_stop_needs_confirmation() {
+        use crate::SheetApp;
+        let env = crate::test_env::TestEnv::new("share-ui-entry-points");
+        env.sc("SC_HOST_ADDR", "127.0.0.1");
+        let ctx = egui::Context::default();
+        ctx.enable_accesskit();
+        crate::install_fonts(&ctx);
+        let mut app = SheetApp::new_with_context(&ctx, None);
+        crate::i18n::sync_current_lang(crate::i18n::AppLang::ZhCn);
+        app.workspace.show_start = false;
+        app.workspace.has_open_workbook = true;
+        app.app.prefs.name_onboarded = true;
+        let draw = |app: &mut SheetApp, events| {
+            ctx.run(egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, Vec2::new(1440., 980.))),
+                events, ..Default::default()
+            }, |ctx| {
+                if app.app.backstage {
+                    app.backstage_ui(ctx);
+                } else if app.chrome.file_menu_open {
+                    app.draw_file_menu(ctx);
+                } else {
+                    app.members_window(ctx);
+                }
+            })
+        };
+        let click = |app: &mut SheetApp, name: &str| {
+            for _ in 0..10 { let _ = draw(app, vec![]); }
+            let out = draw(app, vec![]);
+            let tree = out.platform_output.accesskit_update.unwrap();
+            if app.chrome.file_menu_open {
+                assert!(tree.nodes.iter().any(|(_, n)| n.label() == Some("保存副本…")));
+            }
+            let rect = tree.nodes.iter().find_map(|(_, n)| {
+                (n.label() == Some(name)).then(|| n.bounds()).flatten()
+            }).unwrap_or_else(|| panic!("找不到 {name}"));
+            let pos = egui::pos2((rect.x0 + rect.x1) as f32 * 0.5, (rect.y0 + rect.y1) as f32 * 0.5);
+            let _ = draw(app, vec![egui::Event::PointerMoved(pos)]);
+            for pressed in [true, false] {
+                let _ = draw(app, vec![egui::Event::PointerButton {
+                    pos, pressed, button: egui::PointerButton::Primary, modifiers: egui::Modifiers::NONE,
+                }]);
+            }
+        };
+        app.ribbon_action("Share", &ctx);
+        assert!(app.dialogs.collab_chart_app.members_open && app.net.is_none());
+        app.dialogs.collab_chart_app.members_open = false;
+        app.chrome.file_menu_open = true;
+        click(&mut app, "共享 / 局域网协作");
+        assert!(app.dialogs.collab_chart_app.members_open && app.net.is_none());
+        click(&mut app, "共享当前文件");
+        let handle = app.net.as_ref().filter(|n| n.hosting).expect("已开始共享").handle_id();
+        app.dialogs.collab_chart_app.members_open = false;
+        app.app.backstage = true;
+        app.app.backstage_page = 5;
+        click(&mut app, "停止共享");
+        assert!(app.dialogs.collab_chart_app.members_open && !app.app.backstage);
+        assert_eq!(app.net.as_ref().unwrap().handle_id(), handle);
+        click(&mut app, "确认停止共享");
+        assert!(app.net.is_none());
+    }
+
+    #[test]
+    fn active_room_owns_invites_and_host_panel_save_excludes_uncommitted_input() {
+        let env = crate::test_env::TestEnv::new("share-invite-and-save");
+        let ctx = egui::Context::default();
+        let (mut host, mut guest, original, copy) = crate::document_tests::join_local_workbook_copy(
+            &env, &crate::document_tests::book(1.), false,
+        );
+        let info = guest.share_panel_info(&ctx).unwrap();
+        assert_eq!(info.state, ShareState::Live);
+        assert_eq!(info.doc_name, original.file_name().unwrap().to_str().unwrap());
+        assert_ne!(info.doc_name, copy.file_name().unwrap().to_str().unwrap());
+        assert!(info.addr.is_some() && !info.secret.is_empty());
+        assert!(!guest.can_take_over_room());
+
+        host.sel = (0, 0);
+        host.sel_end = host.sel;
+        host.begin_edit(Some("42".into()));
+        assert!(host.commit_edit(None));
+        host.sel = (1, 0);
+        host.sel_end = host.sel;
+        host.begin_edit(Some("99".into()));
+        host.save_shared_original_from_panel();
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while host.has_pending_save() {
+            host.poll_save();
+            assert!(std::time::Instant::now() < deadline, "{}", host.status);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let saved = sheetcore::xlsx::load(&original).unwrap();
+        assert_eq!(saved.sheet(0).value(0, 0), sheetcore::Value::Number(42.));
+        assert_eq!(saved.sheet(0).value(1, 0), sheetcore::Value::Empty);
+        assert_eq!(host.editing.as_ref().unwrap().buf, "99");
+
+        guest.doc.collab.in_snapshot = true;
+        let joining = guest.share_panel_info(&ctx).unwrap();
+        assert_eq!(joining.state, ShareState::Connecting);
+        assert!(joining.addr.is_none() && joining.secret.is_empty());
+        guest.doc.collab.room_lost = true;
+        assert!(!guest.can_take_over_room(), "重放快照时不能接任");
+        guest.doc.collab.in_snapshot = false;
+        let lost = guest.share_panel_info(&ctx).unwrap();
+        assert_eq!(lost.state, ShareState::Lost);
+        assert!(guest.can_take_over_room());
+        assert!(lost.addr.is_none() && lost.secret.is_empty());
+        guest.save_shared_original_from_panel();
+        assert!(guest.doc.collab.delegated_save_pending.is_none());
+        guest.leave_session();
+        host.leave_session();
     }
 
     #[test]
@@ -2330,6 +2515,8 @@ mod tests {
         }
         let guest_joined = guest_texts.join("\n");
         assert!(guest_joined.contains("主持人"), "访客提示应使用主持人:\n{guest_joined}");
+        assert!(guest_joined.contains("Ctrl+S 保存共享原件") && guest_joined.contains("Ctrl+Shift+S 另存副本"));
+        assert!(guest_texts.iter().any(|t| t == "保存共享原件"), "{guest_joined}");
         assert!(guest_joined.contains("在新标签加入"), "已连接协作面板也必须保留在新标签加入入口:\n{guest_joined}");
         assert!(guest_joined.contains("新建窗口"), "协作面板应提供新建窗口入口:\n{guest_joined}");
         assert!(!guest_joined.contains("房主"), "不应残留房主:\n{guest_joined}");

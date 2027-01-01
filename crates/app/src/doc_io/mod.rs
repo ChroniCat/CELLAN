@@ -290,6 +290,7 @@ pub(crate) trait DocIoHost {
     fn poll_pending_host_writes(&mut self) {}
     fn shared_source_requires_host(&self) -> bool;
     fn guest_send_audit_attest_before_save(&mut self);
+    fn save_parked_room_original(&mut self, _idx: usize) -> bool { false }
     fn leave_session_at(&mut self, source: Option<&Path>);
     fn detach_session_for_navigation(&mut self);
     fn release_lock(&mut self);

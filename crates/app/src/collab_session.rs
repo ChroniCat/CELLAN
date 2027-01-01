@@ -379,6 +379,18 @@ pub(crate) fn is_live_collab_guest_session(
         && !collab.in_snapshot
 }
 
+/// Both a drive join and a pathless invitation save into the room's original.
+/// A member with their own independent file also owns a local save destination.
+pub(crate) fn saves_room_original(
+    uid: u64,
+    path: Option<&PathBuf>,
+    net: Option<&crate::net::Net>,
+    collab: &DocCollabState,
+) -> bool {
+    is_live_collab_guest_session(net, collab)
+        && (path.is_none() || is_doc_shared_client_source(uid, path, collab))
+}
+
 /// Whether this member lost the connection to a room it had joined, so that its cells, formats
 /// and merges are queued until it is back.
 pub(crate) fn awaits_rejoin(net: Option<&net::Net>, collab: &DocCollabState) -> bool {

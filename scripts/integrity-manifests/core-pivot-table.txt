@@ -1,4 +1,5 @@
-# Domain data-integrity manifest: core-pivot-table.txt (52 required regressions)
+# Domain data-integrity manifest: core-pivot-table.txt (53 required regressions)
+core-lib pivot_sync::tests::external_report_history_preserves_inherited_and_explicit_zero_styles
 core-lib table_calculated_column_formulas_match_ordered_insertions
 core-lib table_sync::tests::table_palette_uses_inline_wire_and_rebases_only_against_matching_styles
 core-lib table_filters::tests::gen6_sheet_filter_coexists_with_legacy_table_slot_and_rejects_overlap

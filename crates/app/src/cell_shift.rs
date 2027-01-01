@@ -64,6 +64,7 @@ pub(super) struct RejoinMergeEntry {
 
 #[derive(Clone, Debug)]
 pub(super) struct PendingPivotSync {
+    pub(super) external_history: Option<(u64, bool)>,
     pub(super) id: u64,
     pub(super) already_local: bool,
     pub(super) base_sheet_names: Vec<String>,
