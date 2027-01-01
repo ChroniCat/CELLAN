@@ -30927,15 +30927,30 @@ mod ocr_net_transport_tests {
                 site: 1,
                 digest: [round as u8; 32],
             };
-            let batch = SortBatch::new(
-                plan,
+            let batch = || SortBatch::new(
+                plan.clone(),
                 vec![
                     Arc::new(super::tests::op(0, 2.0, first_ts, 1)),
                     Arc::new(super::tests::op(1, 1.0, first_ts + 1, 1)),
                 ],
                 Vec::new(),
             );
-            host.broadcast_sort(batch);
+            // The flood competes with the sort for the shared grid. After three lost attempts the
+            // host withdraws the sort with `LocalSortRepair` and offers nothing, so submit it again.
+            let submitted = std::time::Instant::now();
+            loop {
+                while host.events.try_recv().is_ok() {}
+                host.broadcast_sort(batch());
+                if !host.events.try_iter().any(|e| matches!(e, NetEvent::LocalSortRepair(_))) {
+                    break;
+                }
+                eprintln!("C2 round {round}: sort withdrawn, submitting again");
+                assert!(
+                    submitted.elapsed() < Duration::from_secs(4),
+                    "C2 round {round}: the host kept withdrawing its sort"
+                );
+                std::thread::sleep(Duration::from_millis(1));
+            }
             // `broadcast_sort` commits small sorts synchronously and queues the trailing FIFO
             // Watermark immediately after `RoomChange::Sort`, so `expected_sort_wm` cannot reach
             // the guest until host's per-peer writer has received `SortReply(Accepted)`.
