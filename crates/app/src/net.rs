@@ -2944,6 +2944,14 @@ impl EvtTx {
         self.pending_host_writes.as_ref().is_some_and(|n| n.load(Ordering::Acquire) != 0)
     }
 
+    /// Bridge a validation/commit round trip. Once the commit event is queued,
+    /// its own write unit keeps the snapshot barrier up until the UI applies it.
+    fn hold_pending_host_write(&self) -> Option<ApplyingHostWrite> {
+        let pending = self.pending_host_writes.as_ref()?;
+        pending.fetch_add(1, Ordering::Release);
+        Some(ApplyingHostWrite { pending: pending.clone(), units: 1 })
+    }
+
     /// Only reader threads wait. A window close can still be cancelled, so leave the message
     /// with its reader until either the UI resumes or shutdown makes the decision final.
     fn host_commit_order<'a>(&self, order: &'a Mutex<()>) -> Option<std::sync::MutexGuard<'a, ()>> {
@@ -12064,12 +12072,7 @@ impl Net {
 
     #[cfg(test)]
     pub(crate) fn hold_pending_host_write_for_test(&self) -> Option<ApplyingHostWrite> {
-        let pending = self.evt_tx.pending_host_writes.as_ref()?;
-        pending.fetch_add(1, Ordering::Release);
-        Some(ApplyingHostWrite {
-            pending: pending.clone(),
-            units: 1,
-        })
+        self.evt_tx.hold_pending_host_write()
     }
 
     pub(crate) fn has_unconfirmed_guest_edits(&self) -> bool {

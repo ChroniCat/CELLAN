@@ -986,19 +986,6 @@ pub(crate) fn save_committed<H: DocIoHost>(
     if !force_dialog && c.tasks.close_save_as_uid == Some(c.doc_uid) {
         return;
     }
-    let undo_first = host.undo_goes_before_save();
-    if undo_first || host.pivot_bg_running() {
-        let uid = *host.io_mut().0.doc_uid;
-        host.set_pivot_save_after_refresh(uid, force_dialog, certificate);
-        *host.io_mut().0.status = if host.pivot_bg_running() {
-            "正在刷新透视表，完成后将自动保存"
-        } else {
-            "结束当前输入后，将先撤销再自动保存"
-        }
-        .into();
-        return;
-    }
-    let shared_requires_host = host.shared_source_requires_host();
     if !force_dialog && certificate.is_none() {
         // An in-flight Save As owns the next Ctrl+S. It will retry against
         // the adopted file, or be discarded if switching destinations fails.
@@ -1014,6 +1001,23 @@ pub(crate) fn save_committed<H: DocIoHost>(
             }
             return;
         }
+    }
+    // A pending destination change takes precedence over a refresh or undo
+    // queue, which would otherwise retry a failed Save As on the old file.
+    let undo_first = host.undo_goes_before_save();
+    if undo_first || host.pivot_bg_running() {
+        let uid = *host.io_mut().0.doc_uid;
+        host.set_pivot_save_after_refresh(uid, force_dialog, certificate);
+        *host.io_mut().0.status = if host.pivot_bg_running() {
+            "正在刷新透视表，完成后将自动保存"
+        } else {
+            "结束当前输入后，将先撤销再自动保存"
+        }
+        .into();
+        return;
+    }
+    let shared_requires_host = host.shared_source_requires_host();
+    if !force_dialog && certificate.is_none() {
         let (c, _) = host.io_ref();
         let delegated = host.is_delegated_collab_client();
         // Joining by invite normally opens a new tab without a local path.

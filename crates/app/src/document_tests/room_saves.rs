@@ -335,9 +335,13 @@ fn failed_invitation_save_as_preserves_confirmed_original() {
     g.save(true);
     assert!(g.tasks.saving.is_some());
     edit(&mut g, "31");
+    let (_refresh, rx) = std::sync::mpsc::channel();
+    g.pivot_ui.bg_rx = Some(rx);
     g.save(false);
+    assert!(g.pivot_ui.save_after_refresh.is_none());
     assert!(g.tasks.manual_save_queued && g.doc.collab.delegated_save_pending.is_none());
     wait_for_background_saves(&mut g);
+    g.pivot_ui.bg_rx = None;
     assert!(!g.tasks.manual_save_queued && g.wb.dirty && g.wb.path.is_none());
     disk(&path, 10.);
     g.save(false);

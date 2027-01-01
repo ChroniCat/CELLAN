@@ -129,6 +129,27 @@ fn external_pivot_requires_matching_file_and_deletion_retires_getpivotdata_on_bo
         assert!(actor.apply_undo_single(false), "{}", actor.status);
         if !host_actor {
             assert_eq!(actor.undo.top_undo_id(), Some(step));
+            // Pause the validation reply before the network thread can commit.
+            // Neither the timer nor Ctrl+S may strip the backing parts now.
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(8);
+            let (site, patch, reply) = loop {
+                let event = h.net.as_ref().unwrap().events.recv_timeout(
+                    deadline.saturating_duration_since(std::time::Instant::now())
+                ).expect("external report validation");
+                if let crate::net::NetEvent::CheckPivotSync { site, patch, reply } = event {
+                    break (site, patch, reply);
+                }
+                assert!(h.net.as_ref().unwrap().mark_event_applying(&event).is_none());
+            };
+            let accepted = h.validate_pivot_sync_request(site, patch).unwrap();
+            assert!(h.net.as_ref().unwrap().has_pending_host_writes());
+            assert!(h.net.as_ref().unwrap().set_room_autosave(true));
+            h.tasks.last_edit = Some(std::time::Instant::now() - std::time::Duration::from_secs(60));
+            h.tick_autosave(None);
+            assert!(h.tasks.saving.is_none() && h.wb.dirty);
+            h.save(false);
+            assert!(h.tasks.saving.is_none() && h.tasks.manual_save_queued, "{}", h.status);
+            reply.send(Ok(accepted)).unwrap();
         }
         poll_until(&mut [&mut h, &mut g], 8000, "external pivot restored", |a| {
             a.iter().all(|p| p.wb.external_pivots.len() == 1)

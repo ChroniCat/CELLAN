@@ -4830,6 +4830,13 @@ impl CellShiftHost {
             None
         };
         let (tx, rx) = channel();
+        // Saving can permanently remove an external report's backing parts.
+        // Do not allow a new save between validation and applying its commit.
+        let external_write = if patch.external.is_some() {
+            self.events.hold_pending_host_write()
+        } else {
+            None
+        };
         let observed = {
             let _order = lock_unpoison(&self.order);
             let roster = lock_unpoison(&self.roster);
@@ -4883,8 +4890,18 @@ impl CellShiftHost {
                 None
             }
         };
-        let _order = self.events.host_commit_order(&self.order)
-            .ok_or_else(|| "主持人正在结束共享".to_string())?;
+        let _order = if external_write.is_some() {
+            // A close waits for outstanding writes. Never wait for that close
+            // while holding a reservation for a not-yet-committed operation.
+            let order = lock_unpoison(&self.order);
+            if self.events.closing.load(Ordering::Acquire) || self.events.close_requested.load(Ordering::Acquire) {
+                return Err("共享正在结束，未提交外部透视表操作".into());
+            }
+            order
+        } else {
+            self.events.host_commit_order(&self.order)
+                .ok_or_else(|| "主持人正在结束共享".to_string())?
+        };
         {
             let roster = lock_unpoison(&self.roster);
             if conn.is_some_and(|cid| roster.peers.get(&site).is_none_or(|peer| peer.0 != cid)) {
