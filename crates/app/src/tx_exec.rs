@@ -4600,16 +4600,51 @@ impl SheetApp {
             }
         }
         let sources = sources.filter(|s| s.has_staged_links());
-        if let Some(source) = &sources
-            && (self.net.is_some() || self.doc.collab.room_lost)
-            && source.adds_books(self.wb.links.len())
+        self.check_ai_external_books(sources.as_ref())?;
+        Ok(sources)
+    }
+
+    /// A paste made of AI writes. External workbooks named by its formulas are
+    /// registered with it, exactly as a plain AI cell batch does.
+    pub(crate) fn execute_ai_sheet_paste(
+        &mut self,
+        mut intent: sheetcore::tx::SheetPasteIntent,
+        req: &AccessRequirements,
+        label: &str,
+        focus: (usize, u32, u32),
+    ) -> Result<ValuesBatchOutcome, TxError> {
+        let external = |cell: &sheetcore::Cell| {
+            cell.formula.as_deref().is_some_and(|f| f.contains('[') && f.contains('!'))
+        };
+        let mut sources = None;
+        for formula in intent
+            .writes
+            .iter_mut()
+            .filter_map(|w| w.cell.as_mut())
+            .filter(|cell| external(cell))
+            .filter_map(|cell| cell.formula.as_mut())
         {
-            // The synchronous AI receipt cannot attest to a pending room
-            // paste. Never publish a numbered reference before its book.
+            let session = sources.get_or_insert_with(|| self.cross_book_session_for_xmlss());
+            *formula = session.normalize_input_formula(formula).into();
+        }
+        let sources = sources.filter(|s| s.has_staged_links());
+        self.check_ai_external_books(sources.as_ref())?;
+        self.execute_sheet_paste_with_sources(intent, req, label, focus, sources)
+    }
+
+    /// The synchronous AI receipt cannot attest to a pending room paste. Never
+    /// publish a numbered reference before its book.
+    fn check_ai_external_books(
+        &mut self,
+        sources: Option<&crate::clipboard::cross_book::CrossBookPasteSession>,
+    ) -> Result<(), TxError> {
+        if (self.net.is_some() || self.doc.collab.room_lost)
+            && sources.is_some_and(|s| s.adds_books(self.wb.links.len()))
+        {
             self.status = "共享工作簿中请先通过粘贴或直接输入登记外部链接，再让 AI 写入公式。".into();
             return Err(TxError::CollabRejected);
         }
-        Ok(sources)
+        Ok(())
     }
 
     pub(crate) fn commit_ai_formula_batches(

@@ -265,6 +265,7 @@ fn external_pivot_json(ep: &ExternalPivot) -> JsonValue {
             })
         })
         .collect();
+    let fields_total = ep.cache.fields.iter().filter(|f| !f.hidden).count();
     json!({
         "name": ep.name,
         "rect": rect_a1(ep.rect),
@@ -280,6 +281,7 @@ fn external_pivot_json(ep: &ExternalPivot) -> JsonValue {
         "connection_name": ep.cache.connection_name,
         "source_kind": source_kind,
         "fields": fields,
+        "fields_total": fields_total,
     })
 }
 
@@ -941,8 +943,7 @@ pub(super) fn inspect_sheet_objects(
                     .iter()
                     .take(SHEET_OBJECT_LIST_LIMIT)
                     .map(|tb| {
-                        // TextBox anchor tuple order is `(col, col_off_emu, row, row_off_emu)`.
-                        let anchor = rect_a1((tb.from.2, tb.from.0, tb.to.2, tb.to.0));
+                        let anchor = rect_a1(super::ai_objects_ops::shape_cells(tb));
                         let mut obj = json!({
                             "id": tb.id,
                             "name": tb.name,
@@ -1350,8 +1351,8 @@ mod tests {
         assert_eq!(full["images"]["embedded"][0]["cell"], "E2");
         assert_eq!(full["images"]["embedded"][0]["id"], "ID_PHOTO_1");
         assert_eq!(full["images"]["embedded"][0]["width"], 320);
-        // TextBox from=(col=2, _, row=4, _), to=(col=5, _, row=7, _) -> C5:F8
-        assert_eq!(full["shapes"][0]["anchor"], "C5:F8");
+        // from=(col 2, row 4), to=(col 5, row 7) at offset 0: it ends on the edge before F8.
+        assert_eq!(full["shapes"][0]["anchor"], "C5:E7");
         assert_eq!(full["shapes"][0]["kind"], "roundRect");
         assert_eq!(full["shapes"][0]["fill_hex"], "#FFFACD");
         assert_eq!(full["sparklines"][0]["cell"], "D2");

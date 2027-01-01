@@ -1,10 +1,11 @@
 use super::{JsonValue, Region, SheetApp, text};
+use crate::ai_agent::formula_refs::rule_operand;
 #[cfg(test)]
 use super::json;
 use sheetcore::{
     Sheet, Workbook,
     cascade_dv::{
-        CascadeApplyOptions, CascadeFormulaPreview, CascadeHelperPlacement,
+        CascadeApplyOptions, CascadeFormulaPreview, CascadeHelperPlacement, CascadeHelperWrite,
         CascadeValidationIntent, DetailSourceSpec, GroupedSourceSpec, allocate_helper_sheet_name,
         build_tree_from_detail, build_tree_from_grouped, parse_a1_cell, parse_a1_range,
         plan_cascade_validation,
@@ -785,6 +786,13 @@ fn cascade_validation_plan(
         show_dropdown: boolean(args, "show_dropdown", true)?,
     };
     let (intent, preview) = plan_cascade_validation(wb, &tree, &opts)?;
+    if let CascadeHelperWrite::WriteArea(batch) = &intent.helper {
+        let helper = wb.sheets.get(batch.sheet).ok_or("辅助数据工作表不存在")?;
+        crate::ai_agent::ensure_table_headers_kept(
+            helper,
+            batch.writes.iter().filter_map(|w| Some((w.row, w.col, w.cell.as_ref()?))),
+        )?;
+    }
     Ok(RulePlan::CascadeValidation {
         intent: Box::new(intent),
         preview,
@@ -925,7 +933,7 @@ fn parse_ooxml_icon_set(raw: &str) -> Result<(&'static str, usize), String> {
         .ok_or_else(|| format!("不支持的 OOXML 图标集名称：{trimmed}"))
 }
 
-fn conditional_plan(args: &JsonValue) -> Result<RulePlan, String> {
+fn conditional_plan(wb: &Workbook, args: &JsonValue) -> Result<RulePlan, String> {
     let op = text(args, "operation")?;
     if op == "clear" {
         return Ok(RulePlan::Conditional(ConditionalPlan::ClearRange));
@@ -1048,16 +1056,16 @@ fn conditional_plan(args: &JsonValue) -> Result<RulePlan, String> {
         }
         "cell_is" => {
             let cmp = parse_cf_op(text(args, "operator")?)?;
-            let a = match scalar_text(args, "formula1")? {
-                Some(v) => v,
-                None => scalar_text(args, "value")?.ok_or("cell_is 需要 formula1 或 value")?,
-            };
-            let b = if matches!(cmp, CfOp::Between | CfOp::NotBetween) {
-                match scalar_text(args, "formula2")? {
-                    Some(v) => v,
-                    None => scalar_text(args, "second")?
-                        .ok_or("between / not_between 需要 formula2 或 second")?,
+            let operand = |formula: &str, value: &str, missing: &str| -> Result<String, String> {
+                if let Some(raw) = scalar_text(args, formula)? {
+                    return rule_operand(wb, &raw, true);
                 }
+                let raw = scalar_text(args, value)?.ok_or(missing)?;
+                rule_operand(wb, &raw, false)
+            };
+            let a = operand("formula1", "value", "cell_is 需要 formula1 或 value")?;
+            let b = if matches!(cmp, CfOp::Between | CfOp::NotBetween) {
+                operand("formula2", "second", "between / not_between 需要 formula2 或 second")?
             } else {
                 String::new()
             };
@@ -1188,7 +1196,7 @@ pub(super) fn plan(
     match name {
         "set_filter" => filter_plan(sh, rect, args),
         "set_validation" => validation_plan(wb, si, rect, args),
-        "set_conditional_format" => conditional_plan(args),
+        "set_conditional_format" => conditional_plan(wb, args),
         _ => Err("未知规则".into()),
     }
 }
@@ -1312,8 +1320,16 @@ impl RulePlan {
             }
             Self::Validation(rule) => {
                 let describe = |d: &DataValidation| {
+                    // Say when a rule stops refusing bad input.
+                    let enforced = if !d.show_error {
+                        "，不拦截错误输入".to_owned()
+                    } else if d.error_style != DvStyle::Stop {
+                        format!("，错误输入仅提示（{}）", d.error_style.label())
+                    } else {
+                        String::new()
+                    };
                     format!(
-                        "{}，多选：{}，允许空白：{}，{} {} {}",
+                        "{}，多选：{}，允许空白：{}，{} {} {}{enforced}",
                         d.kind.label(),
                         if d.multi_select { "是" } else { "否" },
                         if d.allow_blank { "是" } else { "否" },
@@ -1361,6 +1377,38 @@ impl RulePlan {
                 )
             }
         }
+    }
+
+    /// Filled cells the helper area of a linked dropdown would replace, and a
+    /// sample of them.
+    pub(super) fn helper_overwrites(
+        &self,
+        wb: &Workbook,
+    ) -> Option<(usize, super::AiPendingPreview)> {
+        let Self::CascadeValidation { intent, .. } = self else {
+            return None;
+        };
+        let CascadeHelperWrite::WriteArea(batch) = &intent.helper else {
+            return None;
+        };
+        let sheet = wb.sheets.get(batch.sheet)?;
+        let mut count = 0usize;
+        let mut cells = Vec::new();
+        for write in &batch.writes {
+            let (r, c) = (write.row, write.col);
+            if sheet.authored_input(r, c).is_none_or(|cell| cell.is_blank()) {
+                continue;
+            }
+            count += 1;
+            if cells.len() < 64 {
+                let after = write.cell.as_ref().map(|cell| cell.value.display());
+                cells.push((r, c, wb.display_cell(batch.sheet, r, c), after.unwrap_or_default()));
+            }
+        }
+        (count > 0).then(|| {
+            let rects = cells.iter().map(|&(r, c, _, _)| (r, c, r, c)).collect();
+            (count, super::AiPendingPreview { sheet_idx: batch.sheet, rects, cells })
+        })
     }
 
     pub(super) fn apply(self, app: &mut SheetApp, rect: Region) -> Result<(), String> {

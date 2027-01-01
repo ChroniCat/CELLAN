@@ -799,48 +799,19 @@ impl PatchOp {
                     | StructureOpKind::ShiftCellsDown,
                 ..
             } => RiskLevel::BulkOrStructural,
-            Self::Table { spec, .. }
-                if spec
-                    .get("action")
-                    .or_else(|| spec.get("operation"))
-                    .or_else(|| spec.get("op"))
-                    .and_then(JsonValue::as_str)
-                    .map(|s| s.trim().to_ascii_lowercase())
-                    .is_some_and(|s| matches!(s.as_str(), "delete" | "convert_to_range")) =>
-            {
+            Self::Table { spec, .. } if spec_names_any(spec, &["delete", "convert_to_range"]) => {
                 RiskLevel::DestructiveOrExternal
             }
-            Self::Shape { spec, .. }
-                if spec
-                    .get("action")
-                    .or_else(|| spec.get("operation"))
-                    .or_else(|| spec.get("op"))
-                    .and_then(JsonValue::as_str)
-                    .map(|s| s.trim().to_ascii_lowercase())
-                    .is_some_and(|s| matches!(s.as_str(), "delete" | "remove")) =>
-            {
+            Self::Shape { spec, .. } if spec_names_any(spec, &["delete", "remove"]) => {
                 RiskLevel::DestructiveOrExternal
             }
             Self::Sparkline { spec, .. }
-                if spec
-                    .get("action")
-                    .or_else(|| spec.get("operation"))
-                    .or_else(|| spec.get("op"))
-                    .and_then(JsonValue::as_str)
-                    .map(|s| s.trim().to_ascii_lowercase())
-                    .is_some_and(|s| matches!(s.as_str(), "clear" | "delete" | "remove")) =>
+                if spec_names_any(spec, &["clear", "delete", "remove"]) =>
             {
                 RiskLevel::DestructiveOrExternal
             }
             Self::DefinedNames { ops }
-                if ops.iter().any(|o| {
-                    o.get("action")
-                        .or_else(|| o.get("operation"))
-                        .or_else(|| o.get("op"))
-                        .and_then(JsonValue::as_str)
-                        .map(|s| s.trim().to_ascii_lowercase())
-                        .is_some_and(|s| matches!(s.as_str(), "remove" | "delete"))
-                }) =>
+                if ops.iter().any(|op| spec_names_any(op, &["remove", "delete"])) =>
             {
                 RiskLevel::DestructiveOrExternal
             }
@@ -850,6 +821,36 @@ impl PatchOp {
             _ => RiskLevel::ReversibleWrite,
         }
     }
+}
+
+/// Keys that all name the action of an object spec.
+const SPEC_ACTION_KEYS: [&str; 3] = ["action", "op", "operation"];
+
+fn spec_actions(spec: &JsonValue) -> impl Iterator<Item = String> + '_ {
+    SPEC_ACTION_KEYS
+        .iter()
+        .filter_map(|key| spec.get(key).and_then(JsonValue::as_str))
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty())
+}
+
+/// The action an object spec asks for. Two keys naming different actions are
+/// refused, so what was shown for approval is always what runs.
+pub(crate) fn spec_action(spec: &JsonValue) -> Result<Option<String>, String> {
+    let mut actions = spec_actions(spec);
+    let Some(first) = actions.next() else {
+        return Ok(None);
+    };
+    match actions.find(|next| *next != first) {
+        Some(other) => Err(format!(
+            "操作类型自相矛盾：同时写了 '{first}' 和 '{other}'，请只保留一个"
+        )),
+        None => Ok(Some(first)),
+    }
+}
+
+fn spec_names_any(spec: &JsonValue, names: &[&str]) -> bool {
+    spec_actions(spec).any(|action| names.contains(&action.as_str()))
 }
 
 /// Atomic, declarative batch of workbook mutations.
@@ -976,6 +977,10 @@ pub struct PatchPreview {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub clears_non_blank: Option<bool>,
     pub requires_private_parts_consent: bool,
+    /// Lifts or loosens the protection of a sheet. Every mode asks first: no
+    /// later check can stop what the protection was there to stop.
+    #[serde(default)]
+    pub lifts_sheet_protection: bool,
     pub sheet_previews: Vec<SheetPatchPreview>,
     pub captured_revision: WorkbookRevision,
     /// `true` when `preview_patch` settled a pending auto-calc (`CalcKind::Live`)

@@ -560,7 +560,12 @@ impl AiStyleSpec {
         };
 
         let (clear_font_color, font_rgb) =
-            match args.get("font_hex").or_else(|| args.get("font_rgb")) {
+            // Reads report the font color as `color_hex`.
+            match args
+                .get("font_hex")
+                .or_else(|| args.get("font_rgb"))
+                .or_else(|| args.get("color_hex"))
+            {
                 None | Some(JsonValue::Null) => (false, None),
                 Some(JsonValue::String(s)) => {
                     let trimmed = s.trim();
@@ -613,7 +618,10 @@ impl AiStyleSpec {
         let format = match args.get("format") {
             None | Some(JsonValue::Null) => None,
             Some(JsonValue::String(s)) => {
-                if s.trim().is_empty() || s.trim().eq_ignore_ascii_case("general") {
+                if s.trim().is_empty() {
+                    // Callers fill unused fields with "". Only "General" resets.
+                    None
+                } else if s.trim().eq_ignore_ascii_case("general") {
                     Some(String::new())
                 } else {
                     Some(s.clone())
@@ -622,13 +630,20 @@ impl AiStyleSpec {
             Some(_) => return Err("format 需为数字格式字符串".into()),
         };
 
+        // Reads report borders as an object of sides.
+        let sides = args.get("borders").filter(|v| v.is_object());
+        if let Some(key) = sides.and_then(JsonValue::as_object).and_then(|obj| {
+            obj.keys().find(|k| !matches!(k.as_str(), "left" | "right" | "top" | "bottom"))
+        }) {
+            return Err(format!("borders 不支持 {key}，各边请用 left / right / top / bottom"));
+        }
         let borders = match args.get("borders") {
-            None | Some(JsonValue::Null) => None,
+            None | Some(JsonValue::Null | JsonValue::Object(_)) => None,
             Some(v) => match v.as_str().map(normalize_style_token).as_deref() {
                 Some("all") => Some(AiBorderMode::All),
                 Some("outer") => Some(AiBorderMode::Outer),
                 Some("none") => Some(AiBorderMode::None),
-                _ => return Err("borders 无效，应为 all / outer / none".into()),
+                _ => return Err("borders 无效，应为 all / outer / none 或各边对象".into()),
             },
         };
 
@@ -646,10 +661,14 @@ impl AiStyleSpec {
             .or_else(|| args.get("border_hex"));
         let border_color = parse_optional_color_value(border_color_val, "border_color")?;
 
-        let border_left = parse_side_border(args, "border_left", border_color)?;
-        let border_right = parse_side_border(args, "border_right", border_color)?;
-        let border_top = parse_side_border(args, "border_top", border_color)?;
-        let border_bottom = parse_side_border(args, "border_bottom", border_color)?;
+        let side = |flat: &str, key: &str| match parse_side_border(args, flat, border_color)? {
+            Some(border) => Ok(Some(border)),
+            None => sides.map_or(Ok(None), |sides| parse_side_border(sides, key, border_color)),
+        };
+        let border_left = side("border_left", "left")?;
+        let border_right = side("border_right", "right")?;
+        let border_top = side("border_top", "top")?;
+        let border_bottom = side("border_bottom", "bottom")?;
 
         let (clear_diagonal, diagonal) = match args.get("diagonal") {
             None => (false, None),
@@ -709,7 +728,22 @@ impl AiStyleSpec {
             Some(_) => return Err("style 需为样式属性对象".into()),
         };
         let flat = Self::parse_flat_fields(args)?;
+        // Merging keeps a line style or color only together with its borders.
+        let line_given = [&spec, &flat]
+            .iter()
+            .any(|s| s.border_style.is_some_and(|code| code != 0) || s.border_color.is_some());
         spec.merge_from(flat);
+        if line_given
+            && spec.borders.is_none()
+            && [spec.border_left, spec.border_right, spec.border_top, spec.border_bottom]
+                .iter()
+                .all(Option::is_none)
+        {
+            return Err(
+                "border_style / border_color 需同时指定 borders（all / outer）或 border_left 等单边"
+                    .into(),
+            );
+        }
         Ok(spec)
     }
 

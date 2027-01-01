@@ -1624,6 +1624,13 @@ fn attach_direct_ai_app(ctx: &egui::Context) -> Box<SheetApp> {
     let mut app = SheetApp::new_with_context(ctx, None);
     app.workspace.has_open_workbook = true;
     app.workspace.show_start = false;
+    attach_ai(&mut app);
+    app
+}
+
+/// Bind the assistant to the open workbook, with one reply to record undo steps on.
+#[cfg(test)]
+fn attach_ai(app: &mut SheetApp) {
     app.ai.bound_doc_uid = Some(app.doc_uid);
     app.ai.messages.push(AiMessage {
         role: AiRole::Assistant,
@@ -1636,7 +1643,6 @@ fn attach_direct_ai_app(ctx: &egui::Context) -> Box<SheetApp> {
         undo_ids: Vec::new(),
         exported_files: Vec::new(),
     });
-    app
 }
 
 #[test]
@@ -2666,3 +2672,7 @@ fn ai_gaps_ocr_security_and_atomicity_regressions() {
     app.doc.collab.room_lost = false;
 }
 
+
+#[cfg(test)]
+#[path = "capability_regression_tests.rs"]
+mod capability_regressions;

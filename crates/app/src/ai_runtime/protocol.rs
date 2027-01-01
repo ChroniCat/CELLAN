@@ -198,7 +198,8 @@ pub enum ApprovalPolicy {
     /// ask before bulk overwrites (>=50 non-blank cells), destructive operations,
     /// structural deletions, `/output` disk exports, OS Python, or mutating MCP calls.
     OnRequest,
-    /// Skip interactive confirmation prompts for this session only.
+    /// Skip interactive confirmation prompts for this session only, except for
+    /// lifting or loosening sheet protection, which always asks.
     /// Hard invariants (read-only mounts, create-only `/output`, sheet protection,
     /// collaboration locks, one-click undo) remain unconditionally enforced.
     Never,

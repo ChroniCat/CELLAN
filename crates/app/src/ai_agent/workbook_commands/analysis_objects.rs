@@ -1186,10 +1186,10 @@ fn chart_plan(
             {
                 return Err("新的 source_range 没有可绘制的数值系列".into());
             }
-            updated.series = rebuilt.series;
-            updated.source_range = rebuilt.source_range;
+            // Emptied so that the same range with rows and columns switched still rebinds.
+            updated.source_range.clear();
+            crate::chart_ui::rebind_chart_data(&mut updated, rebuilt);
             updated.style.switch_row_col = sw;
-            updated.hidden_categories.clear();
             guards.push(AreaGuard::new(wb, src_si, src_rect, Access::Source));
         } else if let Some(sw) = req_switch
             && sw != updated.style.switch_row_col
@@ -1253,8 +1253,8 @@ fn chart_plan(
                         .iter()
                         .any(|series| series.vals.iter().any(|value| value.is_finite()))
                     {
-                        updated.series = rebuilt.series;
-                        updated.source_range = rebuilt.source_range;
+                        updated.source_range.clear();
+                        crate::chart_ui::rebind_chart_data(&mut updated, rebuilt);
                         updated.style.switch_row_col = sw;
                     }
                 }

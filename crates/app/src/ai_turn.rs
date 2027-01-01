@@ -451,11 +451,22 @@ pub(super) struct CompoundPreviewState {
     overwritten_non_blank_cells: usize,
     clears_non_blank: bool,
     requires_private_parts_consent: bool,
+    lifts_sheet_protection: bool,
     risk: RiskLevel,
     summary_parts: Vec<String>,
     notes: Vec<String>,
     settled_pending_calc: bool,
     prepared_objects: std::collections::HashMap<usize, workbook_commands::PreparedObject>,
+}
+
+impl CompoundPreviewState {
+    fn add_reorder(&mut self, reorder: super::ai_reorder::ReorderPreview, sheet_name: String) {
+        self.overwritten_non_blank_cells =
+            self.overwritten_non_blank_cells.saturating_add(reorder.removed_rows);
+        self.summary_parts.extend(reorder.note);
+        self.sheet_previews
+            .push(ai_pending_preview_to_sheet_patch(reorder.preview, sheet_name));
+    }
 }
 
 pub(super) struct CompoundCommitState {
@@ -1568,6 +1579,7 @@ impl SheetApp {
             && req.preview.as_ref().is_none_or(|p| {
                 p.overwritten_non_blank_cells < confirmation::AUTO_BULK_OVERWRITE_THRESHOLD
                     && !p.requires_private_parts_consent
+                    && !p.lifts_sheet_protection
             })
     }
 
@@ -1618,15 +1630,10 @@ impl SheetApp {
         }
         if let Some(req) = self.ai.pending_approval.as_ref() {
             let can_auto_approve = match mode {
-                AiExecutionMode::Turbo => true,
-                AiExecutionMode::Auto => {
-                    req.risk < crate::ai_runtime::protocol::RiskLevel::BulkOrStructural
-                        && req.preview.as_ref().is_none_or(|p| {
-                            p.overwritten_non_blank_cells
-                                < confirmation::AUTO_BULK_OVERWRITE_THRESHOLD
-                                && !p.requires_private_parts_consent
-                        })
+                AiExecutionMode::Turbo => {
+                    req.preview.as_ref().is_none_or(|p| !p.lifts_sheet_protection)
                 }
+                AiExecutionMode::Auto => self.pending_confirmation_allows_auto(),
                 AiExecutionMode::Confirm => false,
             };
             if can_auto_approve {
@@ -1679,7 +1686,37 @@ impl SheetApp {
         self.reject_runtime_room_edit(reason);
     }
 
-    fn poll_ai_sheet_receipt(&self, edit: &RoomEdit, id: u64) -> Option<Result<u64, String>> {
+    /// The host accepted a sheet delete or copy, which a room cannot undo. The
+    /// receipt must not wait for an undo step that will never appear.
+    pub(crate) fn confirm_ai_room_sheet_without_undo(&mut self, tx: u64) {
+        let current = self.doc_uid;
+        let confirm = |edit: &mut StashedRoomEdit| {
+            if let StashedRoomEdit::Room {
+                edit: RoomEdit::SheetTab { doc, done_without_undo, .. },
+                ..
+            } = edit
+                && *doc == current
+            {
+                *done_without_undo = true;
+            }
+        };
+        if let Some(edit) = self.ai.runtime_pending_room_edits.get_mut(&tx) {
+            confirm(edit);
+        }
+        for op in &mut self.ai.runtime_pending_host_ops {
+            if let PendingHostOp::RoomReceipt { room_tx_id, edit, .. } = op
+                && *room_tx_id == tx
+            {
+                confirm(edit);
+            }
+        }
+    }
+
+    fn poll_ai_sheet_receipt(
+        &self,
+        edit: &RoomEdit,
+        id: u64,
+    ) -> Option<Result<Option<u64>, String>> {
         let net = self.net.as_ref();
         let connection = net.map(|n| n.outbox_session_id());
         let pending = !self.doc.collab.room_lost
@@ -2779,7 +2816,8 @@ fn style_patch_into_json_map(
         map.insert("font_hex".into(), json!(rgb_to_hex(rgb)));
     }
     if let Some(ref fmt) = style.format {
-        map.insert("format".into(), json!(fmt));
+        // Read back, a blank format means "not given".
+        map.insert("format".into(), json!(if fmt.is_empty() { "General" } else { fmt }));
     }
     if let Some(h) = style.halign {
         map.insert("halign".into(), json!(halign_to_str(h)));
@@ -5438,7 +5476,7 @@ impl SheetApp {
                     }
                     let polled: Option<Result<Option<u64>, String>> = match &mut edit {
                         StashedRoomEdit::Room { edit: room_edit, .. } => {
-                            let res = match room_edit {
+                            match room_edit {
                                 RoomEdit::Image { doc, room, .. } => {
                                     if self.doc_uid != *doc
                                         || self.doc.collab.room_lost
@@ -5452,6 +5490,7 @@ impl SheetApp {
                                         ))
                                     } else {
                                         self.poll_sandbox_image_receipt(room_tx_id)
+                                            .map(|r| r.map(Some))
                                     }
                                 }
                                 RoomEdit::DataOperation { doc, room } => {
@@ -5467,13 +5506,13 @@ impl SheetApp {
                                         ))
                                     } else {
                                         self.poll_conditional_paste_receipt(room_tx_id, "数据操作")
+                                            .map(|r| r.map(Some))
                                     }
                                 }
                                 RoomEdit::SheetTab { .. } | RoomEdit::CanvasObjects { .. } => {
                                     self.poll_ai_sheet_receipt(room_edit, room_tx_id)
                                 }
-                            };
-                            res.map(|r| r.map(Some))
+                            }
                         }
                         StashedRoomEdit::Structure { receipt, .. } => receipt.poll(self),
                     };
@@ -5516,6 +5555,18 @@ impl SheetApp {
                                             })
                                         }
                                     };
+                                    // The AI deleted the sheet this turn worked from. Carry on from
+                                    // the sheet now open, as a local delete does.
+                                    if let RoomEdit::SheetTab { deletes: Some(gone), .. } = &room_edit
+                                        && self.ai.runtime_turn_view.is_some_and(|v| v.sheet == *gone)
+                                    {
+                                        self.ai.runtime_turn_view = Some(self.ai_view_now());
+                                    }
+                                    if undo_id_opt.is_none() {
+                                        details["note"] = json!(
+                                            "协作中删除或复制工作表不能撤销，本机此前的撤销记录也已清空"
+                                        );
+                                    }
                                     if let Some(target) = switch {
                                         if !target.is_some_and(|si| {
                                             !self.wb.sheet(si).is_hidden()
@@ -5537,7 +5588,6 @@ impl SheetApp {
                                             "pending_canvas_objects",
                                             "pending_conditional_paste",
                                             "pending_sheet_tab",
-                                            "pending_tab_target",
                                         ] {
                                             obj.remove(k);
                                         }
@@ -5666,9 +5716,7 @@ impl SheetApp {
                             let _ = reply.send(Err(e));
                         }
                         Ok(Ok(prev)) => {
-                            state
-                                .sheet_previews
-                                .push(ai_pending_preview_to_sheet_patch(prev, sheet_name));
+                            state.add_reorder(prev, sheet_name);
                             state.next_op_idx += 1;
                             self.advance_compound_preview(*state, cancel, reply, ctx);
                         }
@@ -7690,6 +7738,7 @@ impl SheetApp {
             overwritten_non_blank_cells: 0,
             clears_non_blank: false,
             requires_private_parts_consent: false,
+            lifts_sheet_protection: false,
             risk,
             summary_parts: Vec::new(),
             notes: Vec::new(),
@@ -7697,6 +7746,34 @@ impl SheetApp {
             prepared_objects: std::collections::HashMap::new(),
         };
         self.advance_compound_preview(state, cancel, reply, ctx);
+    }
+
+    /// Why a sheet tab cannot be changed now. Preview and commit both ask, so a
+    /// change that will be refused is never offered for approval.
+    fn sheet_tab_refusal(&self, action: SheetOpKind) -> Option<&'static str> {
+        if self.editing.is_some() || self.editor.dv_alert.is_some() {
+            return Some("请先完成当前单元格输入，再管理工作表");
+        }
+        let locked = self.wb.protection.as_ref().is_some_and(|p| p.lock_structure);
+        let lost = self.doc.collab.room_lost;
+        match action {
+            SheetOpKind::Switch => None,
+            SheetOpKind::TabColor if lost => Some("协作连接中断，重连后再修改标签颜色"),
+            SheetOpKind::TabColor if locked => Some("工作簿结构受保护，无法修改标签颜色"),
+            SheetOpKind::TabColor => None,
+            _ if locked => Some("工作簿结构受保护，无法更改工作表结构"),
+            _ if lost => Some("协作连接中断，重连后再管理工作表"),
+            _ if self.net.as_ref().is_some_and(crate::net::Net::pending_structure) => {
+                Some("正在等待主持人确认上一项结构操作，请稍候")
+            }
+            _ => None,
+        }
+    }
+
+    fn note_room_cannot_undo(&self, state: &mut CompoundPreviewState) {
+        if self.net.is_some() {
+            state.notes.push("协作中不能撤销，本机此前的撤销记录也会清空".to_owned());
+        }
     }
 
     fn advance_compound_preview(
@@ -7734,6 +7811,7 @@ impl SheetApp {
                         return;
                     }
                     let mut overwritten = BTreeSet::new();
+                    let mut headers = Vec::new();
                     let mut bounds = (u32::MAX, u32::MAX, 0_u32, 0_u32);
                     for edit in edits {
                         if edit.embed_image_id.is_some() {
@@ -7759,6 +7837,14 @@ impl SheetApp {
                             bounds.2.max(r),
                             bounds.3.max(c),
                         );
+                        if let Some(text) = edit.rich_runs.as_deref() {
+                            let text: String = text.iter().map(|run| run.text.as_str()).collect();
+                            headers.push((r, c, Cell { value: Value::Text(text.into()), formula: None }));
+                        } else if let Some(formula) = &edit.formula {
+                            headers.push((r, c, Cell { value: Value::Empty, formula: Some(formula.as_str().into()) }));
+                        } else if let Some(value) = &edit.value {
+                            headers.push((r, c, Cell { value: cell_input_value_to_core(value), formula: None }));
+                        }
                         if (edit.value.is_some() || edit.formula.is_some() || edit.rich_runs.is_some())
                             && sh.get(r, c).is_some_and(|cell| !cell.is_blank())
                         {
@@ -7772,6 +7858,13 @@ impl SheetApp {
                                 state.clears_non_blank = true;
                             }
                         }
+                    }
+                    if let Err(error) = ai_objects_ops::ensure_table_headers_kept(
+                        sh,
+                        headers.iter().map(|(r, c, cell)| (*r, *c, cell)),
+                    ) {
+                        let _ = reply.send(Err(error));
+                        return;
                     }
                     state.overwritten_non_blank_cells = state
                         .overwritten_non_blank_cells
@@ -7815,6 +7908,10 @@ impl SheetApp {
                         return;
                     }
                     let sh = self.wb.sheet(si);
+                    if let Err(error) = ai_objects_ops::ensure_range_avoids_table_headers(sh, rect) {
+                        let _ = reply.send(Err(error));
+                        return;
+                    }
                     let mut count = 0usize;
                     for (_, cell) in sheetcore::sync::iter_sheet_rect(sh, rect) {
                         if !cell.is_blank() {
@@ -7886,10 +7983,8 @@ impl SheetApp {
                     to_index,
                     tab_color,
                 } => {
-                    if self.editing.is_some() || self.editor.dv_alert.is_some() {
-                        let _ = reply.send(Err(
-                            "请先完成当前单元格输入，再管理工作表".to_owned(),
-                        ));
+                    if let Some(reason) = self.sheet_tab_refusal(*action) {
+                        let _ = reply.send(Err(reason.to_owned()));
                         return;
                     }
                     match action {
@@ -7932,6 +8027,7 @@ impl SheetApp {
                                 return;
                             }
                             state.summary_parts.push(format!("删除工作表「{name}」"));
+                            self.note_room_cannot_undo(&mut state);
                         }
                         SheetOpKind::Duplicate => {
                             if self.resolve_sheet_index(Some(name)).is_none() {
@@ -7942,6 +8038,7 @@ impl SheetApp {
                             state
                                 .summary_parts
                                 .push(format!("复制工作表「{name}」为「{dst}」"));
+                            self.note_room_cannot_undo(&mut state);
                         }
                         SheetOpKind::Move => {
                             if self.resolve_sheet_index(Some(name)).is_none() {
@@ -7996,23 +8093,6 @@ impl SheetApp {
                             state.summary_parts.push(format!("取消隐藏工作表「{name}」"));
                         }
                         SheetOpKind::TabColor => {
-                            if self.doc.collab.room_lost {
-                                let _ = reply.send(Err(
-                                    "协作连接中断，重连后再修改标签颜色".to_owned(),
-                                ));
-                                return;
-                            }
-                            if self
-                                .wb
-                                .protection
-                                .as_ref()
-                                .is_some_and(|p| p.lock_structure)
-                            {
-                                let _ = reply.send(Err(
-                                    "工作簿结构受保护，无法修改标签颜色".to_owned(),
-                                ));
-                                return;
-                            }
                             if self.resolve_sheet_index(Some(name)).is_none() {
                                 let _ = reply.send(Err(format!("未找到工作表「{name}」")));
                                 return;
@@ -8040,7 +8120,6 @@ impl SheetApp {
                     sheet,
                     range,
                     action,
-                    options,
                     ..
                 } => {
                     let Some(si) = self.runtime_resolve_sheet_index(sheet.as_deref()) else {
@@ -8065,12 +8144,12 @@ impl SheetApp {
                         let _ = reply.send(Err(format!("区域地址无效：{range}")));
                         return;
                     };
-                    if matches!(action, DataOpKind::SortAsc | DataOpKind::SortDesc)
-                        && let Err(e) = ai_sort_key(&spec.arguments, rect.1, rect.3)
-                    {
-                        let _ = reply.send(Err(e));
-                        return;
-                    }
+                    // The commit cuts an oversized range to the used cells. Show that.
+                    let rect = confirmation::data_bounds(
+                        self.wb.sheet(si),
+                        rect,
+                        spec.arguments["op"].as_str().unwrap_or(""),
+                    );
                     let op_lbl = match action {
                         DataOpKind::ClearContents => "清空内容",
                         DataOpKind::ClearFormats => "清除格式",
@@ -8097,38 +8176,49 @@ impl SheetApp {
                     } else {
                         format!("{op_lbl} · {sh_name}（全表）")
                     };
-                    state.summary_parts.push(lbl.clone());
+                    state.summary_parts.push(lbl);
                     spec.arguments["sheet"] = json!(sh_name);
-                    let uses_extended_reorder = match action {
-                        DataOpKind::SortAsc | DataOpKind::SortDesc => options
-                            .as_ref()
-                            .and_then(JsonValue::as_object)
-                            .is_some_and(|o| o.contains_key("has_header")),
-                        DataOpKind::Deduplicate => options
-                            .as_ref()
-                            .and_then(JsonValue::as_object)
-                            .is_some_and(|o| {
-                                o.contains_key("columns") || o.contains_key("has_header")
-                            }),
-                        _ => false,
-                    };
-                    // Offload reorder preview for BOTH single-op AND compound patches.
-                    if !uses_extended_reorder
-                        && let Some(bg) = self.start_reorder_diff(&spec, &lbl, ctx)
-                    {
-                        self.ai.status_hint = "正在生成排序或去重的前后值预览…".into();
-                        self.ai
-                            .runtime_pending_host_ops
-                            .push(PendingHostOp::PreviewReorder {
-                                job: bg,
-                                sheet_name: sh_name,
-                                state: Box::new(state),
-                                cancel,
-                                reply,
-                            });
-                        return;
-                    }
-                    if matches!(action, DataOpKind::MergeSame) {
+                    if matches!(
+                        action,
+                        DataOpKind::SortAsc
+                            | DataOpKind::SortDesc
+                            | DataOpKind::MultiSort
+                            | DataOpKind::Deduplicate
+                    ) {
+                        let (job, area) = match self.reorder_preview_job(&spec.arguments) {
+                            Ok(job) => job,
+                            Err(e) => {
+                                let _ = reply.send(Err(e));
+                                return;
+                            }
+                        };
+                        // Offload a large preview for BOTH single-op AND compound patches.
+                        if area > crate::data_reorder::ASYNC_REORDER_CELLS {
+                            let job = self.start_reorder_diff(job, ctx);
+                            self.ai.status_hint = "正在生成排序或去重的前后值预览…".into();
+                            self.ai
+                                .runtime_pending_host_ops
+                                .push(PendingHostOp::PreviewReorder {
+                                    job,
+                                    sheet_name: sh_name,
+                                    state: Box::new(state),
+                                    cancel,
+                                    reply,
+                                });
+                            return;
+                        }
+                        match job.run() {
+                            Ok(preview) => state.add_reorder(preview, sh_name),
+                            // An earlier step may be what makes this range sortable.
+                            Err(e) if op_idx > 0 => {
+                                state.notes.push(format!("无法预览排序或去重结果：{e}"));
+                            }
+                            Err(e) => {
+                                let _ = reply.send(Err(e));
+                                return;
+                            }
+                        }
+                    } else if matches!(action, DataOpKind::MergeSame) {
                         let rect = confirmation::data_bounds(self.wb.sheet(si), rect, "merge_same");
                         let (preview, removed) = match self.merge_same_preview(si, rect) {
                             Ok(result) => result,
@@ -8247,6 +8337,13 @@ impl SheetApp {
                                     }));
                                     return;
                                 }
+                                if intent.dv.is_some() {
+                                    if self.ai_validation_sync_blocked() {
+                                        let _ = reply.send(Err(AI_VALIDATION_SYNC_REFUSAL.to_owned()));
+                                        return;
+                                    }
+                                    state.notes.push("同时清除区域内的数据验证".to_owned());
+                                }
                                 if clear_contents && count > 0 {
                                     state.overwritten_non_blank_cells =
                                         state.overwritten_non_blank_cells.saturating_add(count);
@@ -8261,135 +8358,6 @@ impl SheetApp {
                                         col: rect.1,
                                         before: format!("区域内 {count} 格"),
                                         after: op_lbl.to_owned(),
-                                    }],
-                                });
-                            }
-                            Err(e) => {
-                                let _ = reply.send(Err(e));
-                                return;
-                            }
-                        }
-                    } else if matches!(action, DataOpKind::MultiSort)
-                        || (matches!(action, DataOpKind::SortAsc | DataOpKind::SortDesc)
-                            && uses_extended_reorder)
-                    {
-                        if self.doc.collab.room_lost {
-                            let _ = reply.send(Err(
-                                "协作连接已断开，请重连后再排序".to_owned(),
-                            ));
-                            return;
-                        }
-                        if self
-                            .wb
-                            .sheet(si)
-                            .protection
-                            .as_ref()
-                            .is_some_and(|p| !p.can(sheetcore::protection::ProtOp::Sort))
-                        {
-                            let _ = reply.send(Err("受保护工作表禁止排序".to_owned()));
-                            return;
-                        }
-                        let keys: Vec<JsonValue> = if *action == DataOpKind::MultiSort {
-                            spec.arguments
-                                .get("sort_keys")
-                                .and_then(JsonValue::as_array)
-                                .cloned()
-                                .unwrap_or_default()
-                        } else {
-                            let sort_col = match ai_sort_key(&spec.arguments, rect.1, rect.3) {
-                                Ok(c) => c,
-                                Err(e) => {
-                                    let _ = reply.send(Err(e));
-                                    return;
-                                }
-                            };
-                            vec![json!({"col": sort_col, "asc": *action == DataOpKind::SortAsc})]
-                        };
-                        let has_header = spec
-                            .arguments
-                            .get("has_header")
-                            .and_then(JsonValue::as_bool);
-                        match ai_objects_ops::plan_multi_sort(
-                            &self.wb, si, rect, &keys, has_header,
-                        ) {
-                            Ok((intent, desc)) => {
-                                state.sheet_previews.push(SheetPatchPreview {
-                                    sheet_idx: si,
-                                    sheet_name: sh_name,
-                                    rects: vec![rect],
-                                    cells: vec![PatchDiffEntry {
-                                        row: rect.0,
-                                        col: rect.1,
-                                        before: format!("调整 {} 格", intent.writes.len()),
-                                        after: desc,
-                                    }],
-                                });
-                            }
-                            Err(e) => {
-                                let _ = reply.send(Err(e));
-                                return;
-                            }
-                        }
-                    } else if matches!(action, DataOpKind::Deduplicate) && uses_extended_reorder {
-                        if self.doc.collab.room_lost {
-                            let _ = reply.send(Err(
-                                "协作连接已断开，请重连后再删除重复行".to_owned(),
-                            ));
-                            return;
-                        }
-                        let cols_vec = match spec.arguments.get("columns") {
-                            None | Some(JsonValue::Null) => Vec::new(),
-                            Some(JsonValue::Array(arr)) => {
-                                let mut out = Vec::with_capacity(arr.len());
-                                for item in arr {
-                                    if let Some(n) = item
-                                        .as_u64()
-                                        .and_then(|v| u32::try_from(v).ok())
-                                        .filter(|&c| c < sheetcore::sync::MAX_COLS)
-                                    {
-                                        out.push(n);
-                                    } else if let Some(s) = item.as_str()
-                                        && let Some((_, c)) =
-                                            checked_address(&format!("{}1", s.trim()))
-                                    {
-                                        out.push(c);
-                                    } else {
-                                        let _ = reply.send(Err("columns 包含无效列标识".into()));
-                                        return;
-                                    }
-                                }
-                                out
-                            }
-                            Some(_) => {
-                                let _ = reply.send(Err(
-                                    "columns 需为列字母或 0-based 列号数组".into(),
-                                ));
-                                return;
-                            }
-                        };
-                        let has_header = spec
-                            .arguments
-                            .get("has_header")
-                            .and_then(JsonValue::as_bool);
-                        match ai_objects_ops::plan_deduplicate_columns(
-                            &self.wb,
-                            si,
-                            rect,
-                            &cols_vec,
-                            has_header,
-                        ) {
-                            Ok((_, removed, desc)) => {
-                                state.overwritten_non_blank_cells =
-                                    state.overwritten_non_blank_cells.saturating_add(removed);
-                                state.sheet_previews.push(SheetPatchPreview {
-                                    sheet_idx: si,
-                                    sheet_name: sh_name,
-                                    rects: vec![rect],
-                                    cells: vec![PatchDiffEntry {
-                                        row: rect.0,
-                                        col: rect.1,
-                                        before: format!("删除重复 {removed} 行"),
-                                        after: desc,
                                     }],
                                 });
                             }
@@ -8608,7 +8576,20 @@ impl SheetApp {
                     if deleting > 0 {
                         state.risk = state.risk.max(RiskLevel::DestructiveOrExternal);
                     }
-                    if let Some(spec) = patch_op_to_legacy_tool_spec(&op, Some(&sh_name))
+                    let spec = patch_op_to_legacy_tool_spec(&op, Some(&sh_name));
+                    if spec
+                        .as_ref()
+                        .and_then(|spec| spec.arguments["ops"].as_array())
+                        .and_then(|ops| comment_plan::parse(sh, ops).ok())
+                        .is_some_and(|ops| {
+                            let me = self.comment_author_default();
+                            comment_plan::rewrites_other_author(sh, &ops, &me)
+                        })
+                    {
+                        state.risk = state.risk.max(RiskLevel::BulkOrStructural);
+                        state.notes.push("会改写其他人写的批注".to_owned());
+                    }
+                    if let Some(spec) = spec
                         && let Some(prev) = self.build_ai_pending_preview(&spec)
                     {
                         state
@@ -8709,6 +8690,21 @@ impl SheetApp {
                                 return;
                             }
                         }
+                    }
+                    if matches!(op, PatchOp::Validation { .. })
+                        && let Ok(Some((count, prev))) = self.ai_rule_overwrites(&spec)
+                    {
+                        // The request names the dropdown cells, not these.
+                        let name = self.wb.sheet(prev.sheet_idx).name.clone();
+                        state.risk = state.risk.max(RiskLevel::BulkOrStructural);
+                        state.overwritten_non_blank_cells =
+                            state.overwritten_non_blank_cells.saturating_add(count);
+                        state
+                            .summary_parts
+                            .push(format!("联动下拉的辅助数据覆盖 {name} 已有内容 {count} 格"));
+                        state
+                            .sheet_previews
+                            .push(ai_pending_preview_to_sheet_patch(prev, name));
                     }
                     match self.stage_ai_workbook_command(&spec) {
                         Ok((lbl, prev)) => {
@@ -9013,11 +9009,36 @@ impl SheetApp {
                     match ai_objects_ops::plan_hyperlinks_paste(&self.wb, si, ops) {
                         Ok((intent, _, summary)) => {
                             let sh_name = self.wb.sheet(si).name.clone();
+                            let mut replaced = 0usize;
+                            let mut texts = Vec::new();
+                            for write in &intent.writes {
+                                let (r, c) = (write.row, write.col);
+                                let sheet = self.wb.sheet(si);
+                                if sheet.authored_input(r, c).is_some_and(|cell| !cell.is_blank()) {
+                                    replaced += 1;
+                                }
+                                if let Some(cell) = write.cell.as_ref().filter(|_| texts.len() < 64) {
+                                    texts.push(PatchDiffEntry {
+                                        row: r,
+                                        col: c,
+                                        before: self.wb.display_cell(si, r, c),
+                                        after: format!("显示文字：{}", cell.value.display()),
+                                    });
+                                }
+                            }
+                            if replaced > 0 {
+                                // A link is not expected to change what the cell holds.
+                                state.risk = state.risk.max(RiskLevel::BulkOrStructural);
+                                state.overwritten_non_blank_cells =
+                                    state.overwritten_non_blank_cells.saturating_add(replaced);
+                            }
                             let rects: Vec<Rect> = intent
                                 .hyperlinks
                                 .iter()
+                                .map(|&((r, c), _)| (r, c))
+                                .chain(intent.writes.iter().map(|w| (w.row, w.col)))
                                 .take(64)
-                                .map(|&((r, c), _)| (r, c, r, c))
+                                .map(|(r, c)| (r, c, r, c))
                                 .collect();
                             let cells: Vec<PatchDiffEntry> = intent
                                 .hyperlinks
@@ -9039,6 +9060,7 @@ impl SheetApp {
                                         None => "删除超链接".into(),
                                     },
                                 })
+                                .chain(texts)
                                 .collect();
                             state.summary_parts.push(format!("{summary} · {sh_name}"));
                             state.sheet_previews.push(SheetPatchPreview {
@@ -9203,8 +9225,25 @@ impl SheetApp {
                         .wb
                         .sheets
                         .iter()
-                        .map(|s| sheetcore::model::Sheet::new(s.name.clone()))
+                        .map(|s| {
+                            let mut copy = sheetcore::model::Sheet::new(s.name.clone());
+                            copy.tables = s.tables.clone();
+                            copy
+                        })
                         .collect();
+                    // Sheets that earlier steps of this patch will have made.
+                    for earlier in &state.patch.ops[..op_idx] {
+                        if let PatchOp::ManageSheet {
+                            action: SheetOpKind::Create | SheetOpKind::Duplicate | SheetOpKind::Rename,
+                            name,
+                            new_name,
+                            ..
+                        } = earlier
+                        {
+                            let made = new_name.as_deref().unwrap_or(name);
+                            sim_wb.sheets.push(sheetcore::model::Sheet::new(made));
+                        }
+                    }
                     sim_wb.names = self.wb.names.clone();
                     let mut descs = Vec::with_capacity(ops.len());
                     for item in ops {
@@ -9246,13 +9285,13 @@ impl SheetApp {
                         let _ = reply.send(Err("受保护工作表禁止编辑图形或对象".to_owned()));
                         return;
                     }
-                    let op_norm = spec
-                        .get("op")
-                        .or_else(|| spec.get("action"))
-                        .and_then(JsonValue::as_str)
-                        .unwrap_or("delete")
-                        .trim()
-                        .to_ascii_lowercase();
+                    let op_norm = match crate::ai_runtime::patch::spec_action(spec) {
+                        Ok(op) => op.unwrap_or_else(|| "delete".to_owned()),
+                        Err(error) => {
+                            let _ = reply.send(Err(error));
+                            return;
+                        }
+                    };
                     if op_norm != "delete" {
                         let _ = reply.send(Err(format!(
                             "不支持的图片管理操作：{op_norm}（当前支持 delete）"
@@ -9280,8 +9319,12 @@ impl SheetApp {
                         return;
                     };
                     match ai_objects_ops::plan_sheet_protection_meta(&self.wb, si, spec) {
-                        Ok((_, summary)) => {
+                        Ok((change, summary)) => {
                             let sh_name = self.wb.sheet(si).name.clone();
+                            if ai_objects_ops::lifts_sheet_protection(&change) {
+                                state.lifts_sheet_protection = true;
+                                state.notes.push("会放开这张表原本禁止的操作".to_owned());
+                            }
                             state.summary_parts.push(format!("{summary} · {sh_name}"));
                         }
                         Err(e) => {
@@ -9317,6 +9360,7 @@ impl SheetApp {
             overwritten_non_blank_cells: state.overwritten_non_blank_cells,
             clears_non_blank: Some(state.clears_non_blank),
             requires_private_parts_consent: state.requires_private_parts_consent,
+            lifts_sheet_protection: state.lifts_sheet_protection,
             sheet_previews: state.sheet_previews,
             captured_revision: WorkbookRevision::from_triple(state.rev_triple),
             settled_pending_calc: state.settled_pending_calc,
@@ -9468,6 +9512,10 @@ impl SheetApp {
             {
                 first_focus = Some((si, first.row, first.col));
             }
+            ai_objects_ops::ensure_table_headers_kept(
+                self.wb.sheet(si),
+                writes.iter().filter_map(|w| Some((w.row, w.col, w.cell.as_ref()?))),
+            )?;
             let keys = per_sheet_keys.remove(&si).unwrap_or_default();
             let count = writes.len();
             writtens.push(WrittenCells {
@@ -9743,6 +9791,10 @@ impl SheetApp {
                 .unwrap_or_else(|| crate::tx_exec::AccessRequirements::for_sheet(si));
             self.preflight_access(&req, label)
                 .map_err(|err| map_tx_err(self, err))?;
+            ai_objects_ops::ensure_table_headers_kept(
+                self.wb.sheet(si),
+                cells.iter().filter_map(|(&(r, c), (cell, _, _))| Some((r, c, cell.as_ref()?))),
+            )?;
             let mut intent = sheetcore::tx::SheetPasteIntent::new(si);
             let focus = (si, keys[0].0, keys[0].1);
             for ((row, col), (cell, style_opt, rich)) in cells {
@@ -9810,7 +9862,7 @@ impl SheetApp {
         let mut writtens = Vec::with_capacity(prepared_intents.len());
         for (si, intent, req, focus, keys) in prepared_intents {
             let queued_before = self.last_forward_paste_tx();
-            match self.execute_sheet_paste_edit(intent, &req, label, focus) {
+            match self.execute_ai_sheet_paste(intent, &req, label, focus) {
                 Ok(crate::tx_exec::ValuesBatchOutcome::Committed(_)) => {
                     total_written = total_written.saturating_add(keys.len());
                     writtens.push(WrittenCells {
@@ -10538,11 +10590,15 @@ impl SheetApp {
                     state.stats.styles_updated += 1;
                     state.last_details = res;
                 }
-                PatchOp::ManageSheet { action, .. } => {
+                PatchOp::ManageSheet { action, name, .. } => {
                     let Some(spec) = patch_op_to_legacy_tool_spec(&op, Some(&cur_default)) else {
                         state.next_op_idx += 1;
                         continue;
                     };
+                    let deletes = matches!(action, SheetOpKind::Delete)
+                        .then(|| self.resolve_sheet_index(Some(name)))
+                        .flatten()
+                        .map(|si| self.wb.sheet(si).identity);
                     let (label, res) = self.tool_manage_sheet(&spec.arguments);
                     if let Some(tx_id) = res.get("pending_room_tx").and_then(JsonValue::as_u64) {
                         let Some(net) = &self.net else {
@@ -10573,7 +10629,9 @@ impl SheetApp {
                                     doc: self.doc_uid,
                                     room: net.outbox_session_id(),
                                     switch_to,
+                                    deletes,
                                     rejection: None,
+                                    done_without_undo: false,
                                 },
                                 summary: state.patch.summary.clone(),
                                 details: details.clone(),
@@ -11046,17 +11104,6 @@ impl SheetApp {
                             }
                         }
                     }
-                    let mut final_rows: std::collections::BTreeMap<u32, f32> =
-                        std::collections::BTreeMap::new();
-                    if !autofit_rows.is_empty() {
-                        for (r, h) in ai_objects_ops::plan_autofit_rows(&self.wb, si, autofit_rows)
-                        {
-                            final_rows.insert(r, h);
-                        }
-                    }
-                    for &(r, h) in row_heights {
-                        final_rows.insert(r, h);
-                    }
                     let mut final_cols: std::collections::BTreeMap<u32, f32> =
                         std::collections::BTreeMap::new();
                     if !autofit_cols.is_empty() {
@@ -11067,6 +11114,21 @@ impl SheetApp {
                     }
                     for &(c, w) in col_widths {
                         final_cols.insert(c, w);
+                    }
+                    let mut final_rows: std::collections::BTreeMap<u32, f32> =
+                        std::collections::BTreeMap::new();
+                    if !autofit_rows.is_empty() {
+                        for (r, h) in ai_objects_ops::plan_autofit_rows(
+                            &self.wb,
+                            si,
+                            autofit_rows,
+                            &final_cols,
+                        ) {
+                            final_rows.insert(r, h);
+                        }
+                    }
+                    for &(r, h) in row_heights {
+                        final_rows.insert(r, h);
                     }
                     let merged_rows: Vec<(u32, f32)> = final_rows.into_iter().collect();
                     let merged_cols: Vec<(u32, f32)> = final_cols.into_iter().collect();
@@ -11591,26 +11653,17 @@ impl SheetApp {
     }
 
     fn validate_compound_patch_room_ops(&self, patch: &WorkbookPatch) -> Result<(), String> {
-        let is_deferred_reorder = |op: &PatchOp| -> bool {
-            match op {
+        let is_deferred_reorder = |op: &PatchOp| {
+            matches!(
+                op,
                 PatchOp::DataOperation {
-                    action: DataOpKind::SortAsc | DataOpKind::SortDesc,
-                    options,
+                    action: DataOpKind::SortAsc
+                        | DataOpKind::SortDesc
+                        | DataOpKind::MultiSort
+                        | DataOpKind::Deduplicate,
                     ..
-                } => options
-                    .as_ref()
-                    .and_then(JsonValue::as_object)
-                    .is_none_or(|o| !o.contains_key("has_header")),
-                PatchOp::DataOperation {
-                    action: DataOpKind::Deduplicate,
-                    options,
-                    ..
-                } => options
-                    .as_ref()
-                    .and_then(JsonValue::as_object)
-                    .is_none_or(|o| !o.contains_key("columns") && !o.contains_key("has_header")),
-                _ => false,
-            }
+                }
+            )
         };
         let has_reorder = patch.ops.iter().any(is_deferred_reorder);
         if has_reorder && self.tasks.reorder.is_some() {
@@ -11845,8 +11898,8 @@ impl SheetApp {
                         .map_err(|err| map_access_err(self, err))?;
                 }
                 PatchOp::ManageSheet { action, name, .. } => {
-                    if self.editing.is_some() || self.editor.dv_alert.is_some() {
-                        return Err("请先完成当前单元格输入，再管理工作表".into());
+                    if let Some(reason) = self.sheet_tab_refusal(*action) {
+                        return Err(reason.into());
                     }
                     match action {
                         SheetOpKind::Create
@@ -11856,39 +11909,8 @@ impl SheetApp {
                         | SheetOpKind::Move
                         | SheetOpKind::Hide
                         | SheetOpKind::Unhide
-                        | SheetOpKind::VeryHidden => {
-                            if self
-                                .wb
-                                .protection
-                                .as_ref()
-                                .is_some_and(|p| p.lock_structure)
-                            {
-                                return Err("工作簿结构受保护，无法更改工作表结构".into());
-                            }
-                            if self.doc.collab.room_lost {
-                                return Err("协作连接中断，重连后再管理工作表".into());
-                            }
-                            if self
-                                .net
-                                .as_ref()
-                                .is_some_and(crate::net::Net::pending_structure)
-                            {
-                                return Err("正在等待主持人确认上一项结构操作，请稍候".into());
-                            }
-                        }
-                        SheetOpKind::TabColor => {
-                            if self.doc.collab.room_lost {
-                                return Err("协作连接中断，重连后再修改标签颜色".into());
-                            }
-                            if self
-                                .wb
-                                .protection
-                                .as_ref()
-                                .is_some_and(|p| p.lock_structure)
-                            {
-                                return Err("工作簿结构受保护，无法修改标签颜色".into());
-                            }
-                        }
+                        | SheetOpKind::VeryHidden
+                        | SheetOpKind::TabColor => {}
                         SheetOpKind::Switch => {
                             if let Some(target) = self.resolve_sheet_index(Some(name)) {
                                 if self.wb.sheet(target).is_hidden() {
@@ -12691,7 +12713,9 @@ impl SheetApp {
                                 doc: self.doc_uid,
                                 room: net.outbox_session_id(),
                                 switch_to: switched.then(|| receipt.active_sheet.clone()),
+                                deletes: None,
                                 rejection: None,
+                                done_without_undo: false,
                             },
                         )
                     } else {

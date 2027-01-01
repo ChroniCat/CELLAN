@@ -1016,7 +1016,7 @@ impl Operation {
     }
 
     /// The cells this operation may move, without the header row or column kept in place.
-    fn moved_rect(&self, sheet: &Sheet, rect: Rect) -> Rect {
+    pub(super) fn moved_rect(&self, sheet: &Sheet, rect: Rect) -> Rect {
         let (r1, c1, r2, c2) = rect;
         match self {
             Self::Rows { .. } => self.row_data_rect(sheet, rect, self.declared_header(sheet, rect)),

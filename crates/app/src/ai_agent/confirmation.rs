@@ -1,7 +1,7 @@
 use super::*;
 
 type CellRect = (u32, u32, u32, u32);
-const DIFF_SAMPLE: usize = 512;
+pub(super) const DIFF_SAMPLE: usize = 512;
 pub(super) const MAX_PREVIEW_RECTS: usize = 256;
 const FILL_FORMULA_PREVIEW_INSPECT_CAP: usize = 4_096;
 pub(super) const AUTO_BULK_OVERWRITE_THRESHOLD: usize = 50;
@@ -47,7 +47,10 @@ pub(super) fn data_bounds(
 ) -> CellRect {
     let (r1, c1, r2, c2) = requested;
     if u64::from(r2 - r1 + 1) * u64::from(c2 - c1 + 1) <= 200_000
-        || matches!(op, "clear_contents" | "highlight_duplicates")
+        || matches!(
+            op,
+            "clear_contents" | "clear_formats" | "clear_all" | "highlight_duplicates"
+        )
     {
         return requested;
     }
@@ -317,57 +320,25 @@ pub(super) fn describe_style_change(
     }
 }
 
-fn reorder_preview(
-    book: Option<&sheetcore::Workbook>,
-    sheet: &sheetcore::model::Sheet,
+/// Before and after text of one moved cell. Hidden formulas stay hidden.
+pub(super) fn reorder_diff(
     styles: &sheetcore::style::StyleTable,
-    idx: usize,
-    rect: CellRect,
-    op: &str,
-    key: u32,
-) -> Result<AiPendingPreview, String> {
-    use sheetcore::{data_tools, sort_filter};
-    let sheet_protected = sheet.protection.as_ref().is_some_and(|p| p.sheet);
-    let (r1, c1, r2, c2) = rect;
-    sort_filter::validate_sort_region(sheet, rect)?;
-    let header = sort_filter::has_header(sheet, r1, c1, r2, c2);
-    let mut cells = Vec::new();
-    let mut append = |delta: &sheetcore::undo::CellDelta| {
-        let old_hidden = sheet_protected && styles.get(delta.before_style).hidden;
-        let new_hidden = sheet_protected && styles.get(delta.after_style).hidden;
-        let mut old = raw_cell_visible(&delta.before, old_hidden);
-        let mut new = raw_cell_visible(&delta.after, new_hidden);
-        if delta.before_style != delta.after_style {
-            old.push_str(" [样式变化]");
-            new.push_str(" [样式变化]");
-        }
-        cells.push((delta.row, delta.col, old, new));
-    };
-    if op == "deduplicate" {
-        let pictures = book.map(|b| data_tools::RowPictures::read(b, idx, rect, &[])).unwrap_or_default();
-        let plan = data_tools::plan_remove_duplicates_with_pictures(sheet, idx, rect, &[], header, &pictures);
-        plan.deltas.iter().take(DIFF_SAMPLE).for_each(&mut append);
-    } else {
-        let region = (r1 + u32::from(header), c1, r2, c2);
-        let asc = op == "sort_asc";
-        if let Some(sort) = data_tools::CompactSort::plan(sheet, idx, region, key, asc, false)? {
-            sort.deltas()
-                .take(DIFF_SAMPLE)
-                .for_each(|delta| append(&delta));
-        } else {
-            let plan = sort_filter::plan_sort_axis(sheet, idx, region, key, asc, false)?;
-            plan.deltas.iter().take(DIFF_SAMPLE).for_each(&mut append);
-        }
+    sheet_protected: bool,
+    delta: &sheetcore::undo::CellDelta,
+) -> (String, String) {
+    let old_hidden = sheet_protected && styles.get(delta.before_style).hidden;
+    let new_hidden = sheet_protected && styles.get(delta.after_style).hidden;
+    let mut old = raw_cell_visible(&delta.before, old_hidden);
+    let mut new = raw_cell_visible(&delta.after, new_hidden);
+    if delta.before_style != delta.after_style {
+        old.push_str(" [样式变化]");
+        new.push_str(" [样式变化]");
     }
-    Ok(AiPendingPreview {
-        sheet_idx: idx,
-        rects: vec![rect],
-        cells,
-    })
+    (old, new)
 }
 
 pub(super) struct BackgroundDiff {
-    pub rx: mpsc::Receiver<Result<AiPendingPreview, String>>,
+    pub rx: mpsc::Receiver<Result<super::ai_reorder::ReorderPreview, String>>,
     pub revision: (u64, u64, u64),
 }
 
@@ -565,46 +536,36 @@ impl SheetApp {
         }
         false
     }
+    pub(super) fn reorder_preview_job(
+        &self,
+        args: &JsonValue,
+    ) -> Result<(super::ai_reorder::ReorderPreviewJob, u64), String> {
+        let si = self
+            .resolve_sheet_index(args.get("sheet").and_then(JsonValue::as_str))
+            .ok_or("未找到工作表")?;
+        super::ai_reorder::preview_job(&self.wb, si, args, self.doc.collab.room_lost)
+    }
     pub(super) fn start_reorder_diff(
         &self,
-        call: &ToolCallSpec,
-        _label: &str,
+        job: super::ai_reorder::ReorderPreviewJob,
         ctx: &egui::Context,
-    ) -> Option<BackgroundDiff> {
-        let args = &call.arguments;
-        let op = args["op"].as_str()?;
-        if call.name != "data_operation" || !matches!(op, "sort_asc" | "sort_desc" | "deduplicate")
-        {
-            return None;
-        }
-        let idx = self.resolve_sheet_index(args["sheet"].as_str())?;
-        let sheet = self.wb.sheet(idx);
-        let rect = data_bounds(sheet, checked_ai_data_range(args)?, op);
-        if u64::from(rect.2 - rect.0 + 1) * u64::from(rect.3 - rect.1 + 1) <= 20_000 {
-            return None;
-        }
-        let key = ai_sort_key(args, rect.1, rect.3).ok()?;
-        let snapshot = sheet.reorder_snapshot();
-        let book = (op == "deduplicate" && sheetcore::data_tools::RowPictures::possible(&self.wb, idx))
-            .then(|| self.wb.clone());
-        let styles = self.wb.styles.clone();
-        let op = op.to_owned();
+    ) -> BackgroundDiff {
         let wake = ctx.clone();
         let (tx, rx) = mpsc::channel();
         let failed = tx.clone();
         if let Err(error) = std::thread::Builder::new()
             .name("ai-reorder-preview".into())
             .spawn(move || {
-                let _ = tx.send(reorder_preview(book.as_ref(), &snapshot, &styles, idx, rect, &op, key));
+                let _ = tx.send(job.run());
                 wake.request_repaint();
             })
         {
             let _ = failed.send(Err(format!("无法启动排序预览：{error}")));
         }
-        Some(BackgroundDiff {
+        BackgroundDiff {
             rx,
             revision: self.ai_calc_revision(),
-        })
+        }
     }
     #[cfg(test)]
     pub(crate) fn stage_ai_confirmation(
@@ -1085,17 +1046,8 @@ impl SheetApp {
                             format!("共 {} 条规则；追加重复值规则（浅红底、深红字）", count + 1),
                         ));
                     }
-                    "sort_asc" | "sort_desc" | "deduplicate" => {
-                        return reorder_preview(
-                            Some(&self.wb),
-                            sheet,
-                            &self.wb.styles,
-                            idx,
-                            rect,
-                            op,
-                            ai_sort_key(args, c1, c2).ok()?,
-                        )
-                        .ok();
+                    op if super::ai_reorder::is_reorder(op) => {
+                        return self.reorder_preview_job(args).ok()?.0.run().ok().map(|p| p.preview);
                     }
                     "clear_contents" => {
                         let mut rects_overflow = false;
@@ -1223,12 +1175,16 @@ mod perf_tests {
             .expect("clear_contents preview");
         assert_no_secret("clear_contents", p_clear);
 
-        // 4) sort_asc (reorder_preview) redacts both old and moved hidden formulas
+        // 4) a sort the sheet refuses has no preview; an allowed one redacts both
+        //    old and moved hidden formulas
+        let sort = ToolCallSpec {
+            name: "data_operation".into(),
+            arguments: json!({"op": "sort_asc", "range": "A1:A2", "sort_col": "A"}),
+        };
+        assert!(app.build_ai_pending_preview(&sort).is_none());
+        app.wb.sheet_mut(0).protection.as_mut().unwrap().perms.sort = true;
         let p_sort = app
-            .build_ai_pending_preview(&ToolCallSpec {
-                name: "data_operation".into(),
-                arguments: json!({"op": "sort_asc", "range": "A1:A2", "sort_col": "A"}),
-            })
+            .build_ai_pending_preview(&sort)
             .expect("sort_asc preview");
         assert_no_secret("sort_asc", p_sort);
     }

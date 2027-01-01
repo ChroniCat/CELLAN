@@ -7,14 +7,14 @@
 //! transaction intents or metadata payloads ready for unified commit/undo/collab
 //! execution.
 
+use crate::ai_runtime::patch::spec_action;
 use serde_json::Value as JsonValue;
 use sheetcore::a1::parse_cell_ignoring_dollar;
 use sheetcore::arr::parse_a1_range;
 use sheetcore::canvas_sync::{CanvasObjectsPatch, next_stable_textbox_id};
 use sheetcore::cf::shift_formula;
 use sheetcore::data_tools::{
-    ColMode, MAX_SPLIT_OUTPUT_CELLS, RowPictures, SortKey, SortMode, SplitOpts,
-    plan_remove_duplicates_with_pictures, plan_sort_multi_with_context,
+    ColMode, MAX_SPLIT_OUTPUT_CELLS, SortKey, SortMode, SplitOpts,
     plan_text_to_columns as core_plan_text_to_columns,
 };
 use sheetcore::display::normalize_cell_line_breaks;
@@ -32,7 +32,6 @@ use sheetcore::search::{
     CompiledReplace, ReplaceScratch, SearchOpts, SearchOrder, cell_text_at, hits_in_rect,
     hits_in_sheet,
 };
-use sheetcore::sort_filter::has_header as detect_has_header;
 use sheetcore::sparkline::{EmptyAs, SparkKind, Sparkline, parse_ref as parse_sparkline_ref};
 use sheetcore::style::{CellStyle, format_cell_display, format_value_in};
 use sheetcore::subtotal::{SubFn, SubtotalOpts};
@@ -81,6 +80,55 @@ fn normalize_rect(rect: (u32, u32, u32, u32)) -> Result<(u32, u32, u32, u32), St
     Ok((r1, c1, r2, c2))
 }
 
+/// Refuse a write that would leave a table column under its old name, and say
+/// which operation renames it.
+pub(crate) fn ensure_table_headers_kept<'a>(
+    sh: &Sheet,
+    writes: impl IntoIterator<Item = (u32, u32, &'a Cell)>,
+) -> Result<(), String> {
+    let Some((r, c)) = crate::table_growth::changed_header(sh, writes) else {
+        return Ok(());
+    };
+    let table = sh
+        .tables
+        .iter()
+        .find(|t| t.header_row && t.range.0 == r && (t.range.1..=t.range.3).contains(&c))
+        .map_or("", |t| t.name.as_str());
+    Err(format!(
+        "{} 是超级表「{table}」的列标题，直接改写会让列名和公式引用对不上，未写入。\
+         请用 table 操作（action=update，rename_column={{col,new_name}}）重命名该列，其余单元格另行写入",
+        cell_name(r, c)
+    ))
+}
+
+/// The same rule for a formula range, which writes every cell it covers.
+pub(super) fn ensure_range_avoids_table_headers(
+    sh: &Sheet,
+    (r1, c1, r2, c2): (u32, u32, u32, u32),
+) -> Result<(), String> {
+    let formula = Cell { value: Value::Empty, formula: Some("=0".into()) };
+    let headers = sh.tables.iter().filter_map(|t| {
+        let left = t.range.1.max(c1);
+        (t.header_row && (r1..=r2).contains(&t.range.0) && left <= t.range.3.min(c2))
+            .then_some((t.range.0, left, &formula))
+    });
+    ensure_table_headers_kept(sh, headers)
+}
+
+fn ensure_paste_headers_kept(sh: &Sheet, intent: &SheetPasteIntent) -> Result<(), String> {
+    ensure_table_headers_kept(
+        sh,
+        intent.writes.iter().filter_map(|w| Some((w.row, w.col, w.cell.as_ref()?))),
+    )
+}
+
+fn ensure_batch_headers_kept(sh: &Sheet, writes: &[CellWrite]) -> Result<(), String> {
+    ensure_table_headers_kept(
+        sh,
+        writes.iter().filter_map(|w| Some((w.row, w.col, w.cell.as_ref()?))),
+    )
+}
+
 fn rect_area(rect: (u32, u32, u32, u32)) -> u64 {
     u64::from(rect.2 - rect.0 + 1).saturating_mul(u64::from(rect.3 - rect.1 + 1))
 }
@@ -93,7 +141,7 @@ fn rect_a1(rect: (u32, u32, u32, u32)) -> String {
     }
 }
 
-fn parse_col_letters(raw: &str) -> Option<u32> {
+pub(super) fn parse_col_letters(raw: &str) -> Option<u32> {
     let s = raw.trim().strip_prefix('$').unwrap_or(raw.trim());
     if !(1..=3).contains(&s.len()) || !s.bytes().all(|b| b.is_ascii_alphabetic()) {
         return None;
@@ -396,17 +444,19 @@ fn measure_cell_height_px(
     c: u32,
     st: &CellStyle,
     merge: Option<(u32, u32, u32, u32)>,
+    widths: &BTreeMap<u32, f32>,
 ) -> Option<f32> {
+    let width = |col: u32| widths.get(&col).copied().unwrap_or_else(|| sh.cols.size(col)).max(0.0);
     let raw_w = match merge {
         Some((_, mc1, _, mc2)) if mc2 > mc1 => (mc1..=mc2)
             .filter(|mc| !sh.hidden_cols.contains(mc))
-            .map(|mc| sh.cols.size(mc).max(0.0))
+            .map(width)
             .sum::<f32>(),
         _ => {
             if sh.hidden_cols.contains(&c) {
                 0.0
             } else {
-                sh.cols.size(c).max(0.0)
+                width(c)
             }
         }
     };
@@ -527,7 +577,13 @@ pub(super) fn plan_autofit_cols(wb: &Workbook, si: usize, cols: &[u32]) -> Vec<(
 
 /// Headless AutoFit row height calculator (no `egui::Context` required).
 /// Accounts for `CellStyle::size`, bold, indent, rich-text runs, and wrap-text line breaks.
-pub(super) fn plan_autofit_rows(wb: &Workbook, si: usize, rows: &[u32]) -> Vec<(u32, f32)> {
+/// `widths` are columns the same step resizes, so text wraps at the width it will have.
+pub(super) fn plan_autofit_rows(
+    wb: &Workbook,
+    si: usize,
+    rows: &[u32],
+    widths: &BTreeMap<u32, f32>,
+) -> Vec<(u32, f32)> {
     let Some(sh) = wb.sheets.get(si) else {
         return Vec::new();
     };
@@ -560,7 +616,7 @@ pub(super) fn plan_autofit_rows(wb: &Workbook, si: usize, rows: &[u32]) -> Vec<(
                 continue;
             }
             let st = wb.styles.get(sh.style_of(r, pos.col));
-            if let Some(h) = measure_cell_height_px(wb, sh, r, pos.col, st, merge) {
+            if let Some(h) = measure_cell_height_px(wb, sh, r, pos.col, st, merge, widths) {
                 best = best.max(h);
             }
         }
@@ -848,6 +904,13 @@ pub(super) fn build_page_setup_meta(sh: &Sheet, spec: &JsonValue) -> Result<Shee
             .and_then(|n| u16::try_from(n).ok())
             .ok_or_else(|| "scale 必须为 10..=400 整数".to_string())?;
         after.scale = sc.clamp(10, 400);
+        // A page fits or scales, never both. Asking for a scale alone picks the scale.
+        if ["fit_to_page", "fit_width", "fit_to_wide", "fit_height", "fit_to_tall"]
+            .iter()
+            .all(|key| obj.get(*key).is_none_or(JsonValue::is_null))
+        {
+            after.fit_to_page = false;
+        }
     }
     if let Some(v) = obj.get("fit_to_page") {
         after.fit_to_page = v
@@ -1073,6 +1136,18 @@ impl MergeMode {
 
 /// Plan a merge or unmerge operation with an explicit separator for `MergeMode::MergeContents`.
 pub(super) fn plan_merge_rect_with_sep(
+    wb: &Workbook,
+    si: usize,
+    rect: (u32, u32, u32, u32),
+    mode: MergeMode,
+    separator: &str,
+) -> Result<(SheetPasteIntent, usize, String), String> {
+    let plan = plan_merge_rect(wb, si, rect, mode, separator)?;
+    ensure_paste_headers_kept(sheet_at(wb, si)?, &plan.0)?;
+    Ok(plan)
+}
+
+fn plan_merge_rect(
     wb: &Workbook,
     si: usize,
     rect: (u32, u32, u32, u32),
@@ -1517,6 +1592,20 @@ pub(super) fn plan_clear_formats_or_all(
         }
     }
 
+    if clear_contents && !sh.dv.is_empty() {
+        let cuts: Vec<_> = crate::visible_row_intervals_in_range(&sh.hidden_rows, r1, r2)
+            .into_iter()
+            .map(|(lo, hi)| (lo, c1, hi, c2))
+            .collect();
+        let kept = crate::clipboard::CopiedValidations::outside_selection(sh, &cuts);
+        if kept != sh.dv {
+            if preserve_prot {
+                return Err("工作表受保护，无法更改数据验证".into());
+            }
+            intent.dv = Some(kept);
+        }
+    }
+
     for (r, c) in coords {
         let clear_cell = clear_contents && sh.authored_input(r, c).is_some();
         let clear_dyn = clear_contents && sh.is_declared_dynamic_formula(r, c);
@@ -1539,6 +1628,7 @@ pub(super) fn plan_clear_formats_or_all(
         }
     }
 
+    ensure_paste_headers_kept(sh, &intent)?;
     let count = touched.len();
     Ok((intent, count))
 }
@@ -1547,24 +1637,38 @@ pub(super) fn plan_clear_formats_or_all(
 // D. Advanced Data Ops Planners
 // ============================================================================
 
-fn deltas_to_batch(si: usize, deltas: Vec<sheetcore::undo::CellDelta>) -> CellBatchIntent {
-    let mut writes = Vec::with_capacity(deltas.len());
-    for d in deltas {
-        let cell_changed = d.before != d.after || !d.before.same_input(&d.after);
-        let style_changed = d.before_style != d.after_style;
-        if cell_changed || style_changed {
-            writes.push(CellWrite {
-                row: d.row,
-                col: d.col,
-                cell: cell_changed.then_some(d.after),
-                style: style_changed.then_some(d.after_style),
-            });
+/// Fields a sort key may carry. Anything else is refused, because a skipped
+/// field such as a misspelled direction sorts the wrong way and looks successful.
+const SORT_KEY_FIELDS: &[&str] = &[
+    "col", "column", "key_column", "asc", "ascending", "desc", "descending", "order", "direction",
+    "ignore_case", "match_case", "mode", "custom_order", "color_hex",
+];
+
+fn sort_direction(obj: &serde_json::Map<String, JsonValue>, idx: usize) -> Result<bool, String> {
+    let mut asc: Option<bool> = None;
+    let mut settle = |value: bool| match asc.replace(value) {
+        Some(before) if before != value => Err(format!("第 {} 个排序键的升降序互相矛盾", idx + 1)),
+        _ => Ok(()),
+    };
+    for (field, ascending) in [("asc", true), ("ascending", true), ("desc", false), ("descending", false)] {
+        match obj.get(field) {
+            None | Some(JsonValue::Null) => {}
+            Some(JsonValue::Bool(on)) => settle(*on == ascending)?,
+            Some(_) => return Err(format!("第 {} 个排序键的 {field} 需为 true 或 false", idx + 1)),
         }
     }
-    CellBatchIntent::new(si, writes)
+    for field in ["order", "direction"] {
+        let Some(value) = obj.get(field).filter(|v| !v.is_null()) else { continue };
+        match value.as_str().map(|s| s.trim().to_ascii_lowercase()).as_deref() {
+            Some("asc" | "ascending" | "up") => settle(true)?,
+            Some("desc" | "descending" | "down") => settle(false)?,
+            _ => return Err(format!("第 {} 个排序键不支持的方向 {value}", idx + 1)),
+        }
+    }
+    Ok(asc.unwrap_or(true))
 }
 
-fn parse_sort_key(
+pub(super) fn parse_sort_key(
     item: &JsonValue,
     idx: usize,
     c1: u32,
@@ -1573,29 +1677,24 @@ fn parse_sort_key(
     let Some(obj) = item.as_object() else {
         return Err(format!("第 {} 个排序键必须为对象", idx + 1));
     };
-    let col_val = obj
+    if let Some(unknown) = obj.keys().find(|k| !SORT_KEY_FIELDS.contains(&k.as_str())) {
+        return Err(format!(
+            "第 {} 个排序键不支持字段 '{unknown}'，请使用 col、asc、mode、custom_order、color_hex、match_case",
+            idx + 1
+        ));
+    }
+    let col = obj
         .get("col")
         .or_else(|| obj.get("column"))
         .or_else(|| obj.get("key_column"))
-        .ok_or_else(|| format!("第 {} 个排序键缺少 col/column", idx + 1))?;
-    let col = parse_col_json(col_val)
-        .filter(|&c| (c1..=c2).contains(&c))
-        .ok_or_else(|| format!("第 {} 个排序键列不在排序范围内", idx + 1))?;
-    let asc = if let Some(b) = obj.get("asc").and_then(JsonValue::as_bool) {
-        b
-    } else if let Some(dir) = obj
-        .get("order")
-        .or_else(|| obj.get("direction"))
-        .and_then(JsonValue::as_str)
-    {
-        match dir.trim().to_ascii_lowercase().as_str() {
-            "asc" | "ascending" | "up" => true,
-            "desc" | "descending" | "down" => false,
-            other => return Err(format!("第 {} 个排序键不支持的方向 '{other}'", idx + 1)),
-        }
-    } else {
-        true
-    };
+        .ok_or_else(|| format!("第 {} 个排序键缺少 col", idx + 1))?
+        .as_str()
+        .and_then(parse_col_letters)
+        .ok_or_else(|| format!("第 {} 个排序键的 col 需为工作表列字母，如 \"B\"", idx + 1))?;
+    if !(c1..=c2).contains(&col) {
+        return Err(format!("第 {} 个排序键列不在排序范围内", idx + 1));
+    }
+    let asc = sort_direction(obj, idx)?;
     let ignore_case = if let Some(ic) = obj.get("ignore_case").and_then(JsonValue::as_bool) {
         ic
     } else if let Some(mc) = obj.get("match_case").and_then(JsonValue::as_bool) {
@@ -1660,131 +1759,6 @@ fn parse_sort_key(
         },
         desc,
     ))
-}
-
-fn ensure_reorder_safe_for_cell_batch(
-    changes: &sheetcore::data_tools::RowChanges,
-    op_label: &str,
-) -> Result<(), String> {
-    if !changes.notes.is_empty() {
-        return Err(format!(
-            "{op_label}区域包含批注、超链接、富文本或单元格图片，当前批量写入入口暂不支持无损迁移，请使用工作表原生{op_label}命令"
-        ));
-    }
-    if !changes.hidden_rows_user.is_empty() {
-        return Err(format!(
-            "{op_label}区域包含手动隐藏行，当前入口暂不支持同步迁移行隐藏状态，请先取消隐藏后重试"
-        ));
-    }
-    if changes.deltas.iter().any(|d| d.dynamic.is_some()) {
-        return Err(format!(
-            "{op_label}区域包含动态数组公式，当前批量写入入口暂不支持迁移数组声明，请避免对动态数组区域执行{op_label}"
-        ));
-    }
-    Ok(())
-}
-
-/// Plan a multi-key sort over `rect` via `sheetcore::data_tools::plan_sort_multi_with_context`.
-pub(super) fn plan_multi_sort(
-    wb: &Workbook,
-    si: usize,
-    rect: (u32, u32, u32, u32),
-    keys_json: &[JsonValue],
-    has_header: Option<bool>,
-) -> Result<(CellBatchIntent, String), String> {
-    let sh = sheet_at(wb, si)?;
-    let rect = normalize_rect(rect)?;
-    let (r1, c1, r2, c2) = rect;
-    if rect_area(rect) > MAX_AI_CELL_OP_AREA {
-        return Err("多级排序区域超过单次 20 万格上限，请缩小区域".into());
-    }
-    if keys_json.is_empty() {
-        return Err("多级排序至少需要 1 个排序键".into());
-    }
-    let mut keys = Vec::with_capacity(keys_json.len());
-    let mut key_descs = Vec::with_capacity(keys_json.len());
-    for (i, item) in keys_json.iter().enumerate() {
-        let (k, d) = parse_sort_key(item, i, c1, c2)?;
-        keys.push(k);
-        key_descs.push(d);
-    }
-    let header = has_header.unwrap_or_else(|| detect_has_header(sh, r1, c1, r2, c2));
-    let changes = plan_sort_multi_with_context(
-        sh,
-        Some(&wb.styles),
-        Some(wb),
-        si,
-        rect,
-        &keys,
-        header,
-        false,
-    )?;
-    ensure_reorder_safe_for_cell_batch(&changes, "多级排序")?;
-    let batch = deltas_to_batch(si, changes.deltas);
-    let preview = format!(
-        "多级排序 {}（按 {}，{}，共变更 {} 格）",
-        rect_a1(rect),
-        key_descs.join("、"),
-        if header { "含表头" } else { "不含表头" },
-        batch.writes.len()
-    );
-    Ok((batch, preview))
-}
-
-/// Plan column-based duplicate row removal over `rect`.
-pub(super) fn plan_deduplicate_columns(
-    wb: &Workbook,
-    si: usize,
-    rect: (u32, u32, u32, u32),
-    cols: &[u32],
-    has_header: Option<bool>,
-) -> Result<(CellBatchIntent, usize, String), String> {
-    let sh = sheet_at(wb, si)?;
-    let rect = normalize_rect(rect)?;
-    let (r1, c1, r2, c2) = rect;
-    if rect_area(rect) > MAX_AI_CELL_OP_AREA {
-        return Err("删除重复行区域超过单次 20 万格上限，请缩小区域".into());
-    }
-    let mut key_cols: Vec<u32> = if cols.is_empty() {
-        (c1..=c2).collect()
-    } else {
-        let mut out = Vec::with_capacity(cols.len());
-        for &c in cols {
-            if !(c1..=c2).contains(&c) {
-                return Err(format!("去重列 {} 不在目标区域 {} 范围内", col_label(c), rect_a1(rect)));
-            }
-            if !out.contains(&c) {
-                out.push(c);
-            }
-        }
-        out
-    };
-    if key_cols.is_empty() {
-        key_cols = (c1..=c2).collect();
-    }
-    let header = has_header.unwrap_or_else(|| detect_has_header(sh, r1, c1, r2, c2));
-    let pictures = RowPictures::read(wb, si, rect, &key_cols);
-    let changes =
-        plan_remove_duplicates_with_pictures(sh, si, rect, &key_cols, header, &pictures);
-    ensure_reorder_safe_for_cell_batch(&changes, "删除重复行")?;
-    let removed_rows = changes.count;
-    let batch = deltas_to_batch(si, changes.deltas);
-    let col_names: Vec<String> = key_cols.iter().map(|&c| col_label(c)).collect();
-    let preview = if removed_rows == 0 {
-        format!(
-            "按 {} 列检查 {}：未发现重复行",
-            col_names.join("/"),
-            rect_a1(rect)
-        )
-    } else {
-        format!(
-            "按 {} 列去重 {}：删除 {removed_rows} 行重复数据（更新 {} 格）",
-            col_names.join("/"),
-            rect_a1(rect),
-            batch.writes.len()
-        )
-    };
-    Ok((batch, removed_rows, preview))
 }
 
 fn parse_delimiter_char(raw: &str) -> Result<char, String> {
@@ -1906,6 +1880,7 @@ pub(super) fn plan_text_to_columns_paste(
         paste_plan.intent.writes.len(),
         paste_plan.report.overwritten
     );
+    ensure_paste_headers_kept(sh, &paste_plan.intent)?;
     Ok((paste_plan.intent, preview))
 }
 
@@ -1963,6 +1938,7 @@ pub(super) fn plan_flash_fill(
             rich: PasteRichWrite::Clear,
         });
     }
+    ensure_paste_headers_kept(sh, &intent)?;
     let preview = format!(
         "智能填充 {} 列（规则：{rule_label}，填充 {} 个单元格）",
         col_label(dst_col),
@@ -2192,6 +2168,7 @@ pub(super) fn plan_find_replace(
         }
     }
 
+    ensure_batch_headers_kept(sh, &writes)?;
     let count = writes.len();
     let scope = norm_rect
         .map(rect_a1)
@@ -2351,6 +2328,7 @@ pub(super) fn plan_fill_blanks(
         _ => unreachable!(),
     }
 
+    ensure_batch_headers_kept(sh, &writes)?;
     let count = writes.len();
     let preview = format!(
         "填充空白单元格 {}（模式：{norm_mode}，填充 {count} 个空白格）",
@@ -2596,7 +2574,12 @@ pub(super) fn plan_hyperlinks_paste(
                     .or_else(|| sh.hyperlinks.get(&anchor));
                 let link = Hyperlink::retarget(existing, &address, tooltip);
                 final_links.insert(anchor, Some(link));
-                if let Some(txt) = obj.get("text").and_then(JsonValue::as_str) {
+                // No text leaves the cell as it is, like an empty box in the dialog.
+                if let Some(txt) = obj
+                    .get("text")
+                    .and_then(JsonValue::as_str)
+                    .filter(|s| !s.is_empty())
+                {
                     if txt.encode_utf16().count() > MAX_CELL_UTF16_UNITS {
                         return Err(format!(
                             "第 {} 项超链接显示文本超过 Excel 单格 {MAX_CELL_UTF16_UNITS} UTF-16 字符上限",
@@ -2636,6 +2619,10 @@ pub(super) fn plan_hyperlinks_paste(
         }
     }
     for ((r, c), text) in final_texts {
+        // The cell already reads this way: keep its number, date or formula.
+        if wb.display_cell(si, r, c) == text {
+            continue;
+        }
         intent.writes.push(PasteCellWrite {
             row: r,
             col: c,
@@ -2651,6 +2638,7 @@ pub(super) fn plan_hyperlinks_paste(
     if intent.hyperlinks.is_empty() && intent.writes.is_empty() {
         return Err("超链接未发生变化".into());
     }
+    ensure_paste_headers_kept(sh, &intent)?;
     let preview = format!("更新超链接（设置 {set_count} 条，删除 {del_count} 条）");
     Ok((intent, metas, preview))
 }
@@ -2744,13 +2732,8 @@ pub(super) fn plan_table_intents(
     let obj = spec
         .as_object()
         .ok_or_else(|| "超级表参数必须为对象".to_string())?;
-    let op = obj
-        .get("op")
-        .or_else(|| obj.get("action"))
-        .and_then(JsonValue::as_str)
-        .ok_or_else(|| "超级表操作缺少 op/action".to_string())?
-        .trim()
-        .to_ascii_lowercase();
+    let op = spec_action(spec)?
+        .ok_or_else(|| "超级表操作缺少 op/action".to_string())?;
 
     match op.as_str() {
         "create" => {
@@ -2767,7 +2750,15 @@ pub(super) fn plan_table_intents(
                 .get("paint_cells")
                 .and_then(JsonValue::as_bool)
                 .unwrap_or(true);
-            let preview = format!("在 {} 创建超级表", rect_a1(rect));
+            let mut preview = format!("在 {} 创建超级表", rect_a1(rect));
+            if let Some(name) = ["table_name", "name"]
+                .iter()
+                .find_map(|key| obj.get(*key).and_then(JsonValue::as_str))
+                .map(str::trim)
+                .filter(|name| !name.is_empty())
+            {
+                preview.push_str(&format!("（名称由系统自动分配，未采用「{name}」）"));
+            }
             Ok((
                 vec![TableIntent::MakeTable {
                     sheet: si,
@@ -3039,6 +3030,17 @@ fn parse_v_align(v: &JsonValue) -> Result<u8, String> {
         };
     }
     Err("v_align 格式无效".into())
+}
+
+/// The cells a shape covers, as `anchor` takes them. An end at offset 0 lies on
+/// the edge before its cell.
+pub(super) fn shape_cells(tb: &TextBox) -> (u32, u32, u32, u32) {
+    let (c1, _, r1, _) = tb.from;
+    let (c2, cx, r2, ry) = tb.to;
+    let last = |first: u32, end: u32, offset: i64| {
+        if offset <= 0 && end > first { end - 1 } else { end }
+    };
+    (r1, c1, last(r1, r2, ry), last(c1, c2, cx))
 }
 
 fn apply_shape_anchor(tb: &mut TextBox, sh: &Sheet, anchor_str: &str) -> Result<(), String> {
@@ -3327,13 +3329,8 @@ pub(super) fn plan_shape_canvas_patch(
     let obj = spec
         .as_object()
         .ok_or_else(|| "形状参数必须为对象".to_string())?;
-    let op = obj
-        .get("op")
-        .or_else(|| obj.get("action"))
-        .and_then(JsonValue::as_str)
-        .ok_or_else(|| "形状操作缺少 op/action（支持 create/update/delete）".to_string())?
-        .trim()
-        .to_ascii_lowercase();
+    let op = spec_action(spec)?
+        .ok_or_else(|| "形状操作缺少 op/action（支持 create/update/delete）".to_string())?;
 
     match op.as_str() {
         "create" => {
@@ -3417,6 +3414,17 @@ pub(super) fn plan_shape_canvas_patch(
             if let Some(new_anchor) = obj.get("new_anchor").cloned() {
                 update_obj.insert("anchor".to_owned(), new_anchor);
             }
+            // An anchor copied from a read names the cells the shape already covers.
+            // Snapping to them would resize a shape that ends partway into a cell.
+            let covered = shape_cells(&after[idx]);
+            update_obj.retain(|key, value| {
+                !matches!(key.as_str(), "anchor" | "range" | "cell")
+                    || value
+                        .as_str()
+                        .and_then(|s| parse_a1_range(s.trim()))
+                        .and_then(|rect| normalize_rect(rect).ok())
+                        != Some(covered)
+            });
             apply_shape_properties(&mut after[idx], sh, &update_obj)?;
             let label = format!("修改形状 {orig_name}");
             let preview = format!("更新形状「{}」（{}）", after[idx].name, after[idx].kind.label());
@@ -3447,13 +3455,8 @@ pub(super) fn plan_sparklines_meta(
     let obj = spec
         .as_object()
         .ok_or_else(|| "迷你图参数必须为对象".to_string())?;
-    let op = obj
-        .get("op")
-        .or_else(|| obj.get("action"))
-        .and_then(JsonValue::as_str)
-        .ok_or_else(|| "迷你图操作缺少 op/action（支持 create/clear）".to_string())?
-        .trim()
-        .to_ascii_lowercase();
+    let op = spec_action(spec)?
+        .ok_or_else(|| "迷你图操作缺少 op/action（支持 create/clear）".to_string())?;
     let before = wb
         .capture_sparklines_canonical(si)
         .ok_or_else(|| "目标工作表不存在".to_string())?;
@@ -3776,13 +3779,8 @@ pub(super) fn plan_defined_name_intent(
     let obj = op
         .as_object()
         .ok_or_else(|| "定义名称参数必须为对象".to_string())?;
-    let action = obj
-        .get("action")
-        .or_else(|| obj.get("op"))
-        .and_then(JsonValue::as_str)
-        .ok_or_else(|| "定义名称操作缺少 action/op（支持 define/update/remove）".to_string())?
-        .trim()
-        .to_ascii_lowercase();
+    let action = spec_action(op)?
+        .ok_or_else(|| "定义名称操作缺少 action/op（支持 define/update/remove）".to_string())?;
     let explicit_scope = obj.contains_key("scope_sheet") || obj.contains_key("scope");
     let scope = parse_defined_name_scope(wb, obj.get("scope_sheet").or_else(|| obj.get("scope")))?;
 
@@ -3801,6 +3799,8 @@ pub(super) fn plan_defined_name_intent(
                 .map(|s| s.trim().trim_start_matches('=').trim())
                 .filter(|s| !s.is_empty())
                 .ok_or_else(|| "定义名称缺少非空 formula".to_string())?;
+            super::formula_refs::check(wb, formula)
+                .map_err(|e| format!("定义名称「{name}」未保存，{e}"))?;
             if formula.len() > MAX_THREAD_ENTRY_TEXT_BYTES {
                 return Err("定义名称公式长度超出协议上限".into());
             }
@@ -3865,6 +3865,8 @@ pub(super) fn plan_defined_name_intent(
                     if f.len() > MAX_THREAD_ENTRY_TEXT_BYTES {
                         return Err("定义名称公式长度超出协议上限".into());
                     }
+                    super::formula_refs::check(wb, f)
+                        .map_err(|e| format!("定义名称「{next_name}」未更新，{e}"))?;
                     f.to_owned()
                 }
                 None => cur_formula.clone(),
@@ -3977,6 +3979,35 @@ pub(super) fn plan_delete_picture_canvas_patch(
     Ok((patch, preview))
 }
 
+/// Whether a protection change lets through anything the sheet refuses today.
+pub(super) fn lifts_sheet_protection(change: &SheetMetaKind) -> bool {
+    use sheetcore::protection::ProtOp;
+    const OPS: [ProtOp; 15] = [
+        ProtOp::SelectLockedCells,
+        ProtOp::SelectUnlockedCells,
+        ProtOp::FormatCells,
+        ProtOp::FormatColumns,
+        ProtOp::FormatRows,
+        ProtOp::InsertColumns,
+        ProtOp::InsertRows,
+        ProtOp::DeleteColumns,
+        ProtOp::DeleteRows,
+        ProtOp::InsertHyperlinks,
+        ProtOp::Sort,
+        ProtOp::AutoFilter,
+        ProtOp::PivotTables,
+        ProtOp::EditObjects,
+        ProtOp::EditScenarios,
+    ];
+    let SheetMetaKind::SheetProtection { before: Some(before), after, .. } = change else {
+        return false;
+    };
+    match after {
+        None => true,
+        Some(after) => OPS.iter().any(|&op| after.can(op) && !before.can(op)),
+    }
+}
+
 /// Plan worksheet protection (`protect` / `unprotect`) as a Gen-6 host-arbitrated
 /// `SheetMetaKind::SheetProtection`.
 ///
@@ -3991,13 +4022,7 @@ pub(super) fn plan_sheet_protection_meta(
     let obj = spec
         .as_object()
         .ok_or_else(|| "工作表保护参数必须为对象".to_string())?;
-    let action = obj
-        .get("action")
-        .or_else(|| obj.get("op"))
-        .and_then(JsonValue::as_str)
-        .unwrap_or("protect")
-        .trim()
-        .to_ascii_lowercase();
+    let action = spec_action(spec)?.unwrap_or_else(|| "protect".to_owned());
 
     let before = sh.protection.clone().map(Box::new);
     let before_ranges = sh.protected_ranges.clone();

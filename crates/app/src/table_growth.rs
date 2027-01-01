@@ -11,6 +11,24 @@ pub(crate) fn includes_header(sheet: &Sheet, (top,left,bottom,right): (u32,u32,u
         && t.range.1 <= right && left <= t.range.3)
 }
 
+/// The first table header whose text these writes would change. A header is also
+/// the column name used by formulas and the saved file, so only a rename may change it.
+pub(crate) fn changed_header<'a>(
+    sheet: &Sheet,
+    writes: impl IntoIterator<Item = (u32, u32, &'a sheetcore::Cell)>,
+) -> Option<(u32, u32)> {
+    if !sheet.tables.iter().any(|t| t.header_row) {
+        return None;
+    }
+    writes.into_iter()
+        .find(|&(r, c, cell)| {
+            includes_header(sheet, (r, c, r, c))
+                && sheet.authored_input(r, c).as_deref()
+                    .map_or(!cell.is_blank(), |before| before != cell)
+        })
+        .map(|(r, c, _)| (r, c))
+}
+
 pub(crate) fn header_edit_notice() -> String {
     crate::i18n::pick(
         "选区包含表头，未更改内容。请直接编辑表头以同步更新列名和公式",

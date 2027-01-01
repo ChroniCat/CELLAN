@@ -11,7 +11,11 @@ pub(in crate::ai_agent) enum RoomEdit {
         doc: u64,
         room: String,
         switch_to: Option<String>,
+        /// Identity of the sheet this edit deletes.
+        deletes: Option<u64>,
         rejection: Option<String>,
+        /// The host accepted a delete or copy. A room keeps no undo step for those.
+        done_without_undo: bool,
     },
     CanvasObjects {
         doc: u64,
@@ -28,7 +32,7 @@ impl RoomEdit {
         connection: Option<&str>,
         undo_id: Option<u64>,
         pending: bool,
-    ) -> Option<Result<u64, String>> {
+    ) -> Option<Result<Option<u64>, String>> {
         let (doc, room, rejection, kind_label) = match self {
             Self::SheetTab {
                 doc,
@@ -49,8 +53,8 @@ impl RoomEdit {
                 "协作会话已变更，无法核实{kind_label}，请先核对工作簿"
             )));
         }
-        if let Some(entry) = undo_id {
-            return Some(Ok(entry));
+        if undo_id.is_some() || matches!(self, Self::SheetTab { done_without_undo: true, .. }) {
+            return Some(Ok(undo_id));
         }
         if let Some(reason) = rejection {
             return Some(Err(reason.clone()));
@@ -101,7 +105,9 @@ mod tests {
             doc: guest.doc_uid,
             room,
             switch_to: None,
+            deletes: None,
             rejection: None,
+            done_without_undo: false,
         };
         assert_eq!(guest.poll_ai_sheet_receipt(&edit, id), None);
         guest.doc.collab.room_lost = true;
@@ -114,7 +120,7 @@ mod tests {
             h.wb.sheets.len() == 2 && g.wb.sheets.len() == 2
         });
         let entry = guest.undo.room_tx_undo_id(id).unwrap();
-        assert_eq!(guest.poll_ai_sheet_receipt(&edit, id), Some(Ok(entry)));
+        assert_eq!(guest.poll_ai_sheet_receipt(&edit, id), Some(Ok(Some(entry))));
         assert!(matches!(
             guest.poll_ai_sheet_receipt(&edit, id ^ 1),
             Some(Err(_))
@@ -169,7 +175,7 @@ mod tests {
             h.wb.sheet(0).charts.len() == 1 && g.wb.sheet(0).charts.len() == 1
         });
         let entry = guest.undo.room_tx_undo_id(id).unwrap();
-        assert_eq!(guest.poll_ai_sheet_receipt(&edit, id), Some(Ok(entry)));
+        assert_eq!(guest.poll_ai_sheet_receipt(&edit, id), Some(Ok(Some(entry))));
         assert!(matches!(guest.poll_ai_sheet_receipt(&edit, id ^ 1), Some(Err(_))));
         if let RoomEdit::CanvasObjects { doc, .. } = &mut edit {
             *doc ^= 1;

@@ -2174,6 +2174,7 @@ mod tests {
                 overwritten_non_blank_cells: 1,
                 clears_non_blank: None,
                 requires_private_parts_consent: false,
+                lifts_sheet_protection: false,
                 sheet_previews: Vec::new(),
                 captured_revision: *self.revision.lock().unwrap(),
                 settled_pending_calc: false,

@@ -4765,6 +4765,7 @@ impl SheetApp {
                         };
                     } else {
                         self.undo.clear();
+                        self.confirm_ai_room_sheet_without_undo(id);
                         self.status = format!("已{label}（协作期间不支持结构撤销）");
                     }
                 } else {

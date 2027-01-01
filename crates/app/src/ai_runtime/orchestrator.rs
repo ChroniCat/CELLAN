@@ -487,15 +487,17 @@ impl ToolOrchestrator {
                 let requires_private_parts_consent = preview
                     .as_ref()
                     .is_some_and(|p| p.requires_private_parts_consent);
+                let always_asks = preview.as_ref().is_some_and(|p| p.lifts_sheet_protection);
                 let approved_by_session_rule = !requires_private_parts_consent
+                    && !always_asks
                     && suggested_rule.is_some()
                     && self.approvals.is_tool_approved(
                         &inv.name,
                         suggested_rule.as_ref(),
                         risk,
                     );
-                let auto_approved =
-                    ctx.approval_policy == ApprovalPolicy::Never || approved_by_session_rule;
+                let auto_approved = (ctx.approval_policy == ApprovalPolicy::Never && !always_asks)
+                    || approved_by_session_rule;
                 used_session_rule = approved_by_session_rule
                     && ctx.approval_policy != ApprovalPolicy::Never;
 
@@ -947,6 +949,7 @@ mod tests {
                 overwritten_non_blank_cells: 0,
                 clears_non_blank: None,
                 requires_private_parts_consent: false,
+                lifts_sheet_protection: false,
                 sheet_previews: Vec::new(),
                 captured_revision: *self.revision.lock().unwrap(),
                 settled_pending_calc: false,

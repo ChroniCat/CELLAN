@@ -102,6 +102,65 @@ pub(super) fn touches_threads(sheet: &Sheet, ops: &[CommentOp]) -> bool {
     })
 }
 
+/// Where each reply of a thread is now. `reply_index` counts the thread as the
+/// caller read it, so deleting one reply must not renumber the next operation.
+#[derive(Default)]
+struct ReplySlots(std::collections::BTreeMap<CellRef, Vec<Option<usize>>>);
+
+impl ReplySlots {
+    /// Follow the thread before an operation reads or changes it.
+    fn track(&mut self, sh: &Sheet, key: CellRef) {
+        let live = sh.threads.get(&key).map_or(0, |t| t.entries.len());
+        let slots = self.0.entry(key).or_default();
+        let known = slots.iter().flatten().count();
+        slots.extend((known..live).map(Some));
+    }
+
+    fn position(&self, key: CellRef, index: usize) -> Result<usize, String> {
+        match self.0.get(&key).and_then(|slots| slots.get(index)) {
+            Some(Some(at)) => Ok(*at),
+            Some(None) => Err(format!("reply_index {index} 已在本批操作中删除")),
+            None => Err(format!(
+                "reply_index {index} 超出范围（共 {} 条）",
+                self.0.get(&key).map_or(0, Vec::len)
+            )),
+        }
+    }
+
+    fn removed(&mut self, key: CellRef, at: usize) {
+        for slot in self.0.get_mut(&key).into_iter().flatten() {
+            *slot = match *slot {
+                Some(i) if i == at => None,
+                Some(i) if i > at => Some(i - 1),
+                other => other,
+            };
+        }
+    }
+
+    fn forget(&mut self, key: CellRef) {
+        self.0.remove(&key);
+    }
+}
+
+/// Text written by someone else that these operations would replace.
+pub(super) fn rewrites_other_author(sheet: &Sheet, ops: &[CommentOp], me: &str) -> bool {
+    let other = |author: &str| !author.trim().is_empty() && author.trim() != me.trim();
+    ops.iter().any(|op| {
+        let key = CellRef::new(op.row, op.col);
+        let thread = sheet.threads.get(&key);
+        match op.action.as_str() {
+            "set" => match thread {
+                Some(t) => t.entries.first().is_some_and(|e| other(&e.author)),
+                None => sheet.notes.get(&key).is_some_and(|n| other(&n.author)),
+            },
+            "edit_reply" => op.reply_index
+                .and_then(|i| thread?.entries.get(i))
+                .is_some_and(|e| other(&e.author)),
+            _ => false,
+        }
+    })
+}
+
 pub(super) fn apply(
     sh: &mut Sheet,
     parsed_ops: Vec<CommentOp>,
@@ -113,6 +172,7 @@ pub(super) fn apply(
     let mut applied = 0usize;
     let mut skipped = 0usize;
     let mut errors: Vec<String> = Vec::new();
+    let mut slots = ReplySlots::default();
 
     {
         for CommentOp {
@@ -126,6 +186,7 @@ pub(super) fn apply(
         } in parsed_ops
         {
             let key = sheetcore::model::CellRef::new(r, c);
+            slots.track(sh, key);
             let author = author_opt
                 .as_deref()
                 .map(str::trim)
@@ -295,17 +356,15 @@ pub(super) fn apply(
                         skipped += 1;
                         continue;
                     };
-                    let Some(entry) = tc.entries.get_mut(ridx) else {
-                        errors.push(format!(
-                            "{}: reply_index {} 超出范围（共 {} 条）",
-                            cell_name(r, c),
-                            ridx,
-                            tc.entries.len()
-                        ));
-                        skipped += 1;
-                        continue;
+                    let at = match slots.position(key, ridx) {
+                        Ok(at) => at,
+                        Err(error) => {
+                            errors.push(format!("{}: {error}", cell_name(r, c)));
+                            skipped += 1;
+                            continue;
+                        }
                     };
-                    entry.text = new_txt;
+                    tc.entries[at].text = new_txt;
                     let n = sheetcore::notes::Note {
                         r,
                         c,
@@ -325,26 +384,25 @@ pub(super) fn apply(
                     let mut updated_note = None;
                     let mut failed = false;
                     if let Some(tc) = sh.threads.get_mut(&key) {
-                        if ridx >= tc.entries.len() {
-                            errors.push(format!(
-                                "{}: reply_index {} 超出范围（共 {} 条）",
-                                cell_name(r, c),
-                                ridx,
-                                tc.entries.len()
-                            ));
-                            skipped += 1;
-                            failed = true;
-                        } else {
-                            tc.entries.remove(ridx);
-                            if tc.entries.is_empty() {
-                                remove_whole = true;
-                            } else {
-                                updated_note = Some(sheetcore::notes::Note {
-                                    r,
-                                    c,
-                                    text: tc.summary_text(),
-                                    author: tc.root_author().to_string(),
-                                });
+                        match slots.position(key, ridx) {
+                            Err(error) => {
+                                errors.push(format!("{}: {error}", cell_name(r, c)));
+                                skipped += 1;
+                                failed = true;
+                            }
+                            Ok(at) => {
+                                tc.entries.remove(at);
+                                slots.removed(key, at);
+                                if tc.entries.is_empty() {
+                                    remove_whole = true;
+                                } else {
+                                    updated_note = Some(sheetcore::notes::Note {
+                                        r,
+                                        c,
+                                        text: tc.summary_text(),
+                                        author: tc.root_author().to_string(),
+                                    });
+                                }
                             }
                         }
                     } else {
@@ -358,6 +416,7 @@ pub(super) fn apply(
                     if remove_whole {
                         sh.threads.remove(&key);
                         sh.notes.remove(&key);
+                        slots.forget(key);
                         removed.push(key);
                         desired_pins.insert(key, false);
                     } else if let Some(n) = updated_note {
@@ -386,6 +445,7 @@ pub(super) fn apply(
                     let rm_n = sh.notes.remove(&key).is_some();
                     let rm_t = sh.threads.remove(&key).is_some();
                     if rm_n || rm_t {
+                        slots.forget(key);
                         removed.push(key);
                         desired_pins.insert(key, false);
                         applied += 1;

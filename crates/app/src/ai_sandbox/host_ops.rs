@@ -814,6 +814,10 @@ impl StagedWorkbookPatch {
         if writes.is_empty() {
             return Ok(None);
         }
+        crate::ai_agent::ensure_table_headers_kept(
+            sheet,
+            writes.iter().filter_map(|w| Some((w.row, w.col, w.cell.as_ref()?))),
+        )?;
         app.prepare_cell_batch_tx(CellBatchIntent { sheet: si, writes }, label, planned_tabs)
             .map(Some)
             .map_err(|e| match e {
@@ -905,6 +909,10 @@ impl StagedWorkbookPatch {
         let Some(first) = intent.writes.first() else {
             return Ok(None);
         };
+        crate::ai_agent::ensure_table_headers_kept(
+            sheet,
+            intent.writes.iter().filter_map(|w| Some((w.row, w.col, w.cell.as_ref()?))),
+        )?;
         let focus = (si, first.row, first.col);
         Ok(Some((intent, req, focus)))
     }
@@ -4643,6 +4651,39 @@ names
         assert!(app.apply_ai_write_tool_for_test(&call, true).is_err());
         assert_eq!(app.wb.sheet(0).value(0, 1), Value::Empty);
         assert!(app.wb.styles.get(app.wb.sheet(0).style_of(0, 1)).bold);
+    }
+
+    #[test]
+    fn python_writes_cannot_rename_a_table_column_behind_its_back() {
+        let _env = crate::test_env::TestEnv::new("python-table-header");
+        let mut app = SheetApp::new_with_context(&egui::Context::default(), None);
+        let sheet = app.wb.sheet_mut(0);
+        for (c, name) in ["部门", "金额"].into_iter().enumerate() {
+            sheet.set(0, c as u32, Cell { value: Value::Text(name.into()), formula: None });
+            sheet.set(1, c as u32, Cell { value: Value::Number(1.0), formula: None });
+        }
+        app.execute_table_intent_tracked(sheetcore::table_sync::TableIntent::MakeTable {
+            sheet: 0,
+            range: (0, 0, 1, 1),
+            style_name: None,
+            paint_cells: false,
+        })
+        .unwrap();
+        let write = |app: &mut SheetApp, cells: serde_json::Value| {
+            let mut bridge = WorkbookBridge::from_app(app, &[], None).unwrap();
+            unwrap_ok(bridge.handle_call(req("wb_set_cells", vec![cells], vec![])));
+            bridge.into_patch().commit_to_app(app)
+        };
+        for header in [
+            json!({"cell": "B1", "value": "合计"}),
+            json!({"cell": "B1", "rich_runs": [{"text": "合", "bold": true}, {"text": "计"}]}),
+        ] {
+            assert!(write(&mut app, json!([header, {"cell": "B2", "value": 9}])).is_err());
+            assert_eq!(app.wb.display_cell(0, 0, 1), "金额");
+            assert_eq!(app.wb.sheet(0).value(1, 1), Value::Number(1.0), "nothing is half written");
+        }
+        write(&mut app, json!([{"cell": "B2", "value": 9}])).unwrap();
+        assert_eq!(app.wb.sheet(0).value(1, 1), Value::Number(9.0));
     }
 
     #[test]

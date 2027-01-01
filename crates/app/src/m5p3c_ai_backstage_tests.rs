@@ -1186,6 +1186,7 @@ fn m5p3c_963_english_ai_ui_localizes_python_scope_settings_and_preview_headers()
         overwritten_non_blank_cells: 1,
         clears_non_blank: Some(false),
         requires_private_parts_consent: false,
+        lifts_sheet_protection: false,
         sheet_previews: vec![SheetPatchPreview {
             sheet_idx: 0,
             sheet_name: "Sheet1".into(),

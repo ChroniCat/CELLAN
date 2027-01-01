@@ -21,7 +21,6 @@ use config::{is_loopback_host,parse_endpoint,ParsedUrl};
 mod confirmation;
 mod approval_ui;
 mod comment_plan;
-use confirmation::ai_sort_key;
 mod markdown;
 #[cfg(test)]
 pub(crate) use markdown::{
@@ -30,10 +29,13 @@ pub(crate) use markdown::{
     reset_test_perf_counters as reset_md_perf_counters,
 };
 mod ai_objects_ops;
+mod ai_reorder;
+mod formula_refs;
 mod pasted_paths;
 mod attachment_batch;
 mod profile;
 mod sheet_objects_read;
+pub(crate) use ai_objects_ops::ensure_table_headers_kept;
 pub(crate) mod style;
 use style::{ai_style_modifier, AiStyleSpec, AI_STYLE_RANGE_MAX_CELLS};
 mod workbook_commands;
@@ -731,8 +733,8 @@ fn ai_mode_ui_tip(mode: AiExecutionMode) -> &'static str {
             "Auto mode: routine sheet edits and sandbox scripts run automatically (one-click undo); bulk overwrites (≥50 cells), clears/deletes, or file exports still ask first",
         ),
         AiExecutionMode::Turbo => crate::i18n::pick(
-            "高风险 · 仅本次会话。删除行列、清空内容、去重及导出文件等高风险操作都将跳过确认直接执行（仍受只读挂载、导出仅新建与一键撤销限制；重启后自动恢复安全模式）",
-            "High risk · This session only. skips confirmation for destructive edits and exports (read-only mounts, no-overwrite exports, and one-click undo still apply; resets on restart)",
+            "高风险 · 仅本次会话。删除行列、清空内容、去重及导出文件等高风险操作都将跳过确认直接执行（取消工作表保护仍会先询问；仍受只读挂载、导出仅新建与一键撤销限制；重启后自动恢复安全模式）",
+            "High risk · This session only. skips confirmation for destructive edits and exports (removing sheet protection still asks; read-only mounts, no-overwrite exports, and one-click undo still apply; resets on restart)",
         ),
     }
 }
@@ -2071,29 +2073,33 @@ fn json_to_cell_value(v: &JsonValue) -> Value {
 
 struct AiSelectionScope<'a> {
     app: &'a mut SheetApp,
-    saved: (usize, (u32, u32), (u32, u32), Vec<(u32, u32, u32, u32)>),
+    /// Sheets are kept by identity: the tool may add one before them.
+    home: u64,
+    target: usize,
+    saved: ((u32, u32), (u32, u32), Vec<(u32, u32, u32, u32)>),
     saved_nav_rect: Option<(u32, u32, u32, u32)>,
-    saved_selected_sheets: std::collections::BTreeSet<usize>,
+    saved_selected_sheets: Vec<u64>,
 }
 
 impl<'a> AiSelectionScope<'a> {
     fn enter(app: &'a mut SheetApp, si: usize, r1: u32, c1: u32, r2: u32, c2: u32) -> Self {
-        let saved = (
-            app.sheet_idx,
-            app.sel,
-            app.sel_end,
-            std::mem::take(&mut app.doc.view.extra_sel),
-        );
+        let home = app.wb.sheet(app.sheet_idx).identity;
+        let saved = (app.sel, app.sel_end, std::mem::take(&mut app.doc.view.extra_sel));
         let mut isolated_sheets = std::collections::BTreeSet::new();
         isolated_sheets.insert(si);
         let saved_selected_sheets =
-            std::mem::replace(&mut app.interaction.selected_sheets, isolated_sheets);
+            std::mem::replace(&mut app.interaction.selected_sheets, isolated_sheets)
+                .into_iter()
+                .filter_map(|i| app.wb.sheets.get(i).map(|s| s.identity))
+                .collect();
         app.sheet_idx = si;
         app.sel = (r1, c1);
         app.sel_end = (r2, c2);
         let saved_nav_rect = app.interaction.nav_rect.take();
         Self {
             app,
+            home,
+            target: si,
             saved,
             saved_nav_rect,
             saved_selected_sheets,
@@ -2103,12 +2109,24 @@ impl<'a> AiSelectionScope<'a> {
 
 impl Drop for AiSelectionScope<'_> {
     fn drop(&mut self) {
-        self.app.sheet_idx = self.saved.0;
-        self.app.sel = self.saved.1;
-        self.app.sel_end = self.saved.2;
-        self.app.doc.view.extra_sel = std::mem::take(&mut self.saved.3);
+        let at = |wb: &sheetcore::Workbook, id: u64| wb.sheets.iter().position(|s| s.identity == id);
+        let Some(home) = at(&self.app.wb, self.home) else {
+            return;
+        };
+        if self.app.sheet_idx == self.target {
+            self.app.sheet_idx = home;
+        } else {
+            // The tool opened another sheet, so scroll and zoom are that sheet's.
+            self.app.load_sheet_view(home);
+        }
+        self.app.sel = self.saved.0;
+        self.app.sel_end = self.saved.1;
+        self.app.doc.view.extra_sel = std::mem::take(&mut self.saved.2);
         self.app.interaction.nav_rect = self.saved_nav_rect;
-        self.app.interaction.selected_sheets = std::mem::take(&mut self.saved_selected_sheets);
+        self.app.interaction.selected_sheets = std::mem::take(&mut self.saved_selected_sheets)
+            .into_iter()
+            .filter_map(|id| at(&self.app.wb, id))
+            .collect();
     }
 }
 
@@ -2157,6 +2175,9 @@ fn render_streaming_text_blocks(ui: &mut egui::Ui, text: &str, size: f32, color:
         });
     }
 }
+
+const AI_VALIDATION_SYNC_REFUSAL: &str =
+    "此协作会话尚不支持同步数据验证，不能清除全部。请升级客户端，或改用清空内容、清除格式";
 
 impl SheetApp {
     fn resolve_sheet_index(&self, name: Option<&str>) -> Option<usize> {
@@ -2562,6 +2583,13 @@ impl SheetApp {
             return Err(("写入被保护/锁定拒绝".into(), json!({"ok": false, "error": self.status})));
         }
 
+        if let Err(error) = ai_objects_ops::ensure_table_headers_kept(
+            self.wb.sheet(si),
+            parsed.iter().filter_map(|e| Some((e.row, e.col, e.cell.as_ref()?))),
+        ) {
+            return Err(("写入失败".into(), json!({"ok": false, "error": error})));
+        }
+
         let has_rich = parsed.iter().any(|e| e.rich_runs.is_some());
         if has_rich {
             if self.doc.collab.room_lost {
@@ -2675,7 +2703,7 @@ impl SheetApp {
             let prev_styles = (!defer_style_intern)
                 .then(|| std::mem::replace(&mut self.wb.styles, staged_styles));
             let paste_res =
-                self.execute_sheet_paste_edit(intent, &req, "AI 写入", (si, keys[0].0, keys[0].1));
+                self.execute_ai_sheet_paste(intent, &req, "AI 写入", (si, keys[0].0, keys[0].1));
             match paste_res {
                 Ok(crate::tx_exec::ValuesBatchOutcome::Committed(_)) => {
                     return Ok((
@@ -2855,6 +2883,8 @@ impl SheetApp {
             return Err(("填充被保护/锁定拒绝".into(), json!({"ok": false, "error": self.status})));
         }
         let sh = self.wb.sheet(si);
+        ai_objects_ops::ensure_range_avoids_table_headers(sh, (r1, c1, r2, c2))
+            .map_err(|error| ("填充公式失败".into(), json!({"ok": false, "error": error})))?;
         Ok(sheet_results::FillFormulaSpec {
             si,
             sheet_id: sh.identity,
@@ -4013,6 +4043,12 @@ impl SheetApp {
         (format!("读取工作表对象与元数据 · {sh_name}"), val)
     }
 
+    /// Whether the room cannot carry a change to data validations.
+    fn ai_validation_sync_blocked(&self) -> bool {
+        (self.net.is_some() || self.doc.collab.room_lost)
+            && self.net.as_ref().is_none_or(|net| !net.supports_validation_sync())
+    }
+
     fn ai_commit_sheet_paste_helper(
         &mut self,
         intent: sheetcore::tx::SheetPasteIntent,
@@ -4039,6 +4075,9 @@ impl SheetApp {
             } else {
                 self.status.clone()
             });
+        }
+        if intent.dv.is_some() && self.ai_validation_sync_blocked() {
+            return Err(AI_VALIDATION_SYNC_REFUSAL.into());
         }
         let mut req = crate::tx_exec::AccessRequirements::for_sheet(intent.sheet);
         if let Some((ref removed, ref added)) = intent.merges {
@@ -4244,13 +4283,10 @@ impl SheetApp {
         let Some(si) = self.resolve_sheet_index(sheet) else {
             return ("图片管理失败".into(), json!({"ok": false, "error": "未找到工作表"}));
         };
-        let op = spec
-            .get("op")
-            .or_else(|| spec.get("action"))
-            .and_then(JsonValue::as_str)
-            .unwrap_or("delete")
-            .trim()
-            .to_ascii_lowercase();
+        let op = match crate::ai_runtime::patch::spec_action(spec) {
+            Ok(op) => op.unwrap_or_else(|| "delete".to_owned()),
+            Err(e) => return ("图片管理失败".into(), json!({"ok": false, "error": e})),
+        };
         match op.as_str() {
             "delete" => {
                 let (patch, summary) = match ai_objects_ops::plan_delete_picture_canvas_patch(&self.wb, si, spec) {
@@ -4364,6 +4400,64 @@ impl SheetApp {
         }
     }
 
+    /// Start the whole-row command behind `data_operation`. Large or shared
+    /// requests finish later through the pending reorder or the room.
+    fn run_ai_reorder(&mut self, si: usize, rect: (u32, u32, u32, u32), args: &JsonValue) -> AiToolOutput {
+        let op = args.get("op").and_then(JsonValue::as_str).unwrap_or("");
+        let label = match op {
+            "sort_asc" => "升序排序",
+            "sort_desc" => "降序排序",
+            "multi_sort" => "多列排序",
+            _ => "删除重复行",
+        };
+        let fail = |error: String| -> AiToolOutput {
+            (format!("{label}未执行"), json!({"ok": false, "error": error})).into()
+        };
+        if self.tasks.reorder.is_some() {
+            return fail("正在计算上一项数据操作，请稍候".into());
+        }
+        let request = match ai_reorder::AiReorder::parse(self.wb.sheet(si), rect, args) {
+            Ok(request) => request,
+            Err(error) => return fail(error),
+        };
+        let queued_before = self.last_forward_paste_tx();
+        let generation = self.doc_gen;
+        let (styles, cf_book) = request.format_inputs(&self.wb, si);
+        {
+            let (r1, c1, r2, c2) = rect;
+            let scoped = AiSelectionScope::enter(self, si, r1, c1, r2, c2);
+            match request {
+                ai_reorder::AiReorder::Rows { col, asc } => scoped.app.sort_region(rect, col, asc),
+                ai_reorder::AiReorder::Keys { keys, header, .. } => scoped.app.run_reorder(
+                    rect,
+                    crate::data_reorder::Operation::Multi { keys, header, horizontal: false, styles, cf_book },
+                ),
+                ai_reorder::AiReorder::Dedup { cols, header, .. } => scoped.app.apply_dedup(rect, header, &cols),
+            }
+        }
+        let span = crate::range_label((rect.0, rect.1), (rect.2, rect.3));
+        if self.tasks.reorder.is_some() {
+            return AiToolOutput::Reordering { op_desc: label.to_string(), range_lbl: span };
+        }
+        if let Some(id) = self.last_forward_paste_tx()
+            && queued_before != Some(id)
+        {
+            return (format!("{label} {span}"), json!({"pending_room_tx": id})).into();
+        }
+        let changed = self.doc_gen != generation;
+        // An unchanged workbook is a success only when the rows were already in order.
+        if !changed && !(self.status.starts_with("已按") || self.status == "没有重复行") {
+            return (
+                format!("{label} {span} 未执行"),
+                json!({"ok": false, "status": self.status}),
+            ).into();
+        }
+        (
+            format!("{label} {span}"),
+            json!({"ok": true, "status": self.status, "changed": changed}),
+        ).into()
+    }
+
     fn tool_data_operation(&mut self, args: &JsonValue) -> AiToolOutput {
         // UI commands can finish a draft and return to its original sheet.
         // Never commit a user's input as part of an AI selection command.
@@ -4374,10 +4468,6 @@ impl SheetApp {
             return ("数据操作失败".into(), json!({"ok": false, "error": "未找到工作表"})).into();
         };
         let op = args.get("op").and_then(|v| v.as_str()).unwrap_or("");
-        let reorder = matches!(op, "sort_asc" | "sort_desc" | "deduplicate");
-        if reorder && self.tasks.reorder.is_some() {
-            return ("数据操作未执行".into(), json!({"ok": false, "error": "正在计算上一项数据操作，请稍候"})).into();
-        }
         let queued_before = self.last_forward_paste_tx();
         let has_explicit_range = args
             .get("range")
@@ -4429,92 +4519,7 @@ impl SheetApp {
                     Err(e) => (format!("{lbl}失败"), json!({"ok": false, "error": e})).into(),
                 };
             }
-            "multi_sort" => {
-                if self.doc.collab.room_lost {
-                    return ("多列排序失败".into(), json!({"ok": false, "error": "协作连接已断开，请重连后再排序"})).into();
-                }
-                if self.wb.sheet(si).protection.as_ref().is_some_and(|p| !p.can(sheetcore::protection::ProtOp::Sort)) {
-                    return ("多列排序失败".into(), json!({"ok": false, "error": "受保护工作表禁止排序"})).into();
-                }
-                let keys = args
-                    .get("sort_keys")
-                    .and_then(JsonValue::as_array)
-                    .map(Vec::as_slice)
-                    .unwrap_or(&[]);
-                let has_header = args.get("has_header").and_then(JsonValue::as_bool);
-                let (intent, summary) =
-                    match ai_objects_ops::plan_multi_sort(&self.wb, si, rect, keys, has_header) {
-                        Ok(v) => v,
-                        Err(e) => return ("多列排序失败".into(), json!({"ok": false, "error": e})).into(),
-                    };
-                return match self.ai_commit_cell_batch_helper(intent, "AI 多列排序", (si, r1, c1)) {
-                    Ok(changed) => (summary.clone(), json!({"ok": true, "summary": summary, "changed": changed})).into(),
-                    Err(e) => ("多列排序失败".into(), json!({"ok": false, "error": e})).into(),
-                };
-            }
-            "deduplicate" if args.get("columns").is_some() || args.get("has_header").is_some() => {
-                if self.doc.collab.room_lost {
-                    return ("去重失败".into(), json!({"ok": false, "error": "协作连接已断开，请重连后再删除重复行"})).into();
-                }
-                let cols_vec: Vec<u32> = match args.get("columns") {
-                    None | Some(JsonValue::Null) => Vec::new(),
-                    Some(JsonValue::Array(arr)) => {
-                        let mut out = Vec::with_capacity(arr.len());
-                        for item in arr {
-                            if let Some(n) = item
-                                .as_u64()
-                                .and_then(|v| u32::try_from(v).ok())
-                                .filter(|&c| c < sheetcore::sync::MAX_COLS)
-                            {
-                                out.push(n);
-                            } else if let Some(s) = item.as_str()
-                                && let Some((_, c)) = checked_address(&format!("{}1", s.trim()))
-                            {
-                                out.push(c);
-                            } else {
-                                return ("去重失败".into(), json!({"ok": false, "error": "columns 包含无效列标识"})).into();
-                            }
-                        }
-                        out
-                    }
-                    Some(_) => {
-                        return ("去重失败".into(), json!({"ok": false, "error": "columns 需为列字母或 0-based 列号数组"})).into();
-                    }
-                };
-                let has_header = args.get("has_header").and_then(JsonValue::as_bool);
-                let (intent, removed, summary) =
-                    match ai_objects_ops::plan_deduplicate_columns(&self.wb, si, rect, &cols_vec, has_header) {
-                        Ok(v) => v,
-                        Err(e) => return ("去重失败".into(), json!({"ok": false, "error": e})).into(),
-                    };
-                return match self.ai_commit_cell_batch_helper(intent, "AI 删除重复行", (si, r1, c1)) {
-                    Ok(changed) => (summary.clone(), json!({"ok": true, "summary": summary, "removed_rows": removed, "changed": changed})).into(),
-                    Err(e) => ("去重失败".into(), json!({"ok": false, "error": e})).into(),
-                };
-            }
-            "sort_asc" | "sort_desc" if args.get("has_header").is_some() => {
-                if self.doc.collab.room_lost {
-                    return ("排序失败".into(), json!({"ok": false, "error": "协作连接已断开，请重连后再排序"})).into();
-                }
-                if self.wb.sheet(si).protection.as_ref().is_some_and(|p| !p.can(sheetcore::protection::ProtOp::Sort)) {
-                    return ("排序失败".into(), json!({"ok": false, "error": "受保护工作表禁止排序"})).into();
-                }
-                let sort_col = match ai_sort_key(args, c1, c2) {
-                    Ok(col) => col,
-                    Err(err) => return (err.clone(), json!({"ok": false, "error": err})).into(),
-                };
-                let keys = [json!({"col": sort_col, "asc": op == "sort_asc"})];
-                let has_header = args.get("has_header").and_then(JsonValue::as_bool);
-                let (intent, summary) =
-                    match ai_objects_ops::plan_multi_sort(&self.wb, si, rect, &keys, has_header) {
-                        Ok(v) => v,
-                        Err(e) => return ("排序失败".into(), json!({"ok": false, "error": e})).into(),
-                    };
-                return match self.ai_commit_cell_batch_helper(intent, "AI 排序", (si, r1, c1)) {
-                    Ok(changed) => (summary.clone(), json!({"ok": true, "summary": summary, "changed": changed})).into(),
-                    Err(e) => ("排序失败".into(), json!({"ok": false, "error": e})).into(),
-                };
-            }
+            op if ai_reorder::is_reorder(op) => return self.run_ai_reorder(si, rect, args),
             "text_to_columns" => {
                 let (intent, summary) =
                     match ai_objects_ops::plan_text_to_columns_paste(&self.wb, si, rect, args) {
@@ -4590,30 +4595,12 @@ impl SheetApp {
             return ("合并失败".into(), json!({"ok": false, "error": "现有合并单元格跨出指定区域"})).into();
         }
         let generation = self.doc_gen;
-        let sort_col = if matches!(op, "sort_asc" | "sort_desc") {
-            match ai_sort_key(args, c1, c2) {
-                Ok(col) => col,
-                Err(err) => return (err.clone(), json!({"ok":false,"error":err})).into(),
-            }
-        } else { c1 };
         let label = {
             let scoped = AiSelectionScope::enter(self, si, r1, c1, r2, c2);
             match op {
-                "sort_asc" => {
-                    scoped.app.sort_region((r1, c1, r2, c2), sort_col, true);
-                    "升序排序"
-                }
-                "sort_desc" => {
-                    scoped.app.sort_region((r1, c1, r2, c2), sort_col, false);
-                    "降序排序"
-                }
                 "highlight_duplicates" => {
                     scoped.app.highlight_duplicates();
                     "高亮重复值"
-                }
-                "deduplicate" => {
-                    scoped.app.run_dedup();
-                    "删除重复行"
                 }
                 "merge_same" => {
                     scoped.app.merge_same_cells();
@@ -4629,21 +4616,12 @@ impl SheetApp {
             }
         };
 
-        let span = range_label((r1, c1), (r2, c2));
-        if reorder && self.tasks.reorder.is_some() {
-            return AiToolOutput::Reordering {
-                op_desc: label.to_string(),
-                range_lbl: span,
-            };
-        }
         if let Some(id) = self.last_forward_paste_tx()
             && queued_before != Some(id)
         {
             return (format!("{label} {span}"), json!({"pending_room_tx": id})).into();
         }
-        let noop_ok = self.doc_gen == generation
-            && (self.status.starts_with("已按") || self.status == "没有重复行");
-        if self.doc_gen == generation && !noop_ok {
+        if self.doc_gen == generation {
             return (format!("{label} {span} 未执行"), json!({"ok": false, "status": self.status})).into();
         }
         (format!("{label} {span}"), json!({"ok": true, "status": self.status})).into()

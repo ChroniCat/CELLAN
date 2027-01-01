@@ -729,8 +729,8 @@ impl Plan {
                 let mut after = match (*insert, *horizontal) {
                     (true, true) => "插入单元格（右侧右移）",
                     (true, false) => "插入单元格（下方下移）",
-                    (false, true) => "删除单元格（左侧左移）",
-                    (false, false) => "删除单元格（上方上移）",
+                    (false, true) => "删除单元格（右侧左移）",
+                    (false, false) => "删除单元格（下方上移）",
                 }
                 .to_owned();
                 if native_consent_needed(app) {
@@ -917,6 +917,19 @@ impl SheetApp {
         call: &ToolCallSpec,
     ) -> Result<(String, AiPendingPreview), String> {
         Ok(Plan::build(self, &call.name, &call.arguments)?.preview(self))
+    }
+
+    /// Existing content a rule would replace outside the range it names, such as
+    /// the helper list of a linked dropdown.
+    pub(super) fn ai_rule_overwrites(
+        &self,
+        call: &ToolCallSpec,
+    ) -> Result<Option<(usize, AiPendingPreview)>, String> {
+        let plan = Plan::build(self, &call.name, &call.arguments)?;
+        Ok(match &plan.command {
+            Command::Rule(rule) => rule.helper_overwrites(&self.wb),
+            _ => None,
+        })
     }
 
     /// Only a preflight / readback. A real edit still goes through the command port.

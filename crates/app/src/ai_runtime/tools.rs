@@ -1038,8 +1038,19 @@ impl ToolRuntime for PatchTool {
                             ]
                         },
                         "has_header": bool_schema,
-                        "columns": {"type": "array", "items": {"type": ["string", "integer"]}},
-                        "sort_keys": {"type": "array", "items": {"type": "object"}},
+                        "columns": {"type": "array", "items": {"type": "string"}, "description": "去重比较的工作表列字母，如 [\"B\",\"D\"]；省略则比较整行"},
+                        "sort_keys": {
+                            "type": "array",
+                            "description": "multi_sort 的排序键，按优先级排列",
+                            "items": {
+                                "type": "object",
+                                "properties": {
+                                    "col": {"type": "string", "description": "工作表列字母"},
+                                    "desc": {"type": "boolean", "description": "true 为降序，默认升序"}
+                                },
+                                "required": ["col"]
+                            }
+                        },
                         "separator": str_schema,
                         "delimiter": str_schema,
                         "fixed_widths": {"type": "array", "items": {"type": "integer"}},
@@ -1229,7 +1240,7 @@ impl ToolRuntime for PatchTool {
                         "set": str_schema,
                         "reverse": bool_schema,
                         "operator": str_schema,
-                        "formula1": str_schema,
+                        "formula1": {"type": "string", "description": "cell_is 的比较值：数字、日期（2026-01-05）或文字（财务）直接写；B1 这样的写法按单元格引用，公式以 = 开头"},
                         "formula2": str_schema,
                         "text": str_schema,
                         "period": str_schema,
@@ -1276,7 +1287,10 @@ impl ToolRuntime for PatchTool {
                         "target_ranges": {"type": "array", "items": str_schema},
                         "source_range": str_schema,
                         "layout": {"type": "string", "enum": ["detail", "grouped"]},
-                        "helper_mode": {"type": "string", "enum": ["hidden_sheet", "visible_sheet", "existing_area"]}
+                        "helper_mode": {"type": "string", "enum": ["hidden_sheet", "visible_sheet", "existing_area"]},
+                        "helper_sheet": str_schema,
+                        "helper_start": {"type": "string", "description": "existing_area 的左上角单元格"},
+                        "allow_overwrite": {"type": "boolean", "description": "existing_area 内已有内容时是否允许覆盖，默认 false"}
                     },
                     "required": ["range", "kind"]
                 }),
@@ -1460,9 +1474,10 @@ fn assess_workbook_patch(
         .all(|op| matches!(op, PatchOp::SetCells { .. } | PatchOp::FillFormulaRange { .. }));
 
     let needs_prompt = match ctx.approval_policy {
-        ApprovalPolicy::Never => false,
+        ApprovalPolicy::Never => preview.lifts_sheet_protection,
         ApprovalPolicy::OnRequest => {
-            risk >= RiskLevel::BulkOrStructural
+            preview.lifts_sheet_protection
+                || risk >= RiskLevel::BulkOrStructural
                 || bulk_overwrite
                 || clears_non_blank
                 || preview.requires_private_parts_consent
@@ -1647,6 +1662,27 @@ fn resolve_patch_defaults(
                 return Err("无法确定目标工作表的选区，请显式指定 range".to_owned());
             }
             range.clone_from(&env.selection_a1);
+        }
+        // Fix the cells now. The user may select others before approving.
+        if let PatchOp::Table { range, spec, .. } = op
+            && range.trim().is_empty()
+        {
+            let creates = super::patch::spec_action(spec)?.as_deref() == Some("create");
+            let named = ["table_name", "name"]
+                .iter()
+                .any(|key| spec[*key].as_str().is_some_and(|name| !name.trim().is_empty()));
+            if creates || !named {
+                if on_initial_sheet && !env.selection_a1.trim().is_empty() {
+                    range.clone_from(&env.selection_a1);
+                } else {
+                    return Err(if creates {
+                        "无法确定目标工作表的选区，请显式指定 range"
+                    } else {
+                        "请用 table_name 或 range 指定要修改的超级表"
+                    }
+                    .to_owned());
+                }
+            }
         }
     }
     Ok(())
@@ -2524,7 +2560,7 @@ fn insert_style_schema_props(props: &mut serde_json::Map<String, JsonValue>) {
     let str_schema = json!({"type": "string"});
     let bool_schema = json!({"type": "boolean"});
     for (k, v) in [
-        ("format", str_schema.clone()),
+        ("format", json!({"type": "string", "description": "数字格式代码；恢复常规用 General"})),
         ("font", str_schema.clone()),
         ("size", json!({"type": "number", "minimum": 0, "maximum": 409})),
         ("fill_hex", json!({"type": ["string", "null"]})),
@@ -2544,9 +2580,9 @@ fn insert_style_schema_props(props: &mut serde_json::Map<String, JsonValue>) {
         ("wrap", bool_schema.clone()),
         ("shrink_to_fit", bool_schema.clone()),
         ("indent", json!({"type": "integer", "minimum": 0, "maximum": 15})),
-        ("borders", json!({"type": "string", "enum": ["all", "outer", "none"]})),
-        ("border_style", str_schema.clone()),
-        ("border_color", str_schema),
+        ("borders", json!({"description": "\"all\" | \"outer\" | \"none\"，或各边对象 {left/right/top/bottom: 线型或 {style, color_hex}}"})),
+        ("border_style", json!({"type": "string", "description": "borders 为 all / outer 时的线型"})),
+        ("border_color", json!({"type": "string", "description": "边框颜色 #RRGGBB，需同时指定 borders 或单边"})),
         ("border_left", json!({"description": "线型字符串或 {style, color_hex}"})),
         ("border_right", json!({"description": "线型字符串或 {style, color_hex}"})),
         ("border_top", json!({"description": "线型字符串或 {style, color_hex}"})),
@@ -3506,6 +3542,14 @@ fn parse_layout_op(obj: &serde_json::Map<String, JsonValue>) -> Result<PatchOp, 
         }
         Some(_) => return Err("freeze 需为 A1 单元格地址、[row, col] 或 null".to_owned()),
     };
+    if let Some(Some((rows, cols))) = freeze {
+        use crate::structural_ops::{MAX_FREEZE_COLS, MAX_FREEZE_ROWS};
+        if rows > MAX_FREEZE_ROWS || cols > MAX_FREEZE_COLS {
+            return Err(format!(
+                "最多冻结前 {MAX_FREEZE_ROWS} 行、{MAX_FREEZE_COLS} 列，请求为 {rows} 行、{cols} 列"
+            ));
+        }
+    }
     let view = match obj.get("view") {
         None | Some(JsonValue::Null) => None,
         Some(v) if v.is_object() => Some(v.clone()),
@@ -3651,12 +3695,14 @@ fn strip_outer_patch_op(obj: &serde_json::Map<String, JsonValue>) -> JsonValue {
 
 fn parse_table_op(obj: &serde_json::Map<String, JsonValue>) -> Result<PatchOp, String> {
     let sheet = opt_sheet_name(obj)?;
-    let range = opt_non_empty_str(obj, "range")?.unwrap_or_default();
     let spec = match obj.get("spec") {
         Some(v) if v.is_object() => v.clone(),
         Some(_) => return Err("table.spec 必须是对象".to_owned()),
         None => strip_outer_patch_op(obj),
     };
+    let range = opt_non_empty_str(obj, "range")?
+        .or_else(|| spec["range"].as_str().map(|s| s.trim().to_owned()))
+        .unwrap_or_default();
     Ok(PatchOp::Table { sheet, range, spec })
 }
 
@@ -3930,6 +3976,7 @@ mod tests {
         preview_revision: Option<WorkbookRevision>,
         active_identity: u64,
         requires_private_parts_consent: bool,
+        lifts_sheet_protection: bool,
         last_patch: Mutex<Option<WorkbookPatch>>,
         committed_patches: Mutex<Vec<WorkbookPatch>>,
         committed_sandbox_patches: Mutex<usize>,
@@ -3944,6 +3991,7 @@ mod tests {
                 preview_revision: None,
                 active_identity: 42,
                 requires_private_parts_consent: false,
+                lifts_sheet_protection: false,
                 last_patch: Mutex::new(None),
                 committed_patches: Mutex::new(Vec::new()),
                 committed_sandbox_patches: Mutex::new(0),
@@ -4006,6 +4054,7 @@ mod tests {
                 overwritten_non_blank_cells: self.overwritten_cells,
                 clears_non_blank: None,
                 requires_private_parts_consent: self.requires_private_parts_consent,
+                lifts_sheet_protection: self.lifts_sheet_protection,
                 sheet_previews: vec![SheetPatchPreview {
                     sheet_idx: 0,
                     sheet_name: "Sheet1".to_owned(),
@@ -4472,6 +4521,23 @@ mod tests {
         }
         assert!(host.last_patch.lock().unwrap().is_none());
         assert_eq!(host.committed_patches.lock().unwrap().len(), 1);
+
+        call.name = "apply_workbook_patch".to_owned();
+        // A table made without a range keeps the cells selected when it was previewed.
+        call.arguments = json!({"ops":[{"op":"table", "sheet":"Sheet1", "action":"create"}]});
+        assert!(orch.execute_single(&call, &router, &ctx, &prompter).result.ok);
+        assert!(matches!(
+            &host.committed_patches.lock().unwrap().pop().unwrap().ops[0],
+            PatchOp::Table { range, .. } if range == "A1:C10"
+        ));
+        call.arguments = json!({"ops":[{"op":"table", "spec":{"op":"create", "range":"B2:C4"}}]});
+        assert!(orch.execute_single(&call, &router, &ctx, &prompter).result.ok);
+        assert!(matches!(
+            &host.committed_patches.lock().unwrap().pop().unwrap().ops[0],
+            PatchOp::Table { range, .. } if range == "B2:C4"
+        ));
+        call.arguments = json!({"ops":[{"op":"table", "sheet":"Sheet2", "action":"create"}]});
+        assert!(!orch.execute_single(&call, &router, &ctx, &prompter).result.ok);
 
         let drift = MockHost {
             preview_revision: Some(WorkbookRevision::new(7, 1, 2)),
