@@ -1953,8 +1953,8 @@ pub(crate) fn can_rename_tab(host: &impl DocIoHost, uid: u64) -> Result<(), Stri
             || (wb.path.is_none() && (net.is_some_and(|n| !n.hosting) || collab.joined_doc))
         {
             return Err(crate::i18n::pick(
-                "协作访客暂不支持重命名共享工作簿",
-                "Guests cannot rename a shared workbook",
+                "协作中的工作簿暂不支持直接重命名，请先停止共享或离开协作",
+                "Cannot rename while collaborating; stop sharing or leave the session first",
             )
             .into());
         }

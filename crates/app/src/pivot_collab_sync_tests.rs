@@ -1382,6 +1382,7 @@ fn pivot_collab_double_disconnect_preserves_inflight_outbox_replay_chain() {
         .doc.collab.shift_intro
         .pending_pivot_sync
         .push_back(crate::cell_shift::PendingPivotSync {
+            external_history: None,
             id,
             already_local: false,
             base_sheet_names: first.base_sheet_names,

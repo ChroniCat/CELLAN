@@ -740,6 +740,7 @@ impl SheetApp {
         let coord = self.current_outbox_coord();
         let mut rescued: Vec<_> = pending
             .into_iter()
+            .filter(|p| p.patch.external.is_none())
             .map(|p| cell_shift::RejoinPivotEntry {
                 doc_uid: self.doc_uid,
                 coord: coord.clone(),
@@ -941,6 +942,7 @@ impl SheetApp {
                     self.doc.collab.shift_intro
                         .pending_pivot_sync
                         .push_back(cell_shift::PendingPivotSync {
+                            external_history: None,
                             id,
                             already_local: true,
                             base_sheet_names,
@@ -1016,6 +1018,9 @@ impl SheetApp {
     fn check_pivot_targets(&self, patch: &sheetcore::pivot_sync::PivotSyncPatch) -> Result<(), String> {
         let mut reports: Vec<_> =
             self.wb.pivots.iter().map(|p| (p.target_sheet, p.rect)).collect();
+        if let Some(e) = &patch.external {
+            reports.push((e.sheet, e.rect));
+        }
         for p in &patch.pivots {
             let Some(si) = patch.map_post_sheet_to_pre(p.target_sheet).filter(|&si| si < self.wb.sheets.len())
             else {
@@ -1050,7 +1055,7 @@ impl SheetApp {
     pub(crate) fn validate_pivot_sync_request(
         &self,
         site: u32,
-        patch: Arc<sheetcore::pivot_sync::PivotSyncPatch>,
+        mut patch: Arc<sheetcore::pivot_sync::PivotSyncPatch>,
     ) -> Result<Arc<sheetcore::pivot_sync::PivotSyncPatch>, String> {
         if self.doc.calc.deps_pending {
             return Err("大型工作簿正在后台构建依赖图，请稍候再操作".into());
@@ -1062,6 +1067,38 @@ impl SheetApp {
             let actual = sheetcore::pivot_sync::pivots_digest(&self.wb);
             if !self.doc.collab.shift_intro.accepts_pivot_base(&expected_digest, &actual) {
                 return Err("透视表已由其他成员更新，已自动同步最新状态".into());
+            }
+            // A prior host save can drain unrelated OOXML removals. Rebase
+            // only a recognized save predecessor, then validate the full edit.
+            if expected_digest != actual && let Some(e) = &patch.external {
+                let mut removed = self.wb.pivots_removed_parts.clone();
+                if e.restore {
+                    removed.retain(|p| *p != e.part);
+                } else {
+                    removed.push(e.part.clone());
+                }
+                let canonical = Arc::make_mut(&mut patch);
+                canonical.base_pivots_digest = Some(actual);
+                canonical.pivots_removed_parts = removed;
+            }
+        }
+        patch.check_external_report(&self.wb)?;
+        if let Some(e) = &patch.external {
+            if self.tasks.saving.is_some() {
+                return Err("正在保存工作簿，请保存完成后再操作外部透视表".into());
+            }
+            if e.restore && !self.wb.retired_external_pivots.iter()
+                .any(|(p,record)| p.part == e.part && record.is_some())
+            {
+                return Err("无法核对原外部透视表，请从原文件恢复".into());
+            }
+            let sh = &self.wb.sheets[e.sheet];
+            if sh.protection.as_ref().is_some_and(|p| p.sheet)
+                && crate::column_clip::rect_has_any_locked_with_ranges(&self.wb, sh, e.rect, |pr| {
+                    self.range_edit_allowed_for_site(site, sh.identity, pr)
+                })
+            {
+                return Err("工作表保护禁止修改外部透视表区域".into());
             }
         }
         if patch.changes_sheets()
@@ -1170,6 +1207,13 @@ impl SheetApp {
             }
         }
         let mut touched_existing_sheets = std::collections::BTreeSet::new();
+        if let Some(e) = &patch.external {
+            touched_existing_sheets.insert(e.sheet);
+            let (a,b,c,d) = e.rect;
+            if self.doc.collab.locks.conflicts_rect(e.sheet, a,b,c,d,site,now_ms).is_some() {
+                return Err("外部透视表区域正由其他成员编辑，请稍后重试".into());
+            }
+        }
         for c in &patch.cells {
             let Some(pre_sh) = patch.map_post_sheet_to_pre(c.sheet) else {
                 continue;
@@ -1245,7 +1289,9 @@ impl SheetApp {
                 touched_existing_sheets.insert(pre_sh);
             }
         }
-        for old in &self.wb.pivots {
+        // An external report change never replaces native pivot models. An
+        // empty model list in that case is not a deletion on every other sheet.
+        for old in self.wb.pivots.iter().filter(|_| patch.external.is_none()) {
             if patch.removed_sheets.contains(&old.target_sheet) {
                 continue;
             }
@@ -1302,6 +1348,50 @@ impl SheetApp {
         Ok(patch)
     }
 
+    pub(crate) fn dispatch_external_pivot(
+        &mut self,
+        patch: Arc<sheetcore::pivot_sync::PivotSyncPatch>,
+        history: Option<(u64, bool)>,
+    ) -> Result<(), String> {
+        if self.doc.collab.room_lost || self.net.as_ref().is_some_and(|n| !n.is_live()) {
+            return Err("协作连接中断，请重新同步后再操作外部透视表".into());
+        }
+        if !self.doc.collab.shift_intro.pending_pivot_sync.is_empty()
+            || !self.doc.collab.shift_intro.replay_pivot_queue.is_empty()
+            || self.has_doc_rejoin_pivot_outbox()
+        {
+            return Err("正在等待透视表同步，请稍后重试".into());
+        }
+        let site = self.net.as_ref().map_or(0, |n| n.site);
+        let patch = self.validate_pivot_sync_request(site, patch)?;
+        let id = self.doc.collab.shift_intro.alloc_pivot_sync_id();
+        let confirmation = if let Some(n) = &self.net {
+            if !n.hosting {
+                n.request_pivot_sync_checked(id, patch.clone()).map_err(|(_, reason)| reason)?;
+                None
+            } else {
+                Some(n.commit_host_pivot_sync_checked(
+                    id, self.doc.collab.shift_intro.applied_seq, patch.clone(), None, self.doc.collab.peer.as_ref(),
+                )?)
+            }
+        } else {
+            Some((0, 0))
+        };
+        // Record the same author intent for both roles. The room writer
+        // already has its confirmation and consumes the entry synchronously.
+        let names: Vec<_> = self.wb.sheets.iter().map(|s| s.name.clone()).collect();
+        self.doc.collab.shift_intro.pending_pivot_sync.push_back(cell_shift::PendingPivotSync {
+            id, patch: patch.clone(), already_local: false, external_history: history,
+            base_sheet_names: names.clone(), after_sheet_names: names,
+        });
+        if let Some((first_ts, seq)) = confirmation {
+            self.apply_committed_pivot_sync(site, id, first_ts, seq, patch);
+        } else {
+            self.status = "正在同步外部透视表操作".into();
+        }
+        Ok(())
+    }
+
     /// Apply a host-committed `PivotSyncPatch` on either the host (when a guest's request
     /// committed) or any guest (both the author receiving confirmation and remote peers).
     pub(crate) fn apply_committed_pivot_sync(
@@ -1312,6 +1402,7 @@ impl SheetApp {
         seq: u64,
         patch: Arc<sheetcore::pivot_sync::PivotSyncPatch>,
     ) {
+        let mut authored_external = None;
         let is_guest = self.net.as_ref().is_some_and(|n| !n.hosting);
         let is_local_guest_author = self
             .net
@@ -1332,14 +1423,19 @@ impl SheetApp {
             }
         };
 
-        if is_guest {
+        if is_guest || patch.external.is_some() {
             let front_matches = self
                 .doc.collab.shift_intro
                 .pending_pivot_sync
                 .front()
-                .is_some_and(|f| is_local_guest_author && f.id == id);
+                .is_some_and(|f| self.net.as_ref().map_or(0, |n| n.site) == site && f.id == id);
             if front_matches {
                 let pending = self.doc.collab.shift_intro.pending_pivot_sync.pop_front().unwrap();
+                // The host may have rebased its package bookkeeping after save.
+                // The report identity, range, cell digest and direction must match.
+                if patch.external.is_some() && pending.patch.external == patch.external {
+                    authored_external = Some(pending.external_history);
+                }
                 if pending.already_local {
                     if *pending.patch == *patch {
                         // Optimistic local state matches host commit bit-for-bit: stamp peer ops & ack only.
@@ -1409,6 +1505,12 @@ impl SheetApp {
             .collect();
         let pre_sheets: Vec<String> = self.wb.sheets.iter().map(|s| s.name.clone()).collect();
         let prev_sheet_id = self.wb.sheets.get(self.sheet_idx).map(|s| s.identity);
+        let external_delete = patch.external.as_ref().and_then(|e| {
+            (authored_external == Some(None) && !e.restore).then(|| {
+                sheetcore::pivot_sync::PivotSyncPatch::external_delete_edit(&self.wb, e.sheet, &e.part)
+                    .map(|edit| (edit, (e.rect.0, e.rect.1))).ok()
+            }).flatten()
+        });
         let apply_res = match patch.apply_to_workbook(&mut self.wb) {
             Ok(res) => res,
             Err(reason) => {
@@ -1526,6 +1628,7 @@ impl SheetApp {
 
         // Recalc, invalidate render caches & transient pivot UI caches.
         let (recalc_scope, invalidate_deps) = if apply_res.sheets_changed
+            || patch.external.is_some()
             || apply_res.names_changed
             || apply_res.touched_cells.len() > 2_000
         {
@@ -1538,7 +1641,25 @@ impl SheetApp {
         } else {
             (sheetcore::tx::RecalcScope::None, false)
         };
-        self.finish_post_mutation_effects(&recalc_scope, invalidate_deps, true, true, None);
+        if let Some((edit, anchor)) = external_delete {
+            let id = self.commit_confirmed_external_pivot(edit, anchor);
+            self.undo.record_external_step(patch.external.as_ref().unwrap(), Some(id));
+        } else {
+            if let Some(e) = &patch.external && authored_external.is_none() {
+                self.undo.record_external_step(e, None);
+            }
+            self.finish_post_mutation_effects(&recalc_scope, invalidate_deps, true, true, None);
+        }
+        if let Some(e) = &patch.external && let Some(step) = authored_external {
+            if !e.restore { self.finish_external_pivot_delete(); }
+            self.status = if let Some((id,redo)) = step && !self.undo.confirm_external_pivot(id,redo) {
+                "外部透视表已同步，期间产生新编辑，未移动其他撤销记录".into()
+            } else if e.restore {
+                "已恢复外部数据透视表".into()
+            } else {
+                "已删除外部数据透视表".into()
+            };
+        }
         let resized: std::collections::BTreeSet<usize> =
             patch.col_widths.iter().map(|&(si, _, _)| si).collect();
         for si in resized {
@@ -1759,6 +1880,7 @@ impl SheetApp {
                 self.doc.collab.shift_intro
                     .pending_pivot_sync
                     .push_back(cell_shift::PendingPivotSync {
+                        external_history: None,
                         id,
                         already_local: false,
                         base_sheet_names: entry.base_sheet_names,
@@ -1993,6 +2115,73 @@ mod ocr_pivot_sync_regression_tests {
     }
 
     #[test]
+    fn external_report_checks_only_the_requesting_members_grant() {
+        use sheetcore::protection::{ProtectedRange, SheetProtection};
+        let _env = crate::test_env::TestEnv::new("external-pivot-site-grants");
+        let mut host = make_app(Workbook::new_blank());
+        host.seed_pivot_demo_workbook();
+        let native = host.wb.pivots[0].target_sheet;
+        host.wb.sheets[native].protection = Some(SheetProtection::default());
+        let sheet = host.wb.sheets.len();
+        let rect = (0, 0, 2, 1);
+        let part = "xl/pivotTables/pivotTable20.xml";
+        let mut sh = sheetcore::Sheet::new("External");
+        let mut protection = SheetProtection::default();
+        protection.perms.pivot_tables = true;
+        sh.protection = Some(protection);
+        let grant = ProtectedRange::new("Report", vec![rect], "pw");
+        sh.protected_ranges.push(grant.clone());
+        let id = sh.identity;
+        host.wb.sheets.push(sh);
+        host.wb.external_pivots.push(sheetcore::pivot_parse::external::ExternalPivot::stub_for_test(
+            id, "Olap".into(), part.into(), rect,
+        ));
+        let edit = PivotSyncPatch::external_delete_edit(&host.wb, sheet, part).unwrap();
+        let patch = Arc::new(PivotSyncPatch::external_patch(&host.wb, &edit, false).unwrap());
+        host.doc.collab.peer_range_grants.insert((2, id), vec![grant.clone()]);
+        assert!(host.validate_pivot_sync_request(2, patch.clone()).is_ok());
+        assert!(host.validate_pivot_sync_request(0, patch.clone()).is_err());
+        let uid = host.doc_uid;
+        host.doc.analysis.range_grants.push((uid, id, grant));
+        assert!(host.validate_pivot_sync_request(0, patch.clone()).is_ok());
+        assert!(host.validate_pivot_sync_request(3, patch.clone()).is_err());
+        host.wb.sheets[sheet].protection.as_mut().unwrap().perms.pivot_tables = false;
+        assert!(host.validate_pivot_sync_request(2, patch).is_err());
+    }
+
+    #[test]
+    fn external_report_delete_rebases_only_a_known_host_save() {
+        let _env = crate::test_env::TestEnv::new("external-pivot-saved-base");
+        let mut host = make_app(make_sales_wb());
+        let part = "xl/pivotTables/pivotTable2.xml";
+        let id = host.wb.sheets[0].identity();
+        host.wb.external_pivots.push(sheetcore::pivot_parse::external::ExternalPivot::stub_for_test(
+            id, "Olap".into(), part.into(), (0, 0, 2, 1),
+        ));
+        let mut guest = host.wb.clone();
+        guest.pivots_removed_parts.push("xl/pivotTables/pivotTable1.xml".into());
+        let edit = PivotSyncPatch::external_delete_edit(&guest, 0, part).unwrap();
+        let request = Arc::new(PivotSyncPatch::external_patch(&guest, &edit, false).unwrap());
+        assert!(host.validate_pivot_sync_request(2, request.clone()).is_err());
+        let saved_digest = pivots_digest(&host.wb);
+        host.doc.collab.shift_intro.rebase_pivots_after_save(pivots_digest(&guest), saved_digest);
+        let canonical = host.validate_pivot_sync_request(2, request).unwrap();
+        assert_eq!(canonical.pivots_removed_parts, vec![part.to_owned()]);
+        for wb in [&mut host.wb, &mut guest] {
+            canonical.apply_to_workbook(wb).unwrap();
+            assert!(wb.external_pivots.is_empty());
+            assert_eq!(wb.pivots_removed_parts, vec![part.to_owned()]);
+        }
+        let restore = Arc::new(PivotSyncPatch::external_patch(&guest, &edit, true).unwrap());
+        let canonical = host.validate_pivot_sync_request(2, restore).unwrap();
+        for wb in [&mut host.wb, &mut guest] {
+            canonical.apply_to_workbook(wb).unwrap();
+            assert_eq!(wb.external_pivots.len(), 1);
+            assert!(wb.pivots_removed_parts.is_empty());
+        }
+    }
+
+    #[test]
     fn a_refused_delete_of_an_external_pivot_restores_its_cells_merges_and_record() {
         let _env = crate::test_env::TestEnv::new("refused-external-pivot-delete");
         let mut app = make_app(make_sales_wb());
@@ -2006,8 +2195,10 @@ mod ocr_pivot_sync_regression_tests {
         ));
         app.start_test_host();
         app.net.as_ref().unwrap().refuse_host_pivots_for_test(true);
+        let before = app.undo.depth();
         assert!(app.external_pivot_command("PivotDelete"));
-        assert!(app.status.contains("已回滚"), "{}", app.status);
+        assert!(app.status.contains("已保留原表"), "{}", app.status);
+        assert_eq!(app.undo.depth(), before);
         assert_eq!(app.wb.sheets[0].value(2, 1), Value::Number(250.0));
         assert_eq!(app.wb.sheets[0].merges.iter().count(), 1);
         assert_eq!(app.wb.external_pivots.len(), 1);
@@ -2017,6 +2208,17 @@ mod ocr_pivot_sync_regression_tests {
         assert!(app.external_pivot_command("PivotDelete"));
         assert_eq!(app.wb.sheets[0].value(2, 1), Value::Empty);
         assert!(app.wb.external_pivots.is_empty());
+        let step = app.undo.top_undo_id().unwrap();
+        app.net.as_ref().unwrap().refuse_host_pivots_for_test(true);
+        assert!(!app.apply_undo_single(false));
+        assert_eq!(app.undo.top_undo_id(), Some(step));
+        assert!(app.wb.external_pivots.is_empty());
+        app.net.as_ref().unwrap().refuse_host_pivots_for_test(false);
+        assert!(app.apply_undo_single(false), "{}", app.status);
+        assert_eq!(app.undo.top_redo_id(), Some(step));
+        assert_eq!(app.wb.sheets[0].value(2, 1), Value::Number(250.0));
+        assert_eq!(app.wb.sheets[0].merges.iter().count(), 1);
+        assert_eq!(app.wb.external_pivots.len(), 1);
         app.leave_session();
     }
 

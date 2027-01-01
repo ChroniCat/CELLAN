@@ -2953,10 +2953,48 @@ impl SheetApp {
         }
     }
 
-    /// 为当前工作簿显式开启编辑审计（默认关闭；按 Ctrl+S 保存 `.xlsx`/`.xlsm` 时由后台保存线程生成签名链）。
+    // A solo workbook still has a cancellable choice until its next save.
+    // Once another member is present both actions must publish the same chain.
+    fn shared_audit_writer(&self) -> bool {
+        self.net.as_ref().and_then(|n| n.host_peer_count()).is_some_and(|count| count > 1)
+    }
+
+    fn audit_mode_available(&self) -> bool {
+        !self.doc.collab.room_lost && self.net.as_ref().is_none_or(|n| {
+            n.hosting || (n.is_live() && n.supports_peer_eq_meta() && self.doc.collab.joined_doc)
+        })
+    }
+
+    fn publish_shared_audit_choice(&mut self, strict: bool) {
+        let name = self.app.my_name.clone();
+        match self.handle_guest_audit_mode_request(&name, strict) {
+            Ok(log) => {
+                if let Some(net) = &self.net {
+                    net.publish_audit_sync_arc(log);
+                }
+                self.status = if strict {
+                    crate::i18n::pick("已为所有成员开启严格防篡改，请保存共享原件。", "Strict mode is on for everyone. Save the shared original.")
+                } else {
+                    crate::i18n::pick("已为所有成员开启编辑审计，请保存共享原件。", "Edit audit is on for everyone. Save the shared original.")
+                }.into();
+            }
+            Err(reason) => self.set_status_warn(reason),
+        }
+    }
+
+    /// 为当前工作簿显式开启编辑审计。
     /// - `strict == false`：普通编辑审计（兼容 WPS/Excel 交叉使用，外部修改温和记录不弹红警）；
     /// - `strict == true`：严格防篡改模式（外部修改、清除审计或策略降级均触发高危红警）。
     pub(crate) fn opt_in_audit_for_current_workbook(&mut self, strict: bool) {
+        if !strict && self.doc.audit.audit_state.auto_enable_active(&self.wb)
+            && self.doc.audit.audit_state.pending_strict_tamper_alert
+        {
+            self.status = crate::i18n::pick(
+                "严格防篡改已勾选。要取消，请点击「改回普通审计」。",
+                "Strict mode is pending. Select Use standard audit to cancel it.",
+            ).into();
+            return;
+        }
         if let Some(log) = self.wb.audit.log.as_ref() {
             if strict && !log.is_strict_tamper_alert() {
                 self.upgrade_audit_to_strict_for_current_workbook();
@@ -2976,18 +3014,22 @@ impl SheetApp {
                 return;
             }
             if !net.supports_peer_eq_meta() {
-                self.set_status_warn(crate::i18n::pick("当前协作主持人版本较旧，请升级客户端后再由访客开启编辑审计", "The host must update CELLAN before a guest can enable edit audit."));
+                self.set_status_warn(crate::i18n::pick("协作者版本较旧，请升级客户端后再开启编辑审计", "Update CELLAN on all devices before enabling shared audit."));
                 return;
             }
             if net.request_audit_mode(strict) {
                 self.status = if strict {
-                    crate::i18n::pick("已向主持人请求开启严格防篡改审计…", "Asked the host to enable strict audit…").into()
+                    crate::i18n::pick("正在同步严格防篡改审计设置…", "Syncing strict audit settings…").into()
                 } else {
-                    crate::i18n::pick("已向主持人请求开启编辑审计…", "Asked the host to enable edit audit…").into()
+                    crate::i18n::pick("正在同步编辑审计设置…", "Syncing edit audit settings…").into()
                 };
             } else {
-                self.set_status_warn(crate::i18n::pick("发送开启编辑审计请求失败，请检查协作连接", "Could not request edit audit. Check the collaboration connection."));
+                self.set_status_warn(crate::i18n::pick("编辑审计设置未同步，请检查协作连接", "Could not sync edit audit settings. Check the collaboration connection."));
             }
+            return;
+        }
+        if self.shared_audit_writer() {
+            self.publish_shared_audit_choice(strict);
             return;
         }
         if is_ooxml_audit_unsupported_path(self.wb.path.as_deref()) {
@@ -3044,14 +3086,18 @@ impl SheetApp {
                 return;
             }
             if !net.supports_peer_eq_meta() {
-                self.set_status_warn(crate::i18n::pick("当前协作主持人版本较旧，请升级客户端后再升级严格防篡改模式", "The host must update CELLAN before upgrading to strict mode."));
+                self.set_status_warn(crate::i18n::pick("协作者版本较旧，请升级客户端后再启用严格防篡改模式", "Update CELLAN on all devices before switching to strict mode."));
                 return;
             }
             if net.request_audit_mode(true) {
-                self.status = crate::i18n::pick("已向主持人请求升级为严格防篡改模式…", "Asked the host to switch to strict mode…").into();
+                self.status = crate::i18n::pick("正在同步严格防篡改模式…", "Syncing strict mode…").into();
             } else {
-                self.set_status_warn(crate::i18n::pick("发送升级严格防篡改请求失败，请检查协作连接", "Could not request strict mode. Check the collaboration connection."));
+                self.set_status_warn(crate::i18n::pick("严格防篡改设置未同步，请检查协作连接", "Could not sync strict mode. Check the collaboration connection."));
             }
+            return;
+        }
+        if self.shared_audit_writer() {
+            self.publish_shared_audit_choice(true);
             return;
         }
         if !self.doc.audit.audit_state.can_upgrade_to_strict(&self.wb) {
@@ -3077,7 +3123,16 @@ impl SheetApp {
         strict: bool,
     ) -> Result<Arc<AuditLog>, String> {
         if self.tasks.saving.is_some() {
-            return Err("主持人正在保存工作簿，请稍后再试".into());
+            return Err("正在保存共享原件，请稍后再试".into());
+        }
+        // A choice made before joining may still own unsaved edits and a
+        // baseline. Creating a new genesis here would discard both.
+        let audit = &self.doc.audit.audit_state;
+        if audit.auto_enable_active(&self.wb) || audit.pending_upgrade_strict {
+            return Err(crate::i18n::pick(
+                "已有待保存的审计设置。请先按 Ctrl+S 保存共享原件，再确认审计模式。",
+                "An audit setting is pending. Press Ctrl+S to save the shared original, then check the audit mode.",
+            ).into());
         }
         if let Some(existing) = self.wb.audit.log.clone() {
             if !strict || existing.is_strict_tamper_alert() {
@@ -3120,7 +3175,7 @@ impl SheetApp {
                 "(工作簿)".into(),
                 committer.clone(),
                 "升级严格防篡改".into(),
-                format!("已应协作成员「{name}」请求升级为严格防篡改模式：外部软件修改或清除审计记录将触发高危红警"),
+                format!("协作成员「{name}」已升级为严格防篡改模式：外部软件修改或清除审计记录将触发高危红警"),
             ));
             let structural_ops: Vec<(String, AuditAuthor, AxisStep)> =
                 structural_op_tuples(&self.wb, &self.doc.audit.audit_state.pending_structural_ops)
@@ -3192,7 +3247,7 @@ impl SheetApp {
                     .map_err(|e| format!("升级严格防篡改失败：{e:#}"))?;
             } else if state_changed {
                 return Err(
-                    "当前工作簿有未保存改动且缺少审计基线，请先由主持人保存后再升级严格防篡改模式"
+                    "当前工作簿有未保存改动且缺少审计基线，请先保存共享原件再升级严格防篡改模式"
                         .into(),
                 );
             } else {
@@ -3267,12 +3322,12 @@ impl SheetApp {
                 false,
                 None,
             );
-            self.status = format!("已应协作成员「{name}」请求升级为严格防篡改模式");
+            self.status = format!("协作成员「{name}」已升级为严格防篡改模式");
             return Ok(arc);
         }
         if is_ooxml_audit_unsupported_path(self.wb.path.as_deref()) {
             return Err(
-                "当前文件格式不支持内嵌审计记录，请先由主持人另存为 .xlsx 后再开启".into(),
+                "当前文件格式不支持内嵌审计记录，请先将共享原件另存为 .xlsx 后再开启".into(),
             );
         }
         if !self.doc.audit.audit_state.can_opt_in(&self.wb) {
@@ -3334,9 +3389,9 @@ impl SheetApp {
             None,
         );
         self.status = if strict {
-            format!("已应协作成员「{name}」请求开启严格防篡改审计")
+            format!("协作成员「{name}」已开启严格防篡改审计")
         } else {
-            format!("已应协作成员「{name}」请求开启编辑审计记录")
+            format!("协作成员「{name}」已开启编辑审计记录")
         };
         Ok(arc)
     }
@@ -3361,7 +3416,7 @@ impl SheetApp {
             return;
         }
         if self.net.as_ref().is_some_and(|n| !n.hosting) {
-            self.status = "当前处于协作访客状态，请由协作主持人开启编辑审计记录".into();
+            self.opt_in_audit_for_current_workbook(strict);
             return;
         }
         if let Some(p) = self.wb.path.as_ref() {
@@ -5892,11 +5947,11 @@ impl SheetApp {
         }
     }
 
-    fn strict_audit_warning(guest: bool) -> &'static str {
-        if guest {
+    fn strict_audit_warning(shared: bool) -> &'static str {
+        if shared {
             crate::i18n::pick(
-                "请求发出后无法撤回。主持人客户端自动校验通过后，严格防篡改立即对所有协作者生效且不可降级。外部修改或清除审计记录将触发高危告警。",
-                "You cannot withdraw this request. Once the host app automatically validates the request, strict mode is permanent and takes effect immediately for everyone. External edits or removal of audit records trigger high-risk alerts.",
+                "确认后无法撤回。通过校验后，严格防篡改立即对所有协作者生效且不可降级。请保存共享原件。外部修改或清除审计记录将触发高危告警。",
+                "You cannot withdraw this choice. Once validated, strict mode takes effect immediately for everyone and cannot be reversed. Save the shared original. External edits or removal of audit records trigger high-risk alerts.",
             )
         } else {
             crate::i18n::pick(
@@ -5931,20 +5986,17 @@ impl SheetApp {
         if !(audit.can_opt_in(&self.wb) || audit.can_upgrade_to_strict(&self.wb)) {
             return;
         }
-        let id = ui.make_persistent_id(("strict_audit_confirm", panel, self.doc_uid, guest));
+        let shared = guest || self.shared_audit_writer();
+        let id = ui.make_persistent_id(("strict_audit_confirm", panel, self.doc_uid, guest, shared));
         let pass = ui.ctx().cumulative_pass_nr();
         let confirming = ui.data(|d| d.get_temp::<u64>(id)).is_some_and(|last| pass <= last + 1);
         if !requested && !confirming {
             return;
         }
-        ui.label(RichText::new(Self::strict_audit_warning(guest)).color(crate::theme::palette().warn_fg));
+        ui.label(RichText::new(Self::strict_audit_warning(shared)).color(crate::theme::palette().warn_fg));
         let (cancel, confirm) = ui.horizontal_wrapped(|ui| {
             let cancel = ui_kit::secondary_button(ui, pick("取消", "Cancel")).clicked();
-            let label = if guest {
-                pick("确认向主持人请求开启", "Confirm request to host")
-            } else {
-                pick("确认开启严格防篡改", "Confirm strict mode")
-            };
+            let label = pick("确认开启严格防篡改", "Confirm strict mode");
             let confirm = ui.add_enabled_ui(!saving && !requested, |ui| {
                 ui_kit::danger_button(ui, label, true)
             }).inner.clicked();
@@ -5964,10 +6016,7 @@ impl SheetApp {
     pub(crate) fn draw_backstage_audit_section(&mut self, ui: &mut egui::Ui, close: &mut bool) {
         let pal = crate::theme::palette();
         let mut request_strict = false;
-        let is_guest = self
-            .net
-            .as_ref()
-            .is_some_and(|n| !n.hosting && (!n.supports_peer_eq_meta() || self.doc.collab.room_lost));
+        let audit_available = self.audit_mode_available();
         ui.add_space(8.0);
         ui.separator();
         ui.add_space(6.0);
@@ -6045,12 +6094,12 @@ impl SheetApp {
                     self.open_audit_panel();
                     *close = true;
                 }
-                if !is_guest && self.doc.audit.audit_state.can_upgrade_to_strict(&self.wb) {
+                if audit_available && self.doc.audit.audit_state.can_upgrade_to_strict(&self.wb) {
                     if ui_kit::secondary_button(ui, crate::i18n::pick("升级为严格防篡改", "Upgrade to strict mode")).clicked() {
                         request_strict = true;
                     }
                 }
-                if !is_guest
+                if audit_available
                     && self.wb.audit.log.is_none()
                     && self.doc.audit.audit_state.can_opt_in(&self.wb)
                 {
@@ -6104,7 +6153,7 @@ impl SheetApp {
                     *close = true;
                 }
                 if !strict
-                    && !is_guest
+                    && audit_available
                     && ui_kit::secondary_button(ui, crate::i18n::pick("改用严格防篡改", "Use strict mode")).clicked()
                 {
                     request_strict = true;
@@ -6123,10 +6172,10 @@ impl SheetApp {
             );
             ui.add_space(4.0);
             ui.horizontal_wrapped(|ui| {
-                if !is_guest && ui_kit::primary_button(ui, crate::i18n::pick("开启编辑审计", "Enable edit audit")).clicked() {
+                if audit_available && ui_kit::primary_button(ui, crate::i18n::pick("开启编辑审计", "Enable edit audit")).clicked() {
                     self.opt_in_audit_for_current_workbook(false);
                 }
-                if !is_guest && ui_kit::secondary_button(ui, crate::i18n::pick("开启严格防篡改", "Enable strict mode")).clicked() {
+                if audit_available && ui_kit::secondary_button(ui, crate::i18n::pick("开启严格防篡改", "Enable strict mode")).clicked() {
                     request_strict = true;
                 }
                 if ui_kit::secondary_button(ui, crate::i18n::pick("查看本次编辑记录", "View session changes")).clicked() {
@@ -6157,10 +6206,7 @@ impl SheetApp {
         revert: &mut Option<(usize, sheetcore::revision::RevisionKey)>,
     ) {
         let pal = crate::theme::palette();
-        let is_guest = self
-            .net
-            .as_ref()
-            .is_some_and(|n| !n.hosting && (!n.supports_peer_eq_meta() || self.doc.collab.room_lost));
+        let audit_available = self.audit_mode_available();
         let mut do_export_csv = false;
         let mut do_export_clean = false;
         let mut do_export_archive = false;
@@ -6242,16 +6288,16 @@ impl SheetApp {
                                     ui.data_mut(|d| d.insert_temp(confirm_id, !confirming));
                                 }
                             }
-                            if !is_guest && self.doc.audit.audit_state.can_upgrade_to_strict(&self.wb)
+                            if audit_available && self.doc.audit.audit_state.can_upgrade_to_strict(&self.wb)
                             {
                                 if ui_kit::compact_button(ui, crate::i18n::pick("升级严格防篡改", "Use strict mode"))
-                                    .on_hover_text(Self::strict_audit_warning(self.net.as_ref().is_some_and(|n| !n.hosting)))
+                                    .on_hover_text(Self::strict_audit_warning(self.shared_audit_writer() || self.net.as_ref().is_some_and(|n| !n.hosting)))
                                     .clicked()
                                 {
                                     do_upgrade_strict = true;
                                 }
                             }
-                            if !is_guest
+                            if audit_available
                                 && log_opt.is_none()
                                 && self.doc.audit.audit_state.can_opt_in(&self.wb)
                             {
@@ -6348,7 +6394,7 @@ impl SheetApp {
                     ui.set_width(ui.available_width());
                     ui.horizontal(|ui| {
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            if !strict && !is_guest && ui_kit::compact_button(ui, crate::i18n::pick("改为严格防篡改", "Use strict mode")).clicked() {
+                            if !strict && audit_available && ui_kit::compact_button(ui, crate::i18n::pick("改为严格防篡改", "Use strict mode")).clicked() {
                                 do_opt_in_strict = true;
                             }
                             ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
@@ -6394,7 +6440,7 @@ impl SheetApp {
                                 )
                                 .wrap(),
                             );
-                            if !is_guest {
+                            if audit_available {
                                 ui.add_space(4.0);
                                 ui.horizontal_wrapped(|ui| {
                                     if ui_kit::primary_button(ui, crate::i18n::pick("开启编辑审计（兼容 WPS）", "Enable edit audit")).clicked() {
@@ -9178,6 +9224,55 @@ mod tests {
         app.doc.audit.audit_state.auto_enable_disabled = false;
         let _ = app.refresh_unified_audit_panel_cache();
         assert_eq!(app.doc.audit.audit_state.panel_cache.rows_builds, 4);
+    }
+
+    #[test]
+    fn shared_audit_preserves_pending_strict_choice_and_publishes_host_changes() {
+        let env = crate::test_env::TestEnv::new("shared-audit-choice");
+        let (path, mut host, mut guest) =
+            crate::document_tests::sharing_fixes_tests::connect_shared_drive_delegated_pair(
+                &env, "audit.xlsx", crate::document_tests::book(1.0),
+            );
+        host.app.autosave = false;
+        assert!(host.shared_audit_writer());
+        let wait = |host: &mut SheetApp, guest: &mut SheetApp, strict| {
+            let deadline = Instant::now() + Duration::from_secs(8);
+            while guest.wb.audit.log.as_ref().is_none_or(|l| l.is_strict_tamper_alert() != strict) {
+                host.poll_net();
+                guest.poll_net();
+                guest.poll_audit_async_with_ctx(None);
+                assert!(Instant::now() < deadline, "{} / {}", host.status, guest.status);
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        };
+        host.opt_in_audit_for_current_workbook(false);
+        wait(&mut host, &mut guest, false);
+        host.upgrade_audit_to_strict_for_current_workbook();
+        wait(&mut host, &mut guest, true);
+        assert!(host.wb.dirty);
+        assert!(sheetcore::xlsx::load(&path).unwrap().audit.log.is_none());
+        let log = host.handle_guest_audit_mode_request("member", false).unwrap();
+        assert!(log.is_strict_tamper_alert());
+        host.save(false);
+        let end = Instant::now() + Duration::from_secs(10);
+        while host.tasks.saving.is_some() {
+            host.poll_save();
+            assert!(Instant::now() < end);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(sheetcore::xlsx::load(&path).unwrap().audit.log.unwrap().is_strict_tamper_alert());
+        guest.leave_session();
+        host.leave_session();
+
+        let mut solo = crate::document_tests::app();
+        solo.opt_in_audit_for_current_workbook(true);
+        let before = (solo.doc_gen, solo.wb.dirty, solo.undo.depth());
+        solo.opt_in_audit_for_current_workbook(false);
+        let reason = solo.handle_guest_audit_mode_request("member", false).err().unwrap();
+        assert!(reason.contains("Ctrl+S"));
+        assert!(solo.doc.audit.audit_state.pending_strict_tamper_alert);
+        assert!(solo.wb.audit.log.is_none());
+        assert_eq!(before, (solo.doc_gen, solo.wb.dirty, solo.undo.depth()));
     }
 
     #[test]

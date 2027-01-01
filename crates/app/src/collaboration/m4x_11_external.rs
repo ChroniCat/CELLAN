@@ -31,9 +31,33 @@ fn external_pivot_requires_matching_file_and_deletion_retires_getpivotdata_on_bo
             .unwrap();
         }
         let mut raw = xlsx::load(&path).unwrap();
+        if mode == "host-delete" {
+            // On a separate real package, adopting a successful save must
+            // invalidate both locally held and in-flight restoration attempts.
+            use sheetcore::pivot_sync::PivotSyncPatch;
+            let copy = env.path("ep-saved.xlsx");
+            std::fs::copy(&path, &copy).unwrap();
+            let mut saved = xlsx::load(&copy).unwrap();
+            let part = saved.external_pivots[0].part.clone();
+            let edit = PivotSyncPatch::external_delete_edit(&saved, 0, &part).unwrap();
+            let delete = PivotSyncPatch::external_patch(&saved, &edit, false).unwrap();
+            delete.apply_to_workbook(&mut saved).unwrap();
+            let restore = PivotSyncPatch::external_patch(&saved, &edit, true).unwrap();
+            xlsx::save_atomic_with_receipt(&copy, &saved).unwrap().apply_to(&mut saved);
+            assert!(xlsx::load(&copy).unwrap().external_pivots.is_empty());
+            assert!(saved.retired_external_pivots.is_empty());
+            assert!(PivotSyncPatch::external_patch(&saved, &edit, true).is_err());
+            assert!(restore.apply_to_workbook(&mut saved).is_err());
+            assert!(saved.external_pivots.is_empty());
+        }
+        let merge = (4, 1, 4, 2);
+        raw.sheet_mut(0).merge_ranges([merge]);
         let formula = "=GETPIVOTDATA(\"Sales\",$B$5)";
         raw.sheet_mut(0).set(1, 11, cell_formula(formula));
         sheetcore::formula::recalc_all_force(&mut raw);
+        let expected = raw.sheet(0).value(1, 11);
+        let part = raw.external_pivots[0].part.clone();
+        let mut late = raw.clone();
 
         let overlay = CellShiftOverlay::capture(&raw);
         assert!(overlay.allows_external_pivot_intro(&raw));
@@ -66,6 +90,9 @@ fn external_pivot_requires_matching_file_and_deletion_retires_getpivotdata_on_bo
         let (mut h, mut g, _) = begin_room(raw, title, Some(path.clone()), true);
         wait_for_room(&mut h, &mut g);
         assert!(g.external_pivot_at((6, 2)).is_some());
+        let host_actor = mode == "host-delete";
+        let (h_before, g_before) = (h.undo.depth(), g.undo.depth());
+        assert!(g.wb.sheet(0).merges.iter().any(|r| *r == merge));
         let actor: &mut SheetApp = if mode == "host-delete" {
             &mut h
         } else {
@@ -74,18 +101,64 @@ fn external_pivot_requires_matching_file_and_deletion_retires_getpivotdata_on_bo
         actor.sel = (6, 2);
         actor.sel_end = actor.sel;
         actor.external_pivot_command("PivotDelete");
+        if !host_actor {
+            assert_eq!(actor.undo.depth(), g_before);
+            assert!(actor.external_pivot_at((6, 2)).is_some(), "{}", actor.status);
+        }
         poll_until(&mut [&mut h, &mut g], 8000, "external pivot removed", |a| {
             a.iter().all(|p| p.wb.external_pivots.is_empty())
         });
         for peer in [&mut h, &mut g] {
             assert!(peer.external_pivot_at((6, 2)).is_none());
-            sheetcore::formula::recalc_all_force(&mut peer.wb);
+            assert!(!peer.wb.sheet(0).merges.iter().any(|r| *r == merge));
             assert!(
                 matches!(peer.wb.sheet(0).value(1, 11), sheetcore::Value::Error(_)),
                 "{:?}",
                 peer.wb.sheet(0).value(1, 11)
             );
         }
+        assert_eq!(h.undo.depth().0, h_before.0 + usize::from(host_actor));
+        assert_eq!(g.undo.depth().0, g_before.0 + usize::from(!host_actor));
+        let deleted = CellShiftOverlay::capture(&h.wb);
+        assert!(!deleted.allows_external_pivot_intro(&blank));
+        assert!(deleted.allows_external_pivot_intro(&late));
+        assert!(deleted.apply_to_adopting_sheets(&mut late));
+        assert!(late.external_pivots.is_empty());
+        let actor: &mut SheetApp = if host_actor { &mut h } else { &mut g };
+        let step = actor.undo.top_undo_id().unwrap();
+        assert!(actor.apply_undo_single(false), "{}", actor.status);
+        if !host_actor {
+            assert_eq!(actor.undo.top_undo_id(), Some(step));
+        }
+        poll_until(&mut [&mut h, &mut g], 8000, "external pivot restored", |a| {
+            a.iter().all(|p| p.wb.external_pivots.len() == 1)
+        });
+        for peer in [&mut h, &mut g] {
+            let restored = peer.external_pivot_at((6, 2)).unwrap();
+            assert_eq!(restored.part, part);
+            assert_eq!(restored.controls.len(), 2);
+            assert!(peer.wb.sheet(0).merges.iter().any(|r| *r == merge));
+            assert_eq!(peer.wb.sheet(0).value(8, 5), sheetcore::Value::Number(140.0));
+            assert_eq!(peer.wb.sheet(0).value(1, 11), expected);
+            assert!(!peer.wb.pivots_removed_parts.contains(&part));
+        }
+        let restored = CellShiftOverlay::capture(&h.wb);
+        assert!(restored.allows_external_pivot_intro(&late));
+        assert!(restored.apply_to_adopting_sheets(&mut late));
+        assert_eq!(late.external_pivots[0].part, part);
+        let actor: &mut SheetApp = if host_actor { &mut h } else { &mut g };
+        assert_eq!(actor.undo.top_redo_id(), Some(step));
+        assert!(actor.apply_undo_single(true), "{}", actor.status);
+        poll_until(&mut [&mut h, &mut g], 8000, "external pivot deleted again", |a| {
+            a.iter().all(|p| p.wb.external_pivots.is_empty())
+        });
+        let actor: &mut SheetApp = if host_actor { &mut h } else { &mut g };
+        assert_eq!(actor.undo.top_undo_id(), Some(step));
+        actor.wb.sheet_mut(0).set(6, 2, cell_formula("=21+21"));
+        assert!(!actor.apply_undo_single(false));
+        assert_eq!(actor.undo.top_undo_id(), Some(step));
+        assert_eq!(actor.wb.sheet(0).formula_of(6, 2), Some("=21+21"));
+        assert!(actor.wb.external_pivots.is_empty());
         g.leave_session();
         h.leave_session();
     }

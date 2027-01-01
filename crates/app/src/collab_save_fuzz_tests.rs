@@ -282,9 +282,7 @@ fn run_seed(seed: u64, autosave: bool, handover: bool) -> Result<(), String> {
     let mut rng = Rng(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1);
     let mut log: Vec<String> = Vec::new();
     for round in 0..6 {
-        for a in &mut apps {
-            a.app.autosave = autosave;
-        }
+        assert!(apps[0].net.as_ref().unwrap().set_room_autosave(autosave));
         let autosave_only_round = autosave && round % 2 == 1;
         let dispatches_before = crate::document_tasks::save_dispatches_for_test();
         for i in 0..(3 + rng.below(6)) {
@@ -383,9 +381,7 @@ fn run_seed(seed: u64, autosave: bool, handover: bool) -> Result<(), String> {
             let a = open_and_join(&path, &mut h, "A");
             let b = open_and_join(&path, &mut h, "B");
             apps = vec![h, a, b];
-            for p in &mut apps {
-                p.app.autosave = autosave;
-            }
+            assert!(apps[0].net.as_ref().unwrap().set_room_autosave(autosave));
             if !settle_room(&mut apps, false, 8) {
                 let st: Vec<_> = apps.iter().enumerate().map(|(i, a)| peer_diag(i, a)).collect();
                 return fail(format!("post-handover room never settles {st:#?}"), &log);
@@ -439,9 +435,7 @@ fn m5p3d2_714_silent_autosave_only_control_convergence_and_handover() {
     let mut apps = vec![host, g1, g2];
 
     // 1. Autosave-OFF control: edits sync across all connected peers, stay dirty, and do NOT write disk.
-    for a in &mut apps {
-        a.app.autosave = false;
-    }
+    assert!(apps[0].net.as_ref().unwrap().set_room_autosave(false));
     let dispatches_off = crate::document_tasks::save_dispatches_for_test();
     edit(&mut apps[1], 0, 0, "40");
     edit(&mut apps[2], 1, 0, "guest2_val");
@@ -474,9 +468,7 @@ fn m5p3d2_714_silent_autosave_only_control_convergence_and_handover() {
     // 2. Autosave-ON without ANY manual save(): silent autosave dispatches, lands receipt,
     //    clears dirty on ALL connected peers, and matches disk BOTH pre- and post-recalc.
     let dispatches_on = crate::document_tasks::save_dispatches_for_test();
-    for a in &mut apps {
-        a.app.autosave = true;
-    }
+    assert!(apps[0].net.as_ref().unwrap().set_room_autosave(true));
     assert!(
         settle_room(&mut apps, true, 12),
         "silent autosave must dispatch and clear dirty across all connected peers: {:#?}",
@@ -538,7 +530,7 @@ fn m5p3d2_714_silent_autosave_only_control_convergence_and_handover() {
     while apps.len() > 1 {
         apps.pop().unwrap().leave_session();
     }
-    apps[0].app.autosave = true;
+    assert_eq!(apps[0].net.as_ref().unwrap().room_autosave(), Some(true));
 
     let dispatches_promo = crate::document_tasks::save_dispatches_for_test();
     edit(&mut apps[0], 0, 1, "125");

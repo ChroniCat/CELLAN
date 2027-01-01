@@ -439,6 +439,7 @@ pub(crate) trait StructuralOpsHost {
     fn write_preflight(&mut self, keys: &[(u32, u32)], what: &str) -> bool;
     fn finish_pending_edit(&mut self) -> bool;
     fn flush_before_ordered_change(&mut self) -> bool;
+    fn try_external_history(&mut self, _redo: bool) -> Option<bool> { None }
     fn commit_edit(&mut self);
     fn switch_sheet_for_ref(&mut self, idx: usize) -> bool;
     fn drop_merge_confirmation(&mut self);
@@ -6166,6 +6167,9 @@ pub(crate) fn apply_undo(host: &mut impl StructuralOpsHost, redo: bool) -> bool 
     }
     if !host.flush_before_ordered_change() {
         return false;
+    }
+    if let Some(result) = host.try_external_history(redo) {
+        return result;
     }
     let next_needs_filter_recalc = host.ctx_mut().undo.next_needs_filter_recalc(redo);
     let next_changes_table_filter = host.ctx_mut().undo.next_changes_table_filter(redo);

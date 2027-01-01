@@ -19,6 +19,7 @@ use crate::{
 };
 
 pub(crate) struct BackstageShareInfo {
+    pub(crate) state: crate::members_ui::ShareState,
     pub(crate) hosting: bool,
     pub(crate) peer_count: usize,
     pub(crate) addr: Option<String>,
@@ -56,6 +57,7 @@ pub(crate) enum BackstageAction {
     OpenBackupCenter,
     BackupNow,
     OpenVersionHistory,
+    OpenEditHistory,
     OpenRecovery,
     SaveAs,
     ExportPdf,
@@ -78,7 +80,9 @@ pub(crate) enum BackstageAction {
     BrowseOpen,
     OpenRecent(PathBuf),
     PrintPreview,
-    StartHost,
+    SaveSharedOriginal,
+    PromoteHost,
+    ConfirmStop,
     OpenMembers,
     OpenNewWindow,
     CopyShareInvite(String),
@@ -422,15 +426,17 @@ pub(crate) fn show_backstage(
                                             actions.push(BackstageAction::BackupNow);
                                             close = true;
                                         }
-                                        if ui
-                                            .add_enabled_ui(bs.wb_path.is_some(), |ui| {
-                                                ui_kit::secondary_button(ui, pick("本地版本历史…", "Version History…"))
-                                            })
-                                            .inner
-                                            .clicked()
-                                            && bs.wb_path.is_some()
-                                        {
-                                            actions.push(BackstageAction::OpenVersionHistory);
+                                        let history = if bs.wb_path.is_some() {
+                                            pick("本地版本历史…", "Version History…")
+                                        } else {
+                                            pick("编辑记录…", "Edit History…")
+                                        };
+                                        if ui_kit::secondary_button(ui, history).clicked() {
+                                            actions.push(if bs.wb_path.is_some() {
+                                                BackstageAction::OpenVersionHistory
+                                            } else {
+                                                BackstageAction::OpenEditHistory
+                                            });
                                             close = true;
                                         }
                                         if ui_kit::secondary_button(ui, pick("文档恢复…", "AutoRecover…")).clicked() {
@@ -694,14 +700,35 @@ pub(crate) fn show_backstage(
                             ui.add_space(6.0);
                             ui.label(
                                 egui::RichText::new(pick(
-                                    "仅共享当前这一个打开的表格，不共享所在文件夹，同目录其他文件对其他用户不可见；关闭标签页或停止共享即结束。",
-                                    "Shares only this open workbook—not its parent folder. Sharing ends automatically when you stop or close the tab.",
+                                    "仅共享当前工作簿，其他文件不可见。停止共享后，启用自动协作的共享盘成员可能接任。",
+                                    "Only this workbook is shared. When the host stops sharing, another member using automatic collaboration on a shared drive may take over.",
                                 ))
                                 .size(12.0)
                                 .color(bs_pal.text_weak),
                             );
                             ui.add_space(10.0);
-                            if let Some(share) = &bs.share {
+                            if let Some(share) = &bs.share
+                                && share.state != crate::members_ui::ShareState::Live
+                            {
+                                ui.colored_label(bs_pal.warn_fg, share.state.message());
+                                ui.add_space(8.0);
+                                ui.horizontal_wrapped(|ui| {
+                                    if share.state == crate::members_ui::ShareState::Lost
+                                        && ui_kit::primary_action_sized(
+                                            ui,
+                                            pick("接任主持人", "Take Over as Host"),
+                                            Vec2::from(crate::tokens::dialog::ACTION_MIN),
+                                        ).clicked()
+                                    {
+                                        actions.push(BackstageAction::PromoteHost);
+                                        close = true;
+                                    }
+                                    if ui_kit::secondary_button(ui, pick("打开协作面板", "Open Collaboration Panel")).clicked() {
+                                        actions.push(BackstageAction::OpenMembers);
+                                        close = true;
+                                    }
+                                });
+                            } else if let Some(share) = &bs.share {
                                 ui.label(
                                     egui::RichText::new(if i18n::is_en() {
                                         format!(
@@ -748,7 +775,11 @@ pub(crate) fn show_backstage(
                                     });
                                 }
                                 ui.add_space(8.0);
-                                ui.horizontal(|ui| {
+                                ui.horizontal_wrapped(|ui| {
+                                    if crate::members_ui::save_shared_button(ui) {
+                                        actions.push(BackstageAction::SaveSharedOriginal);
+                                        close = true;
+                                    }
                                     if ui_kit::primary_button(ui, pick("打开协作面板", "Open Collaboration Panel")).clicked() {
                                         actions.push(BackstageAction::OpenMembers);
                                         close = true;
@@ -772,13 +803,18 @@ pub(crate) fn show_backstage(
                                     )
                                     .clicked()
                                     {
-                                        actions.push(BackstageAction::LeaveSession);
+                                        actions.push(if share.hosting {
+                                            BackstageAction::ConfirmStop
+                                        } else {
+                                            BackstageAction::LeaveSession
+                                        });
+                                        close = true;
                                     }
                                 });
                             } else {
                                 ui.horizontal(|ui| {
-                                    if ui_kit::primary_button(ui, pick("共享当前文件", "Share This Workbook")).clicked() {
-                                        actions.push(BackstageAction::StartHost);
+                                    if ui_kit::primary_button(ui, pick("共享当前文件…", "Share This Workbook…")).clicked() {
+                                        actions.push(BackstageAction::OpenMembers);
                                         close = true;
                                     }
                                     if ui_kit::secondary_button(
@@ -873,13 +909,13 @@ pub(crate) enum OptionsAction {
 pub(crate) fn save_recovery_options_note(autorecover_enabled: bool) -> &'static str {
     if autorecover_enabled {
         pick(
-            "「自动保存」与「自动恢复草稿」相互独立：开启自动保存会在后台写回已保存的原文件；关闭自动保存时不会自动写回，关闭有修改的工作簿会先弹窗询问（不会静默写入）。开启恢复草稿后才会在独立恢复区定时保留异常退出草稿。",
-            "AutoSave and AutoRecover are independent: AutoSave writes changes back to saved workbooks in the background; when AutoSave is off, changes are not written silently and closing a modified workbook prompts for confirmation. AutoRecover drafts are saved in a separate recovery area only while AutoRecover is enabled.",
+            "这里的个人默认设置不改变当前共享会话。共享原件的自动保存在工作簿左上角单独设置。开启后会在后台写回原文件，关闭后不会静默写入，关表时有修改会先询问。自动保存与自动恢复草稿相互独立，异常退出恢复草稿会定期保存在独立恢复区。",
+            "Your personal default does not change active shared sessions. Use the switch at the top left of a shared workbook to change AutoSave for everyone. AutoSave writes to the original in the background. When off, closing a modified workbook prompts for confirmation. AutoSave and AutoRecover are independent. Recovery drafts are saved separately.",
         )
     } else {
         pick(
-            "「自动保存」与「自动恢复草稿」相互独立：开启自动保存会在后台写回已保存的原文件；关闭自动保存时不会自动写回，关闭有修改的工作簿会先弹窗询问（不会静默写入）。当前已关闭自动恢复草稿，不会生成异常退出恢复草稿。",
-            "AutoSave and AutoRecover are independent: AutoSave writes changes back to saved workbooks in the background; when AutoSave is off, changes are not written silently and closing a modified workbook prompts for confirmation. AutoRecover is currently off, so no crash-recovery drafts will be created.",
+            "这里的个人默认设置不改变当前共享会话。共享原件的自动保存在工作簿左上角单独设置。开启后会在后台写回原文件，关闭后不会静默写入，关表时有修改会先询问。自动保存与自动恢复草稿相互独立。当前已关闭自动恢复草稿，不会生成异常退出恢复草稿。",
+            "Your personal default does not change active shared sessions. Use the switch at the top left of a shared workbook to change AutoSave for everyone. AutoSave writes to the original in the background. When off, closing a modified workbook prompts for confirmation. AutoSave and AutoRecover are independent. AutoRecover is off, so no crash-recovery drafts will be created.",
         )
     }
 }
@@ -1536,8 +1572,8 @@ pub(crate) fn show_options_dialog(
                         .checkbox(
                             opts.autosave,
                             pick(
-                                "开启自动保存（后台自动写回已保存的原文件）",
-                                "Enable AutoSave (write changes back to saved workbooks in the background)",
+                                "开启自动保存（个人默认设置）",
+                                "Enable AutoSave by default for my workbooks",
                             ),
                         )
                         .changed()

@@ -3285,7 +3285,7 @@ fn shared_host_autosave_defers_pending_writes_and_detached_guest_never_overwrite
     host.sel_end = (0, 0);
     host.begin_edit(Some("20".into()));
     assert!(host.commit_edit(None));
-    host.app.autosave = true;
+    assert!(host.net.as_ref().unwrap().set_room_autosave(true));
     host.tasks.last_edit = Some(Instant::now() - Duration::from_secs(10));
 
     guest.sel = (0, 1);

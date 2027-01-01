@@ -81,7 +81,7 @@ pub(crate) fn receive_host_save_with_receipts(
         && let Some(biff8) = biff8_receipt.as_ref()
     {
         let (c, _) = host.io_mut();
-        if c.tasks.saving.is_none() && c.wb.biff8_source.is_some() {
+        if !c.tasks.adopting_save_in_flight() && c.wb.biff8_source.is_some() {
             let matches_prev = match biff8.prev_source {
                 Some(prev) => c.wb.biff8_source == Some(prev),
                 None => c.wb.biff8_source != Some(biff8.new_source),
@@ -138,11 +138,10 @@ pub(crate) fn receive_host_save_with_receipts(
     if let Some(ooxml) = ooxml_charts.as_ref()
         && (host.is_delegated_collab_client() || host.io_ref().0.wb.path.is_none())
     {
-        let save_covered = host.is_delegated_collab_client()
-            && !host.io_ref().0.wb.dirty
-            && host.io_ref().0.tasks.saving.is_none();
+        let save_covered = !host.io_ref().0.wb.dirty
+            && !host.io_ref().0.tasks.adopting_save_in_flight();
         let (c, _) = host.io_mut();
-        if c.tasks.saving.is_none() && c.net.as_ref().is_some_and(|n| !n.hosting) {
+        if !c.tasks.adopting_save_in_flight() && c.net.as_ref().is_some_and(|n| !n.hosting) {
             let doc_uid = *c.doc_uid;
             let pre_covered: Vec<(u64, bool)> = c
                 .wb
@@ -212,7 +211,7 @@ fn answer_requested_save(
             }
             return;
         }
-        if !c.wb.dirty || c.tasks.saving.is_some() {
+        if !c.wb.dirty || c.tasks.adopting_save_in_flight() {
             return;
         }
     }
@@ -250,10 +249,12 @@ pub(crate) fn receive_host_save_with_watermark(
     let remote_request = remote_guest && was_waiting;
     let peer_covered = c.doc.collab.required_save_clock().is_some_and(|required| required <= clock);
     let receipt_base_ok = wm_ok
-        && c.tasks.saving.is_none()
+        && !c.tasks.adopting_save_in_flight()
         && c.wb.biff8_row_ops.is_empty()
         && peer_covered;
-    let candidate = (delegated || remote_request)
+    // An invitation without a local file has no second save destination.
+    // A covering receipt from *any* member confirms the same shared original.
+    let candidate = (delegated || remote_guest)
         && receipt_base_ok
         && (c.wb.dirty || was_waiting);
     let timestamp_only = !candidate && (delegated || remote_guest) && receipt_base_ok;
@@ -877,6 +878,7 @@ fn start_rescue_copy_and_join<H: DocIoHost>(
     );
     c.tasks.revision_barrier = revision_barrier;
     c.tasks.save_backup_prefs = Some(crate::document_tasks::SaveBackupPrefs::from_prefs(a.prefs));
+    c.tasks.save_in_room = c.net.is_some();
     if c.net.is_none() && !c.doc.collab.joined_doc {
         c.wb.sync_active_sheet_for_save(*c.sheet_idx);
     }
@@ -913,6 +915,51 @@ fn start_rescue_copy_and_join<H: DocIoHost>(
 
 pub(crate) fn save<H: DocIoHost>(host: &mut H, force_dialog: bool) {
     save_with_certificate(host, force_dialog, None);
+}
+
+/// Save a Copy exports the committed snapshot. It never changes this tab's
+/// identity, clears edits, or sends a receipt for the shared original.
+pub(crate) fn save_standalone_copy<H: DocIoHost>(host: &mut H) {
+    if !host.finish_pending_edit() || check_copy_layout(host).is_err() {
+        return;
+    }
+    let (c, _) = host.io_mut();
+    if c.tasks.saving.is_some() || c.tasks.open_rx.is_some()
+        || c.doc.collab.in_snapshot || c.doc.collab.media.has_pending()
+        || c.doc.collab.media.failed_count() > 0
+    {
+        *c.status = crate::i18n::pick("正在同步或保存，请完成后再保存副本", "Wait for sync or saving to finish before saving a copy.").into();
+        return;
+    }
+    let target = match pick_save_path(c.wb, false) {
+        Ok(Some(target)) => target,
+        Ok(None) => return,
+        Err(e) => { *c.status = e; return; }
+    };
+    if c.wb.lacks_local_open_password() {
+        let dlg = super::dialogs::EncryptDialog::export_copy(*c.doc_uid, target);
+        *host.security_dialogs_mut().2 = Some(dlg);
+    } else {
+        export_snapshot(host, target, None);
+    }
+}
+
+pub(super) fn export_snapshot<H: DocIoHost>(
+    host: &mut H,
+    target: sheetcore::xlsx::SaveTarget,
+    password: Option<String>,
+) {
+    let (c, _) = host.io_mut();
+    if c.tasks.saving.is_some() || c.tasks.open_rx.is_some() {
+        *c.status = "正在保存或加载，请稍后再试".into();
+        return;
+    }
+    c.tasks.exporting_copy = true;
+    save_guest_copy(host, true, target, password);
+    let (c, _) = host.io_mut();
+    if c.tasks.saving.is_none() {
+        c.tasks.exporting_copy = false;
+    }
 }
 
 pub(crate) fn save_with_certificate<H: DocIoHost>(
@@ -953,6 +1000,20 @@ pub(crate) fn save_committed<H: DocIoHost>(
     }
     let shared_requires_host = host.shared_source_requires_host();
     if !force_dialog && certificate.is_none() {
+        // An in-flight Save As owns the next Ctrl+S. It will retry against
+        // the adopted file, or be discarded if switching destinations fails.
+        // A standalone export never switches destinations.
+        let (c, _) = host.io_mut();
+        if !c.tasks.exporting_copy && c.tasks.saving.as_ref()
+            .is_some_and(|pending| pending.changes_path(c.wb.path.as_deref()))
+        {
+            if c.wb.document_signature_source.is_some() {
+                *c.status = "正在保存签名工作簿，新改动可在完成后再次签署".into();
+            } else {
+                c.tasks.manual_save_queued |= c.wb.dirty;
+            }
+            return;
+        }
         let (c, _) = host.io_ref();
         let delegated = host.is_delegated_collab_client();
         // Joining by invite normally opens a new tab without a local path.
@@ -1256,6 +1317,7 @@ pub(crate) fn start_committed_save<H: DocIoHost>(
     if c.net.is_none() && !c.doc.collab.joined_doc {
         c.wb.sync_active_sheet_for_save(*c.sheet_idx);
     }
+    c.tasks.save_in_room = c.net.is_some();
     let started = start_document_save_to(
         c.wb,
         c.tasks,
@@ -1342,6 +1404,11 @@ fn save_after_media<H: DocIoHost>(
     if check_copy_layout(host).is_err() { return }
     let active_tab = host.io_ref().0.workspace.active_tab;
     let mut other_paths = other_document_paths(host, active_tab);
+    let (c, _) = host.io_ref();
+    if c.tasks.exporting_copy {
+        other_paths.extend(c.wb.path.clone());
+        other_paths.extend(c.doc.collab.shared_client_source.as_ref().map(|(_, p)| p.clone()));
+    }
     if let Some(copy) = &mut picture_copy {
         let (c, _) = host.io_mut();
         if !force_dialog || chosen.is_none() || c.net.is_some()
@@ -1486,6 +1553,7 @@ fn save_after_media<H: DocIoHost>(
     // From here until the receipt this exception belongs only to this document's
     // one in-flight save. A refused dispatch must not affect the next Ctrl+S.
     c.tasks.picture_copy = picture_copy;
+    c.tasks.save_in_room = c.net.is_some();
     let started = start_document_save_to(
         c.wb,
         c.tasks,
@@ -1498,7 +1566,7 @@ fn save_after_media<H: DocIoHost>(
         chosen,
         None,
     );
-    if started.is_ok() {
+    if started.is_ok() && !c.tasks.exporting_copy {
         c.tasks.manual_save_queued = false;
         c.tasks.save_after_recalc = false;
     } else {
@@ -2347,7 +2415,7 @@ pub(crate) fn poll_save<H: DocIoHost>(host: &mut H) {
         let _ = host.flush_pending_dep_updates();
     }
     let mut close_failure: Option<(u64, String)> = None;
-    let mut leave_source: Option<PathBuf> = None;
+    let mut leave_source: Option<Option<PathBuf>> = None;
     let mut active_applied = false;
     let mut active_partial_adopted = false;
     let mut active_cancel_stale_bg = false;
@@ -2381,11 +2449,10 @@ pub(crate) fn poll_save<H: DocIoHost>(host: &mut H) {
             .map(|(_, clock, cursor)| (*clock, *cursor));
         let new_path =
             c.tasks.saving.as_ref().is_some_and(|s| s.changes_path(c.wb.path.as_deref()));
-        let previous_host_path = if new_path && c.net.as_ref().is_some_and(|n| n.hosting) {
-            c.wb.path.clone()
-        } else {
-            None
-        };
+        // A host naming an untitled room for the first time keeps sharing.
+        // Save As to a different file detaches either role only on success.
+        let previous_room = (new_path && c.net.as_ref().is_some_and(|n| !n.hosting || c.wb.path.is_some()))
+            .then(|| c.wb.path.clone());
         let used_dirty_graph = c.tasks.saving.as_ref().is_some_and(|s| s.used_dirty_graph);
         if c.tasks.saving.is_some()
             && c.wb.dirty
@@ -2403,7 +2470,11 @@ pub(crate) fn poll_save<H: DocIoHost>(host: &mut H) {
             .and_then(|_| c.wb.shared_disk_digest_for_current_path());
         let picture_copy = check_picture_copy(c.tasks, c.doc, *c.doc_uid, *c.doc_gen);
         c.tasks.save_in_room = c.net.is_some();
+        let exporting = c.tasks.exporting_copy;
         let poll_res = c.tasks.poll_save(c.wb);
+        if exporting && c.tasks.saving.is_none() && poll_res.is_none() {
+            *c.status = crate::i18n::pick("副本已保存，当前工作簿保持不变", "Copy saved. The current workbook is unchanged.").into();
+        }
         if matches!(&poll_res, Some(Ok(_)))
             && let Some(deps) = c.tasks.save_poll_deps.take()
         {
@@ -2479,7 +2550,7 @@ pub(crate) fn poll_save<H: DocIoHost>(host: &mut H) {
                     if new_path {
                         // A room hosts a particular file. Future saves of this
                         // copy must never acknowledge a write to the old path.
-                        leave_source = previous_host_path;
+                        leave_source = previous_room;
                         c.doc.collab.delegated_save_pending = None;
                         c.tasks.queued_save_requesters.clear();
                         clear_collab_join_notices = true;
@@ -2743,12 +2814,8 @@ pub(crate) fn poll_save<H: DocIoHost>(host: &mut H) {
                 .saving
                 .as_ref()
                 .is_some_and(|s| s.changes_path(doc.core.wb.path.as_deref()));
-            let previous_host_path = if new_path && doc.core.net.as_ref().is_some_and(|n| n.hosting)
-            {
-                doc.core.wb.path.clone()
-            } else {
-                None
-            };
+            let previous_room = (new_path && doc.core.net.as_ref().is_some_and(|n| !n.hosting || doc.core.wb.path.is_some()))
+                .then(|| doc.core.wb.path.clone());
             let used_dirty_graph = doc
                 .core
                 .tasks
@@ -2773,6 +2840,7 @@ pub(crate) fn poll_save<H: DocIoHost>(host: &mut H) {
                 &mut doc.core.tasks, &doc.state, doc.core.doc_uid, doc.core.doc_gen,
             );
             doc.core.tasks.save_in_room = doc.core.net.is_some();
+            let exporting = doc.core.tasks.exporting_copy;
             if let Some(result) = doc.core.tasks.poll_save(&mut doc.core.wb) {
                 if result.is_ok() && let Some(deps) = doc.core.tasks.save_poll_deps.take() {
                     crate::recalc_sched::replace_deps(&mut doc.state.calc.deps, deps);
@@ -2825,8 +2893,13 @@ pub(crate) fn poll_save<H: DocIoHost>(host: &mut H) {
                             saved_positions.push(pos);
                         }
                         if new_path {
-                            if let Some(source) = previous_host_path.as_deref() {
-                                H::stop_parked_doc_session_at(doc, Some(source));
+                            if let Some(source) = previous_room {
+                                H::stop_parked_doc_session_at(doc, source.as_deref());
+                                doc.core.tasks.shared_autosave = None;
+                                doc.state.collab.shared_client_source = None;
+                                doc.state.collab.room_password.clear();
+                                doc.core.tasks.autosave_after_detach = None;
+                                doc.core.wb.host_has_open_password = false;
                             }
                             doc.state.collab.delegated_save_pending = None;
                             doc.core.tasks.queued_save_requesters.clear();
@@ -3070,6 +3143,8 @@ pub(crate) fn poll_save<H: DocIoHost>(host: &mut H) {
                         }
                     }
                 }
+            } else if exporting && doc.core.tasks.saving.is_none() {
+                *c.status = crate::i18n::pick("副本已保存，当前工作簿保持不变", "Copy saved. The current workbook is unchanged.").into();
             } else if picture_copy && doc.core.tasks.saving.is_none() {
                 *c.status = SEPARATE_COPY.into();
             }
@@ -3098,8 +3173,14 @@ pub(crate) fn poll_save<H: DocIoHost>(host: &mut H) {
     if let Some(prev_gen) = active_recalc_prev_gen {
         host.ai_recalculated(prev_gen);
     }
-    if let Some(source) = leave_source.as_deref() {
-        host.leave_session_at(Some(source));
+    if let Some(source) = leave_source {
+        host.leave_session_at(source.as_deref());
+        let (c, _) = host.io_mut();
+        c.doc.collab.shared_client_source = None;
+        c.doc.collab.room_password.clear();
+        c.tasks.autosave_after_detach = None;
+        c.wb.host_has_open_password = false;
+        *c.status = crate::i18n::pick("已另存为独立文件，后续编辑不会同步到原工作簿", "Saved as a separate file. Further edits will not sync to the original.").into();
     }
     if let Some(addr) = prefill_join_addr {
         host.set_join_addr_if_empty(addr);
@@ -3526,7 +3607,7 @@ pub(crate) fn tick_autosave<H: DocIoHost>(host: &mut H, ctx: Option<&egui::Conte
                                 false
                             } else {
                                 c.tasks.manual_save_queued
-                                    || c.tasks.shared_autosave.unwrap_or(a.autosave)
+                                    || n.room_autosave().or(c.tasks.shared_autosave).unwrap_or(a.autosave)
                             }
                         }
                         Some(_) => enabled && c.wb.dirty && guest_copy_ok,
@@ -3572,12 +3653,12 @@ pub(crate) fn tick_autosave<H: DocIoHost>(host: &mut H, ctx: Option<&egui::Conte
                                 false
                             } else {
                                 doc.core.tasks.manual_save_queued
-                                    || doc.core.tasks.shared_autosave.unwrap_or(a.autosave)
+                                    || n.room_autosave().or(doc.core.tasks.shared_autosave).unwrap_or(a.autosave)
                             }
                         }
-                        // A parked guest may finish its own requested save of a local copy.
-                        // A shared original still belongs to the host, including on reconnect.
-                        Some(_) => doc.core.tasks.manual_save_queued
+                    // A distinct local file keeps its own AutoSave policy after switching tabs.
+                    Some(_) => (doc.core.tasks.manual_save_queued || a.autosave)
+                        && doc.core.wb.path.is_some()
                             && doc.state.collab.joined_doc
                             && !doc.state.collab.in_snapshot
                             && !doc.state.collab.room_lost
@@ -3809,6 +3890,11 @@ pub(crate) fn tick_autosave<H: DocIoHost>(host: &mut H, ctx: Option<&egui::Conte
         };
         if a.audit_keypair.is_none() && kp_cache.is_some() {
             *a.audit_keypair = kp_cache;
+        }
+        if !tasks.manual_save_queued
+            && net.is_some_and(|n| n.hosting && n.room_autosave() == Some(false))
+        {
+            continue;
         }
         tasks.revision_barrier = revision_barrier;
         tasks.save_backup_prefs = Some(crate::document_tasks::SaveBackupPrefs::from_prefs(a.prefs));
@@ -4268,7 +4354,10 @@ pub(crate) fn save_all_open_tabs<H: DocIoHost>(host: &mut H) {
             let fatal_load_block = load_diag.is_some_and(|d| {
                 d.has_fatal() && !sheetcore::xlsx::can_save_compat_diagnostics(wb, d)
             });
-            let can_auto_inplace = wb.path.as_deref().is_some_and(|p| {
+            // Use the same Save command for online shared originals, including
+            // invitation tabs that have no local path and tabs saved before restart.
+            let shared = crate::collab_session::saves_room_original(uid, wb.path.as_ref(), net, collab);
+            let can_auto_inplace = (shared || (wb.path.as_deref().is_some_and(|p| {
                 sheetcore::xlsx::can_save_document_to(wb, p)
             }) && !fatal_load_block
                 && !wb
@@ -4276,15 +4365,6 @@ pub(crate) fn save_all_open_tabs<H: DocIoHost>(host: &mut H) {
                     .as_ref()
                     .is_some_and(|f| f.requires_password())
                 && wb.document_signature_source.is_none()
-                && !tasks.has_unfinished_edit()
-                && !parked_pivot
-                && !(is_active && host.pivot_bg_running())
-                && !crate::collab_session::is_doc_delegated_collab_client(
-                    uid,
-                    wb.path.as_ref(),
-                    net,
-                    collab,
-                )
                 && !crate::collab_session::doc_shared_source_requires_host(
                     uid,
                     wb.path.as_ref(),
@@ -4293,10 +4373,17 @@ pub(crate) fn save_all_open_tabs<H: DocIoHost>(host: &mut H) {
                     collab,
                 )
                 && !doc_awaiting_collab_discovery(wb.path.as_ref(), net, collab)
-                && !(is_active && host.is_delegated_collab_client())
-                && !(is_active && host.shared_source_requires_host())
+                && !(is_active && host.shared_source_requires_host())))
+                && !tasks.has_unfinished_edit()
+                && !parked_pivot
+                && !(is_active && host.pivot_bg_running())
                 && !host.tab_has_queued_edits(idx);
-            if tasks.saving.is_some() {
+            // An independent export must not swallow the original-file half
+            // of Save All. The normal Save path can send it immediately.
+            let parallel_shared_save = crate::collab_session::is_live_collab_guest_session(net, collab)
+                && (tasks.exporting_copy || tasks.saving.as_ref()
+                    .is_some_and(|pending| !pending.changes_path(wb.path.as_deref())));
+            if tasks.saving.is_some() && !parallel_shared_save {
                 if can_auto_inplace {
                     queued_uids.push(uid);
                 } else {
@@ -4360,6 +4447,8 @@ pub(crate) fn save_all_open_tabs<H: DocIoHost>(host: &mut H) {
     }
 
     let mut started = queued_uids.len();
+    let mut first_failure = None;
+    let expected = started + auto_uids.len();
     for uid in auto_uids {
         let Some(idx) = tabs::find_tab_by_uid(host, uid) else {
             continue;
@@ -4368,6 +4457,7 @@ pub(crate) fn save_all_open_tabs<H: DocIoHost>(host: &mut H) {
             tabs::switch_tab(host, idx);
         }
         if host.io_ref().0.doc_uid != uid {
+            first_failure.get_or_insert_with(|| host.io_mut().0.status.clone());
             continue;
         }
         save_committed(host, false, None);
@@ -4375,9 +4465,12 @@ pub(crate) fn save_all_open_tabs<H: DocIoHost>(host: &mut H) {
         if c.tasks.saving.is_some()
             || c.tasks.save_after_recalc
             || c.tasks.manual_save_queued
+            || c.doc.collab.delegated_save_pending.is_some_and(|(owner, _)| owner == uid)
             || !c.wb.dirty
         {
             started += 1;
+        } else {
+            first_failure.get_or_insert_with(|| host.io_mut().0.status.clone());
         }
     }
 
@@ -4388,7 +4481,11 @@ pub(crate) fn save_all_open_tabs<H: DocIoHost>(host: &mut H) {
     }
     host.io_mut().0.workspace.show_start = orig_show_start;
 
-    let remaining_manual = manual_uids.len() + busy_manual;
+    let remaining_manual = manual_uids.len() + busy_manual + (expected - started);
+    if started == 0 && let Some(detail) = first_failure {
+        *host.io_mut().0.status = detail;
+        return;
+    }
     *host.io_mut().0.status = if started == 0 {
         crate::i18n::pick(
             "正在完成上一次保存，新改动请在完成后再保存",
@@ -4463,7 +4560,11 @@ pub(crate) fn save_closing_document<H: DocIoHost>(
         stop_closing(host, uid);
         return;
     }
-    let active_delegated = host.is_delegated_collab_client();
+    let (active, _) = host.io_ref();
+    let active_delegated = host.is_delegated_collab_client()
+        || crate::collab_session::saves_room_original(
+            active.doc_uid, active.wb.path.as_ref(), active.net.as_ref(), &active.doc.collab,
+        );
     if idx == active_tab
         && active_delegated
         && !host.io_ref().0.doc.collab.outbox.is_empty()
@@ -4478,6 +4579,7 @@ pub(crate) fn save_closing_document<H: DocIoHost>(
         Return,
         ForceClose,
         Pause(u64, Option<String>),
+        SaveShared(u64),
         ResignActive(u64),
         Proceed { uid: u64, original: Option<PathBuf> },
     }
@@ -4520,7 +4622,7 @@ pub(crate) fn save_closing_document<H: DocIoHost>(
                 doc.core.doc_uid,
                 doc.core.wb.path.clone(),
                 doc.core.wb.document_signature_source.is_some(),
-                crate::collab_session::is_doc_delegated_collab_client(
+                crate::collab_session::saves_room_original(
                     doc.core.doc_uid,
                     doc.core.wb.path.as_ref(),
                     doc.core.net.as_ref(),
@@ -4578,7 +4680,7 @@ pub(crate) fn save_closing_document<H: DocIoHost>(
             }
             .filter(|&(owner, _)| owner == uid)
             .map(|(_, started)| started);
-            if !can_save_orig {
+            if !can_save_orig && !delegated {
                 PreAction::Pause(uid, None)
             } else if let Some(started) = delegated_started {
                 if started.elapsed() >= std::time::Duration::from_secs(8) {
@@ -4588,7 +4690,7 @@ pub(crate) fn save_closing_document<H: DocIoHost>(
                     }
                     PreAction::Pause(
                         uid,
-                        Some("协作主持人尚未确认保存。请重试或另存副本。".into()),
+                        Some("尚未收到共享原件的保存确认。请重试或另存副本。".into()),
                     )
                 } else {
                     PreAction::Return
@@ -4597,45 +4699,10 @@ pub(crate) fn save_closing_document<H: DocIoHost>(
                 if !covers {
                     PreAction::Pause(
                         uid,
-                        Some("本地改动超出了主持人可确认的单元格内容，请另存副本。".into()),
+                        Some("仍有未同步的本地改动，请稍后重试或另存副本。".into()),
                     )
                 } else {
-                    let requested = match &mut c.workspace.tabs[idx] {
-                        TabSlot::Active => {
-                            if let Some(net) = &*c.net {
-                                let sent = c.doc.collab.request_host_save(uid, net);
-                                if sent {
-                                    c.tasks.autosave_after_detach = Some(false);
-                                }
-                                sent
-                            } else {
-                                false
-                            }
-                        }
-                        TabSlot::Parked(doc) => {
-                            if let Some(net) = doc.core.net.as_ref() {
-                                let sent = doc.state.collab.request_host_save(uid, net);
-                                if sent {
-                                    doc.core.tasks.autosave_after_detach = Some(false);
-                                }
-                                sent
-                            } else {
-                                false
-                            }
-                        }
-                    };
-                    if requested {
-                        PreAction::Return
-                    } else if requires_host {
-                        PreAction::Pause(
-                            uid,
-                            Some("请重新连接协作主持人后保存，或另存为副本。".into()),
-                        )
-                    } else if signed {
-                        PreAction::ResignActive(uid)
-                    } else {
-                        PreAction::Proceed { uid, original }
-                    }
+                    PreAction::SaveShared(uid)
                 }
             } else if requires_host {
                 PreAction::Pause(
@@ -4667,6 +4734,23 @@ pub(crate) fn save_closing_document<H: DocIoHost>(
             return;
         }
         PreAction::Return => return,
+        PreAction::SaveShared(uid) => {
+            let sent = if idx == active_tab {
+                request_host_save(host)
+            } else {
+                host.save_parked_room_original(idx)
+            };
+            if sent {
+                let (c, _) = host.io_mut();
+                match &mut c.workspace.tabs[idx] {
+                    TabSlot::Active => c.tasks.autosave_after_detach = Some(false),
+                    TabSlot::Parked(doc) => doc.core.tasks.autosave_after_detach = Some(false),
+                }
+            } else {
+                pause_close(host, uid, Some("共享原件未保存。请检查协作连接后重试，或另存为副本。".into()));
+            }
+            return;
+        }
         PreAction::ForceClose => {
             tabs::force_close_tab(host, idx);
             return;
@@ -4817,6 +4901,7 @@ pub(crate) fn save_closing_document<H: DocIoHost>(
                     c.wb.sync_active_sheet_for_save(*c.sheet_idx);
                 }
                 c.tasks.revision_barrier = revision_barrier;
+                c.tasks.save_in_room = c.net.is_some();
                 c.tasks.save_backup_prefs =
                     Some(crate::document_tasks::SaveBackupPrefs::from_prefs(a.prefs));
                 start_document_save(
@@ -4852,6 +4937,7 @@ pub(crate) fn save_closing_document<H: DocIoHost>(
                 }
                 let parked_deps = fresh_parked_deps(doc);
                 doc.core.tasks.revision_barrier = revision_barrier;
+                doc.core.tasks.save_in_room = doc.core.net.is_some();
                 doc.core.tasks.save_backup_prefs =
                     Some(crate::document_tasks::SaveBackupPrefs::from_prefs(a.prefs));
                 start_document_save(

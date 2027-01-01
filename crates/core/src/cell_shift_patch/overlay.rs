@@ -2376,7 +2376,7 @@ impl CellShiftOverlay {
     }
 
     pub fn allows_external_pivot_intro(&self, wb: &Workbook) -> bool {
-        if self.external_pivot_parts.is_empty() && wb.external_pivots.is_empty() {
+        if self.external_pivot_parts.is_empty() && wb.source_external_pivots().next().is_none() {
             return true;
         }
         if self.ooxml_source.is_none()
@@ -2387,7 +2387,7 @@ impl CellShiftOverlay {
         // Match both ways. Unmatched local objects may disappear only through
         // an explicit removal from this same package, never by mere omission.
         let mut local = std::collections::BTreeMap::new();
-        for pivot in &wb.external_pivots {
+        for pivot in wb.source_external_pivots() {
             let Some(sh) = wb.sheets.iter().find(|s| s.identity == pivot.sheet_id) else {
                 return false;
             };
@@ -3218,7 +3218,7 @@ impl CellShiftOverlay {
                 .filter(|p| valid_workbook_protection(p))
                 .cloned(),
             incomplete_collections: false,
-            external_pivot_parts: wb.external_pivots.iter().filter_map(|p| {
+            external_pivot_parts: wb.source_external_pivots().filter_map(|p| {
                 let si = wb.sheets.iter().position(|sh| sh.identity == p.sheet_id)?;
                 Some((si, p.part.clone(), p.rect))
             }).collect(),
@@ -3244,7 +3244,7 @@ impl CellShiftOverlay {
             overlay.capture_participant(participant, wb, &mut ids);
         }
         overlay.incomplete_collections = wb.file_sharing.is_some() != overlay.file_sharing.is_some()
-            || overlay.external_pivot_parts.len() != wb.external_pivots.len()
+            || overlay.external_pivot_parts.len() != wb.source_external_pivots().count()
             || overlay.sheets.iter().zip(&wb.sheets).any(|(wire, live)| {
                 wire.notes.len() != live.notes.len()
                     || wire.threads.len() != live.threads.len()
@@ -4577,10 +4577,24 @@ impl CellShiftOverlay {
                     if !models.is_empty() || !wb.pivots.is_empty() {
                         wb.pivots = models.iter().map(|m| m.to_model(wb)).collect();
                     }
-                    if !self.pivots_removed_parts.is_empty() && !wb.external_pivots.is_empty() {
-                        let len = wb.external_pivots.len();
-                        wb.external_pivots.retain(|p| !self.pivots_removed_parts.contains(&p.part));
-                        changed |= wb.external_pivots.len() != len;
+                    // Keep definitions from a matching source package, including for a member
+                    // joining between deletion and undo. Only the author owns a history step.
+                    for i in (0..wb.external_pivots.len()).rev() {
+                        if self.pivots_removed_parts.contains(&wb.external_pivots[i].part) {
+                            let p = wb.external_pivots.remove(i);
+                            wb.retired_external_pivots.push((p,None));
+                            changed = true;
+                        }
+                    }
+                    for i in (0..wb.retired_external_pivots.len()).rev() {
+                        let p = &wb.retired_external_pivots[i].0;
+                        if !self.pivots_removed_parts.contains(&p.part)
+                            && self.external_pivot_parts.iter().any(|(_,part,rect)| *part == p.part && *rect == p.rect)
+                        {
+                            let (p,_) = wb.retired_external_pivots.remove(i);
+                            wb.external_pivots.push(p);
+                            changed = true;
+                        }
                     }
                     if wb.pivots_removed_parts != self.pivots_removed_parts {
                         wb.pivots_removed_parts

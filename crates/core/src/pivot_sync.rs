@@ -1343,9 +1343,55 @@ pub struct PivotRecomputeTarget {
     pub old_rect: Option<Rect>,
 }
 
+/// The source definition stays on each machine. Only members with the same
+/// source package can join a session containing external reports.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ExternalReportChange {
+    pub sheet: usize,
+    pub part: String,
+    pub rect: Rect,
+    pub merges: Vec<MergeRect>,
+    /// CellDelta uses 0 for both inheritance and the explicit default.
+    /// Keep the indices of the latter so undo can rebuild the exact palette.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    explicit_zero: Vec<usize>,
+    pub restore: bool,
+    pub source: [u8; 32],
+}
+
+pub const EXTERNAL_DELETE: &str = "删除外部数据透视表";
+
+impl ExternalReportChange {
+    pub(crate) fn history_digest(&self) -> [u8;32] {
+        let mut digest = Sha256::new();
+        digest.update(self.source);
+        digest.update(self.sheet.to_le_bytes());
+        for &(a,b,c,d) in std::iter::once(&self.rect).chain(&self.merges) {
+            for value in [a,b,c,d] { digest.update(value.to_le_bytes()); }
+        }
+        digest.finalize().into()
+    }
+
+    fn apply(&self, wb: &mut Workbook) {
+        if self.restore {
+            let pos = wb.retired_external_pivots.iter().position(|(p, _)| p.part == self.part).unwrap();
+            let (p, _) = wb.retired_external_pivots.remove(pos);
+            wb.restore_external_pivot(self.sheet, p, self.merges.clone());
+        } else {
+            let pos = wb.external_pivots.iter().position(|p| p.part == self.part).unwrap();
+            let p = wb.external_pivots.remove(pos);
+            let (a, b, c, d) = self.rect;
+            wb.sheet_mut(self.sheet).unmerge_range(a, b, c, d);
+            wb.retired_external_pivots.push((p, Some(self.clone())));
+        }
+    }
+}
+
 /// Authoritative collaborative pivot operation patch.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct PivotSyncPatch {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub external: Option<ExternalReportChange>,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub label: String,
     /// Sheet indices removed by this operation (stored strictly ascending, applied descending).
@@ -1518,6 +1564,191 @@ impl PivotUndoEdit {
 }
 
 impl PivotSyncPatch {
+    pub fn external_delete_edit(wb: &Workbook, sheet: usize, part: &str) -> Result<PivotUndoEdit, &'static str> {
+        let sh = wb.sheets.get(sheet).ok_or("找不到原工作表")?;
+        let p = wb.external_pivots.iter().find(|p| p.sheet_id == sh.identity && p.part == part)
+            .ok_or("找不到原外部透视表")?;
+        if !valid_rect(&p.rect) || rect_cell_area(&p.rect) > MAX_PIVOT_RECOMPUTE_RECT_CELLS {
+            return Err("外部透视表范围超出安全撤销上限");
+        }
+        let (a, b, c, d) = p.rect;
+        let intersects = |m: Rect| m.0 <= c && m.2 >= a && m.1 <= d && m.3 >= b;
+        if sh.arrays.iter().any(|(_,r)| intersects(*r))
+            || wb.pivots.iter().any(|v| v.target_sheet == sheet && intersects(v.rect))
+            || wb.external_pivots.iter().any(|v| v.sheet_id == sh.identity && v.part != part && intersects(v.rect))
+        {
+            return Err("外部透视表区域与其他透视表或数组公式重叠，已保留原表");
+        }
+        let mut deltas = Vec::new();
+        for row in a..=c {
+            for col in b..=d {
+                let before_style = sh.explicit_style_of(row, col);
+                let state = sh.input_state(row, col);
+                if state.is_spill_tail() || sh.rich_vm.contains_key(&CellRef::new(row,col)) || sh.rich.contains_key(&(row,col)) {
+                    return Err("外部透视表区域包含溢出或富文本内容，已保留原表");
+                }
+                let before = state.input.map(|v| v.into_owned()).unwrap_or_default();
+                if before.is_blank() && before_style.is_none() { continue; }
+                if deltas.len() >= MAX_PIVOT_SYNC_CELLS {
+                    return Err("外部透视表内容超出安全撤销上限");
+                }
+                deltas.push(crate::undo::CellDelta {
+                    sheet, row, col, before, before_style: before_style.unwrap_or(0), after: Cell::default(), after_style: 0,
+                    dynamic: state.declared_dynamic.then_some((true, false)),
+                });
+            }
+        }
+        let mut removed_after = wb.pivots_removed_parts.clone();
+        removed_after.push(part.to_owned());
+        Ok(PivotUndoEdit {
+            target_sheet: sheet, deltas, removed_before: wb.pivots_removed_parts.clone(), removed_after,
+            relocation: None, inserted_sheets: vec![], linked_charts: vec![], col_widths: vec![],
+            // External history owns just its package part. Existing native reports
+            // must not be replayed or snapshotted as part of this operation.
+            pivots_before: Vec::new(), pivots_after: Vec::new(),
+        })
+    }
+
+    fn external_source(&self) -> Result<[u8;32], &'static str> {
+        let bytes = serde_json::to_vec(&(&self.cells, &self.style_palette, &self.dynamic_cells))
+            .map_err(|_| "无法核对外部透视表原始内容")?;
+        Ok(Sha256::digest(bytes).into())
+    }
+
+    pub fn external_patch(wb: &Workbook, edit: &PivotUndoEdit, restore: bool) -> Result<Self, &'static str> {
+        let sheet = edit.target_sheet;
+        let part = edit.removed_after.iter().find(|p| !edit.removed_before.contains(p))
+            .ok_or("缺少原外部透视表定义")?;
+        let sh = wb.sheets.get(sheet).ok_or("找不到原工作表")?;
+        let previous = if restore {
+            if !wb.pivots_removed_parts.contains(part) {
+                return Err("删除已保存，无法从当前共享原件恢复外部透视表，请使用删除前的版本");
+            }
+            Some(wb.retired_external_pivots.iter().find(|(p, _)| p.part == *part)
+                .and_then(|(_, change)| change.as_ref()).ok_or("外部透视表原始定义已失效，无法撤销")?)
+        } else {
+            None
+        };
+        let mut explicit_zero = Vec::new();
+        let mut palette = PaletteBuilder::new(wb);
+        let mut inverse = Self {
+            label: EXTERNAL_DELETE.to_owned(),
+            pivots_removed_parts: wb.pivots_removed_parts.clone(),
+            ..Default::default()
+        };
+        for (index, d) in edit.deltas.iter().enumerate() {
+            if d.dynamic.is_some_and(|(before,_)| before) {
+                inverse.dynamic_cells.push((index, false, true));
+            }
+            let explicit = if d.before_style != 0 {
+                true
+            } else if let Some(record) = previous {
+                record.explicit_zero.binary_search(&index).is_ok()
+            } else if sh.explicit_style_of(d.row, d.col) == Some(0) {
+                explicit_zero.push(index);
+                true
+            } else {
+                false
+            };
+            inverse.cells.push(PivotCellPatch {
+                sheet, row: d.row, col: d.col, value: shift_value_from_cell(&d.before),
+                style_idx: explicit.then(|| palette.intern(d.before_style)),
+            });
+        }
+        inverse.style_palette = palette.palette;
+        let source = inverse.external_source()?;
+        if !inverse.fits_wire_limit() {
+            return Err("外部透视表内容超出安全撤销上限");
+        }
+        let mut patch = inverse;
+        let mut change = if let Some(previous) = previous {
+            patch.pivots_removed_parts.retain(|p| p != part);
+            previous.clone()
+        } else {
+            patch.style_palette.clear();
+            for c in &mut patch.cells {
+                c.style_idx = None;
+                c.value = shift_value_from_cell(&Cell::default());
+            }
+            for (_, before, after) in &mut patch.dynamic_cells {
+                std::mem::swap(before, after);
+            }
+            patch.pivots_removed_parts.push(part.clone());
+            let rect = wb.external_pivots.iter().find(|p| p.part == *part).ok_or("外部透视表已移除")?.rect;
+            let mut merges: Vec<_> = sh.merges.iter().copied().filter(|m| {
+                m.0 <= rect.2 && m.2 >= rect.0 && m.1 <= rect.3 && m.3 >= rect.1
+            }).collect();
+            merges.sort_unstable();
+            ExternalReportChange { sheet, part: part.clone(), rect, merges, explicit_zero, restore, source }
+        };
+        if change.sheet != sheet || change.source != source {
+            return Err("原表内容已变化，无法安全撤销");
+        }
+        change.restore = restore;
+        patch.base_pivots_digest = Some(pivots_digest(wb));
+        patch.external = Some(change);
+        if !patch.wire_valid() || !patch.fits_wire_limit() {
+            return Err("外部透视表包含跨区域合并或超过同步上限，已保留原表");
+        }
+        Ok(patch)
+    }
+
+    pub fn check_external_report(&self, wb: &Workbook) -> Result<(), &'static str> {
+        self.check_external_against(wb, false)
+    }
+
+    fn check_external_against(&self, wb: &Workbook, committed: bool) -> Result<(), &'static str> {
+        let Some(e) = &self.external else {
+            if wb.external_pivots.iter().any(|p| self.pivots_removed_parts.contains(&p.part)) {
+                return Err("请升级客户端后再删除外部透视表");
+            }
+            return Ok(());
+        };
+        let changed = "外部透视表或原区域已变化，已保留当前内容";
+        let sh = wb.sheets.get(e.sheet).ok_or(changed)?;
+        // A guest does not adopt the host's OOXML save receipt. A committed
+        // change can therefore retire earlier removals, never introduce a
+        // removal of another report. Requests still require an exact match.
+        let mut removed = wb.pivots_removed_parts.clone();
+        if e.restore {
+            removed.retain(|v| *v != e.part);
+        } else {
+            removed.push(e.part.clone());
+        }
+        if self.pivots_removed_parts != removed
+            && (!committed || self.pivots_removed_parts.iter().any(|p| !removed.contains(p)))
+        {
+            return Err(changed);
+        }
+        if !e.restore {
+            let live = Self::external_delete_edit(wb, e.sheet, &e.part)?;
+            let mut expected = Self::external_patch(wb, &live, false)?;
+            if committed {
+                expected.base_pivots_digest = self.base_pivots_digest;
+                expected.pivots_removed_parts.clone_from(&self.pivots_removed_parts);
+            }
+            if &expected != self { return Err(changed); }
+            return Ok(());
+        }
+        let (p, record) = wb.retired_external_pivots.iter().find(|(p,_)| p.part == e.part)
+            .ok_or("已没有原外部透视表定义，无法撤销")?;
+        let (a,b,c,d) = e.rect;
+        let intersects = |m: &Rect| m.0 <= c && m.2 >= a && m.1 <= d && m.3 >= b;
+        if p.sheet_id != sh.identity || p.rect != e.rect
+            || !wb.pivots_removed_parts.contains(&e.part)
+            || self.external_source()? != e.source
+            || record.as_ref().is_some_and(|r| r.source != e.source || r.merges != e.merges
+                || r.sheet != e.sheet || r.explicit_zero != e.explicit_zero)
+            || sh.arrays.iter().any(|(_, rect)| intersects(rect))
+            || sh.merges.iter().any(intersects)
+            || wb.pivots.iter().any(|v| v.target_sheet == e.sheet && intersects(&v.rect))
+            || wb.external_pivots.iter().any(|v| v.sheet_id == sh.identity && intersects(&v.rect))
+            || (a..=c).any(|r| (b..=d).any(|col|
+                sh.occupied_for_summary(r,col) || sh.rich.contains_key(&(r,col)) || sh.explicit_style_of(r,col).is_some()))
+        { return Err(changed); }
+        Ok(())
+    }
+
     /// The pivot model digest does not cover formulas in other cells.
     pub fn previous_formulas_match(&self, wb: &Workbook) -> bool {
         self.previous_formulas.iter().all(|(i, expected)| {
@@ -1633,6 +1864,7 @@ impl PivotSyncPatch {
             removed_sheets: Vec::new(),
             removed_sheet_digests: Vec::new(),
             refresh_after_replay: false,
+            external: None,
             dynamic_cells: Vec::new(),
             dynamic_insertions: Self::inserted_declarations(
                 wb_after,
@@ -1878,6 +2110,7 @@ impl PivotSyncPatch {
         };
         let mut patch = Self {
             label: short_label(label.into()),
+            external: None,
             removed_sheets,
             removed_sheet_digests,
             refresh_after_replay: false,
@@ -1992,6 +2225,28 @@ impl PivotSyncPatch {
     }
 
     pub fn wire_valid(&self) -> bool {
+        if let Some(e) = &self.external {
+            let r = e.rect;
+            if !valid_rect(&r) || e.part.is_empty() || e.part.len() > MAX_SHORT_TEXT
+                || e.sheet >= MAX_SHEET_INDEX || self.changes_sheets()
+                || !self.recompute_targets.is_empty() || self.relocation.is_some()
+                || !self.pivots.is_empty() || self.pivot_calc_fields.is_some()
+                || !self.previous_formulas.is_empty() || self.refresh_after_replay
+                || self.base_pivots_digest.is_none()
+                || !self.col_widths.is_empty() || !self.linked_charts.is_empty()
+                || self.pivots_removed_parts.contains(&e.part) == e.restore
+                || e.explicit_zero.last().is_some_and(|&i| i >= self.cells.len())
+                || e.explicit_zero.windows(2).any(|w| w[0] >= w[1])
+                || (u64::from(r.2-r.0)+1)*(u64::from(r.3-r.1)+1) > MAX_PIVOT_RECOMPUTE_RECT_CELLS
+                || self.cells.len() > MAX_PIVOT_SYNC_CELLS
+                || self.cells.iter().any(|c| c.sheet != e.sheet
+                    || !(r.0..=r.2).contains(&c.row) || !(r.1..=r.3).contains(&c.col))
+                || e.merges.len() > MAX_PIVOT_LABEL_MERGES
+                || e.merges.iter().any(|m| !valid_rect(m) || m.0 < r.0 || m.1 < r.1 || m.2 > r.2 || m.3 > r.3)
+            {
+                return false;
+            }
+        }
         if self.label.len() > MAX_SHORT_TEXT
             || self.dynamic_cells.len() > self.cells.len()
             || self
@@ -2135,6 +2390,7 @@ impl PivotSyncPatch {
         if !self.wire_valid() {
             return Err("invalid pivot sync patch");
         }
+        self.check_external_against(wb, true)?;
         if !self.previous_formulas_match(wb) {
             return Err("pivot reference formula has changed");
         }
@@ -2208,7 +2464,7 @@ impl PivotSyncPatch {
         };
 
         // 2. Remove old label merges from pivots that are changing or being removed.
-        let old_pivots_for_recalc: Vec<PivotTableModel> = if !result.sheets_changed {
+        let old_pivots_for_recalc: Vec<PivotTableModel> = if !result.sheets_changed && self.external.is_none() {
             wb.pivots.clone()
         } else {
             Vec::new()
@@ -2216,9 +2472,10 @@ impl PivotSyncPatch {
         let old_pivots_snapshot: Vec<(u64, usize, (u32, u32), Vec<MergeRect>)> = wb
             .pivots
             .iter()
+            .filter(|_| self.external.is_none())
             .map(|p| (p.id, p.target_sheet, p.anchor, p.last_meta.label_merges.clone()))
             .collect();
-        for p in &wb.pivots {
+        for p in wb.pivots.iter().filter(|_| self.external.is_none()) {
             if p.last_meta.label_merges.is_empty() {
                 continue;
             }
@@ -2286,7 +2543,7 @@ impl PivotSyncPatch {
                 if sh.explicit_style_of(c.row, c.col) != target_sid {
                     let key = CellRef::new(c.row, c.col);
                     match target_sid {
-                        Some(sid) if sid != 0 => {
+                        Some(sid) if sid != 0 || self.external.is_some() => {
                             sh.styles.insert(key, sid);
                         }
                         _ => {
@@ -2304,6 +2561,12 @@ impl PivotSyncPatch {
             if let Some(sh) = wb.sheets.get_mut(si) {
                 sh.bump_display_style_revision();
             }
+        }
+
+        if let Some(change) = &self.external {
+            change.apply(wb);
+            wb.pivots_removed_parts.clone_from(&self.pivots_removed_parts);
+            return Ok(result);
         }
 
         // 7. Apply column widths.
@@ -2627,6 +2890,48 @@ mod tests {
     use crate::sort_filter::{CmpOp, Filter};
     use crate::undo::{CellDelta, MoveReferences, NoteUndoEdit, PivotChartData, PivotMoveEdit};
     use std::sync::Arc;
+
+    #[test]
+    fn external_report_history_preserves_inherited_and_explicit_zero_styles() {
+        let mut wb = Workbook::new_blank();
+        let part = "xl/pivotTables/pivotTable1.xml";
+        let axis = wb.styles.intern(CellStyle { bold: true, ..Default::default() });
+        let sh = &mut wb.sheets[0];
+        sh.set_col_style(1, axis);
+        for row in [1, 2] {
+            sh.set(row, 1, Cell { value: Value::Number(42.0), formula: None });
+        }
+        sh.set_style(1, 1, 0);
+        sh.set_style(3, 1, 0);
+        let report = crate::pivot_parse::external::ExternalPivot::stub_for_test(
+            sh.identity, "Source".into(), part.into(), (1, 1, 3, 1),
+        );
+        wb.external_pivots.push(report);
+        let edit = PivotSyncPatch::external_delete_edit(&wb, 0, part).unwrap();
+        let wire = |patch: PivotSyncPatch| -> PivotSyncPatch {
+            serde_json::from_slice(&serde_json::to_vec(&patch).unwrap()).unwrap()
+        };
+        for _ in 0..2 {
+            let delete = wire(PivotSyncPatch::external_patch(&wb, &edit, false).unwrap());
+            delete.apply_to_workbook(&mut wb).unwrap();
+            for row in 1..=3 {
+                assert_eq!(wb.sheet(0).explicit_style_of(row, 1), None);
+            }
+            let restore = wire(PivotSyncPatch::external_patch(&wb, &edit, true).unwrap());
+            let mut conflict = wb.clone();
+            conflict.sheet_mut(0).set_style(2, 1, 0);
+            assert!(restore.apply_to_workbook(&mut conflict).is_err());
+            assert_eq!(conflict.sheet(0).explicit_style_of(2, 1), Some(0));
+            assert!(conflict.external_pivots.is_empty());
+            restore.apply_to_workbook(&mut wb).unwrap();
+            assert_eq!(wb.sheet(0).explicit_style_of(1, 1), Some(0));
+            assert_eq!(wb.sheet(0).explicit_style_of(2, 1), None);
+            assert_eq!(wb.sheet(0).explicit_style_of(3, 1), Some(0));
+            assert_eq!(wb.sheet(0).style_of(1, 1), 0);
+            assert_eq!(wb.sheet(0).style_of(2, 1), axis);
+            assert_eq!(wb.sheet(0).value(1, 1), Value::Number(42.0));
+        }
+    }
 
     fn sample_source_workbook() -> Workbook {
         let mut wb = Workbook::new_blank();

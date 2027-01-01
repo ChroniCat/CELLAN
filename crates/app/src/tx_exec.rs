@@ -2873,6 +2873,15 @@ impl SheetApp {
         entry_id
     }
 
+    pub(crate) fn commit_confirmed_external_pivot(&mut self, edit: PivotUndoEdit, anchor: (u32, u32)) -> u64 {
+        let focus = (edit.target_sheet, anchor.0, anchor.1);
+        let mut commit = TxCommit::from_pivot(sheetcore::pivot_sync::EXTERNAL_DELETE, focus, edit)
+            .with_delivery(self.local_tx_delivery_state());
+        commit.effects.recalc = sheetcore::tx::RecalcScope::Full;
+        commit.effects.invalidate_deps = true;
+        self.finalize_local_commit(commit, LocalCommitOptions::local_only()).entry_id
+    }
+
     /// Commit a pre-applied `PivotUndoEdit` as a unified `Entry::Tx(TxDelta::Pivot)`
     /// through [`Self::finalize_local_commit`] (including coordinate-epoch & transient
     /// pivot popup cleanup when `!edit.inserted_sheets.is_empty()`).

@@ -565,10 +565,13 @@ pub(crate) fn run_shared_edits(delegated: bool, autosave: bool) {
     let duration = Duration::from_secs(setting("SECONDS", 0, 0, 86400).into());
     let contexts = [egui::Context::default(), egui::Context::default()];
     // Unset preserves the in-memory reference workload. Explicit 0 and 1 use
-    // identical on-disk books, with autosave enabled only for the host in 1.
+    // identical on-disk books, with room AutoSave enabled in 1.
     let disk_fixture = delegated || std::env::var_os("CELLAN_SHARED_ON").is_some();
     let mut apps = paired_apps(&env, &contexts, rows, disk_fixture, delegated);
     apps[0].app.autosave = autosave;
+    for room in nets(&apps[0]) {
+        assert!(room.set_room_autosave(autosave));
+    }
     let mut samples = [SaveSamples::default(), SaveSamples::default()];
     let mut values = [[1., 2.]; 3];
     let mut timings = Vec::new();

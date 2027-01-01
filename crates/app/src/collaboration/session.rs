@@ -1527,7 +1527,7 @@ impl SheetApp {
                     self.tasks.autosave_after_detach = if net.hosting {
                         (self.doc.collab.peers_list.len() > 1
                             && self.wb.dirty
-                            && self.tasks.shared_autosave.unwrap_or(self.app.autosave))
+                            && net.room_autosave().or(self.tasks.shared_autosave).unwrap_or(self.app.autosave))
                         .then_some(true)
                     } else if self.guest_can_save_local_copy() {
                         None
@@ -2217,6 +2217,13 @@ impl SheetApp {
                 if self.dialogs.collab_chart_app.join_addr.is_empty() && self.net.is_none() {
                     return;
                 }
+                // The probe may have lost a race to a reconnect to the very same
+                // room. Its election guard must be dropped, not used to split it.
+                if matches!(outcome, HostStartPreflightOutcome::ReadyToHost { .. })
+                    && (self.doc.collab.in_snapshot || self.net.as_ref().is_some_and(|n| n.is_live()))
+                {
+                    return;
+                }
                 if self.net.as_ref().is_some_and(|n| {
                     !n.hosting
                         && !self.doc.collab.room_lost
@@ -2707,7 +2714,7 @@ impl SheetApp {
         let workbook_encrypted = self.wb.password_protected();
         let (secret, lock_secret) = if !user_room_pw.is_empty() {
             (user_room_pw, String::new())
-        } else if !allow_auto_join {
+        } else if !allow_auto_join || (is_promotion && self.wb.path.is_none()) {
             match session_lock::new_invite_code() {
                 Ok(code) => {
                     let ls = if self.wb.path.is_some() && !workbook_encrypted {
@@ -2822,6 +2829,8 @@ impl SheetApp {
                 // O(页数) CoW 快照建立只读基准（零百万格逐格建树、零 UI 线程图片 ZIP/Base64 读取）
                 self.wb.calc_manual |= self.doc.calc.manual_calc;
                 peer.seed_workbook(&self.wb);
+                // Seed before accepting the first connection, even on a fast local join.
+                n.update_solo_autosave(self.tasks.shared_autosave.unwrap_or(self.app.autosave));
                 n.enable_cell_shift_authority();
                 n.seed_snapshot(
                     &peer,

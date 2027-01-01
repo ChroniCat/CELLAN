@@ -8,6 +8,7 @@ mod fault_matrix_tests;
 
 #[cfg(test)]
 mod autosave_stress_tests;
+mod room_saves;
 
 use super::*;
 use std::sync::mpsc::{self, Sender};
@@ -2753,6 +2754,7 @@ fn collaborative_edits_save_promptly_to_original_file_with_zero_sidecar_pollutio
     assert!(host_a.wb.dirty && peer_b.wb.dirty);
     host_a.tasks.last_edit = Some(Instant::now() - Duration::from_secs(4));
     host_a.tasks.shared_autosave = Some(false);
+    assert!(host_a.net.as_ref().unwrap().set_room_autosave(false));
     host_a.tick_autosave(None);
     assert!(host_a.tasks.saving.is_none() && host_a.wb.dirty);
     assert_eq!(sheetcore::xlsx::load(&shared_path).unwrap().sheet(0).value(1, 0), Value::Empty);
@@ -2761,6 +2763,7 @@ fn collaborative_edits_save_promptly_to_original_file_with_zero_sidecar_pollutio
     host_a.tick_autosave(None);
     assert!(host_a.tasks.saving.is_none(), "joining peers must respect the host preference");
     host_a.tasks.shared_autosave = Some(true);
+    assert!(host_a.net.as_ref().unwrap().set_room_autosave(true));
     // Use measured-save inputs explicitly. A busy runner may legitimately select the
     // slow-disk policy, whose minimum delay exceeds the four seconds simulated above.
     host_a.tasks.last_save_ms = Some(1_000);
@@ -2853,6 +2856,7 @@ fn collaborative_edits_save_promptly_to_original_file_with_zero_sidecar_pollutio
     env.sc("SC_SAVE_AS", host_copy.to_str().unwrap());
     put(&mut host_a.wb, 444.0);
     host_a.tasks.shared_autosave = Some(false);
+    assert!(host_a.net.as_ref().unwrap().set_room_autosave(false));
     host_a.save(true);
     wait_for_background_saves(&mut host_a);
     assert_ne!(host_a.tasks.autosave_after_detach, Some(false));

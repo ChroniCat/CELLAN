@@ -963,9 +963,25 @@ fn format_foreign_host_identity(user: &str, host: &str, en: bool) -> String {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum AutoSaveUiMode {
     NormalToggle,
-    HostManaged,
+    AwaitingRoom,
     PausedWarning,
     Discovering,
+}
+
+/// Until the first member joins, an automatically hosted document follows
+/// the personal default. Never overwrite a live room when another tab changes it.
+pub(crate) fn sync_autosave_defaults(
+    workspace: &AppWorkspaceState, active: Option<&Net>, tasks: &DocumentTasks, enabled: bool,
+) {
+    for slot in &workspace.tabs {
+        let (net, policy) = match slot {
+            TabSlot::Active => (active, tasks.shared_autosave),
+            TabSlot::Parked(doc) => (doc.core.net.as_ref(), doc.core.tasks.shared_autosave),
+        };
+        if policy.is_none() && let Some(n) = net.filter(|n| n.hosting) {
+            n.update_solo_autosave(enabled);
+        }
+    }
 }
 
 /// 顶栏自动保存开关的悬停说明：严格区分后台自动写回、关闭前弹窗确认（不静默写回）与独立的自动恢复草稿设置。
@@ -982,8 +998,8 @@ pub(crate) fn normal_autosave_toggle_tooltip(
             tr("自动保存已关闭。开启仅影响此共享工作簿。", "AutoSave is off. Turning it on affects only this shared workbook.")
         };
         let policy = tr(
-            "主持人的电脑负责写入共享原件。开启后，连续修改会合并到后台保存，大表会根据保存耗时调整间隔。",
-            "The host's computer writes the shared original to disk. AutoSave groups edits in the background and adjusts the interval for large workbooks based on how long saves take.",
+            "每位成员都能开关，状态同步给所有人。主持人的电脑负责写入共享原件。连续修改会在后台合并保存，大表会根据耗时调整间隔。",
+            "Anyone can switch AutoSave on or off for everyone. The host's computer saves grouped edits to the original in the background and adapts the interval to the save time.",
         );
         let manual = tr(
             "在线成员都可按 Ctrl+S 直接保存共享原件。关闭自动保存后，关表时如有未保存修改会先询问。",
@@ -4484,7 +4500,7 @@ pub(crate) fn update_phase3_top_chrome_and_formula_bar(
                 let en = crate::i18n::is_en();
                 let narrow = full.width() < if en { 1280.0 } else { 1080.0 };
                 let delegated = host.is_delegated_collab_client();
-                let (collab_save_status, shared_host, normal_autosave_on, autorecover_on, has_local_copy) = {
+                let (collab_save_status, shared_room, normal_autosave_on, autorecover_on, has_local_copy) = {
                     let r = host.ctx();
                     let status = crate::collab_session::compute_collab_save_status(
                         r.doc_uid,
@@ -4495,9 +4511,18 @@ pub(crate) fn update_phase3_top_chrome_and_formula_bar(
                         &r.doc.collab,
                     );
                     // Keep a room override local to that workbook even after the last guest leaves.
-                    let sh = r.net.as_ref().is_some_and(|n| n.hosting)
-                        && (r.doc.collab.peers_list.len() > 1 || r.tasks.shared_autosave.is_some());
-                    let on = r.tasks.shared_autosave.unwrap_or(r.app.autosave);
+                    let sh = r.net.as_ref().is_some_and(|n| {
+                        if n.hosting {
+                            n.has_shared_autosave() || r.doc.collab.peers_list.len() > 1 || r.tasks.shared_autosave.is_some()
+                        } else {
+                            n.is_live() && r.doc.collab.joined_doc && !r.doc.collab.in_snapshot
+                                && !r.doc.collab.room_lost && n.supports_room_autosave()
+                        }
+                    });
+                    let on = if sh {
+                        r.net.as_ref().and_then(Net::room_autosave)
+                            .or(r.tasks.shared_autosave).unwrap_or(r.app.autosave)
+                    } else { r.app.autosave };
                     let ar = r.app.prefs.autorecover;
                     (status, sh, on, ar, !delegated && r.wb.path.is_some())
                 };
@@ -4509,7 +4534,7 @@ pub(crate) fn update_phase3_top_chrome_and_formula_bar(
                     String,
                 ) = {
                     use crate::collab_session::CollabSaveStatus;
-                    if delegated
+                    if !shared_room && (delegated
                         || matches!(
                             collab_save_status,
                             CollabSaveStatus::GuestDisconnected { .. }
@@ -4517,13 +4542,13 @@ pub(crate) fn update_phase3_top_chrome_and_formula_bar(
                                 | CollabSaveStatus::GuestSyncedUnsyncedLocal
                                 | CollabSaveStatus::GuestSyncedWaitingHostSave { .. }
                                 | CollabSaveStatus::GuestSyncedHostSaved { .. }
-                        )
+                        ))
                     {
                         (
-                            AutoSaveUiMode::HostManaged,
-                            crate::i18n::pick("主持人管理", "Host Managed"),
+                            AutoSaveUiMode::AwaitingRoom,
+                            crate::i18n::pick("暂不可用", "Unavailable"),
                             ribbon_pal.text_weak,
-                            true,
+                            false,
                             String::new(),
                         )
                     } else {
@@ -4612,7 +4637,7 @@ pub(crate) fn update_phase3_top_chrome_and_formula_bar(
                     as_mode,
                     AutoSaveUiMode::NormalToggle | AutoSaveUiMode::PausedWarning
                 );
-                let is_host_managed = as_mode == AutoSaveUiMode::HostManaged;
+                let awaiting_room = as_mode == AutoSaveUiMode::AwaitingRoom;
                 let label = tab_ui.painter().layout_no_wrap(
                     as_label.to_owned(), FontId::proportional(11.0), label_color,
                 );
@@ -4659,7 +4684,7 @@ pub(crate) fn update_phase3_top_chrome_and_formula_bar(
                         Color32::from_rgb(156, 171, 192)
                     };
                     let off_col = ui_kit::lerp_color(off_idle, off_hov, hov_t);
-                    let on_col = if is_host_managed {
+                    let on_col = if awaiting_room {
                         ribbon_pal.text_muted
                     } else {
                         ui_kit::lerp_color(ribbon_pal.accent, ribbon_pal.accent_hover, hov_t)
@@ -4689,13 +4714,6 @@ pub(crate) fn update_phase3_top_chrome_and_formula_bar(
                 tab_ui
                     .painter()
                     .circle_filled(egui::pos2(kx, as_pill.center().y), 5.5, knob_col);
-                if is_host_managed {
-                    ui_kit::draw_padlock(
-                        tab_ui.painter(),
-                        Rect::from_center_size(egui::pos2(as_pill.left() + 8.0, as_pill.center().y), Vec2::splat(9.0)),
-                        Color32::WHITE,
-                    );
-                }
                 tab_ui.painter().galley(
                     egui::pos2(as_pill.right() + 5.0, as_r.center().y - label.size().y * 0.5),
                     label,
@@ -4706,7 +4724,7 @@ pub(crate) fn update_phase3_top_chrome_and_formula_bar(
                         ui.set_max_width(ui.spacing().tooltip_width);
                         let r = host.ctx();
                         let tr = crate::i18n::pick;
-                        if r.wb.path.is_none() {
+                        if r.wb.path.is_none() && !r.net.as_ref().is_some_and(|n| !n.hosting) {
                             ui.strong(tr("此工作簿需先按 Ctrl+S 选择保存位置。", "Press Ctrl+S to choose a location for this workbook first."));
                         } else if r.wb.document_signature_source.is_some()
                             || r.wb.file_sharing.as_ref().is_some_and(|f| f.requires_password())
@@ -4717,23 +4735,19 @@ pub(crate) fn update_phase3_top_chrome_and_formula_bar(
                         } else if r.tasks.saving.is_some() {
                             ui.strong(tr("此工作簿正在保存，关闭开关不会中断本次保存。", "Saving this workbook. Turning off AutoSave won’t cancel this save."));
                         }
-                        ui.label(normal_autosave_toggle_tooltip(shared_host, normal_autosave_on, autorecover_on));
+                        ui.label(normal_autosave_toggle_tooltip(shared_room, normal_autosave_on, autorecover_on));
+                        if shared_room && has_local_copy && r.net.as_ref().is_some_and(|n| !n.hosting) {
+                            ui.label(tr("独立本地文件仍按本机偏好保存。", "Your separate local file follows this device's preferences."));
+                        }
                     })
-                } else if is_host_managed {
+                } else if awaiting_room {
                     as_resp.on_hover_ui(|ui| {
                         ui.set_max_width(ui.spacing().tooltip_width);
                         if !matches!(collab_save_status, crate::collab_session::CollabSaveStatus::GuestDisconnected { .. }) {
-                            ui.label(if has_local_copy {
-                                crate::i18n::pick(
-                                    "共享原件的自动保存由主持人管理。本地副本按本机的自动保存设置处理。",
-                                    "The host manages AutoSave for the shared original. Your local copy follows your AutoSave preference.",
-                                )
-                            } else {
-                                crate::i18n::pick(
-                                    "共享原件的自动保存由主持人管理。",
-                                    "The host manages AutoSave for the shared original.",
-                                )
-                            });
+                            ui.label(crate::i18n::pick(
+                                "尚未收到自动保存状态。请等待同步完成，旧版协作端需更新后才能同步开关。",
+                                "Waiting for AutoSave status. Older clients need an update to sync this switch.",
+                            ));
                         }
                         ui.label(guest_save_tooltip(&collab_save_status, has_local_copy));
                     })
@@ -4747,22 +4761,32 @@ pub(crate) fn update_phase3_top_chrome_and_formula_bar(
                         }
                         AutoSaveUiMode::NormalToggle => {
                             let st = host.ctx_mut();
-                            if shared_host {
-                                st.tasks.shared_autosave = Some(!pill_on);
+                            if shared_room {
+                                let sent = st.net.as_ref().is_some_and(|n| n.set_room_autosave(!pill_on));
+                                if !sent {
+                                    *st.status = crate::i18n::pick("未能同步自动保存开关，请检查协作连接", "Could not sync AutoSave. Check the connection.").into();
+                                } else if let Some(n) = st.net.as_ref().filter(|n| n.hosting) {
+                                    st.tasks.shared_autosave = n.room_autosave();
+                                    *st.status = if !pill_on {
+                                        crate::i18n::pick("此共享工作簿已开启自动保存", "AutoSave on for this shared workbook.")
+                                    } else {
+                                        crate::i18n::pick("此共享工作簿已关闭自动保存，按 Ctrl+S 保存", "AutoSave off for this shared workbook. Press Ctrl+S to save.")
+                                    }.into();
+                                }
                             } else {
                                 st.tasks.shared_autosave = None;
                                 st.app.autosave = !pill_on;
                                 st.app.prefs.autosave = st.app.autosave;
                                 st.app.prefs.save();
+                                sync_autosave_defaults(st.workspace, st.net.as_ref(), st.tasks, st.app.autosave);
+                                *st.status = if st.app.autosave {
+                                    crate::i18n::pick("已开启自动保存，适用的工作簿将在后台写回原文件", "AutoSave on. Eligible workbooks will be saved in the background.")
+                                } else {
+                                    crate::i18n::pick("已关闭自动保存，按 Ctrl+S 保存", "AutoSave off. Press Ctrl+S to save.")
+                                }.into();
                             }
-                            *st.status = match (shared_host, !pill_on) {
-                                (true, true) => crate::i18n::pick("已开启此共享工作簿的自动保存，主持人将在后台合并保存修改", "AutoSave on for this workbook only. The host saves grouped changes in the background."),
-                                (true, false) => crate::i18n::pick("此共享工作簿已关闭自动保存，按 Ctrl+S 保存", "AutoSave off for this shared workbook. Press Ctrl+S to save."),
-                                (false, true) => crate::i18n::pick("已开启自动保存，适用的工作簿将在后台写回原文件", "AutoSave on. Eligible workbooks will be saved in the background."),
-                                (false, false) => crate::i18n::pick("已关闭自动保存，按 Ctrl+S 保存", "AutoSave off. Press Ctrl+S to save."),
-                            }.into();
                         }
-                        AutoSaveUiMode::HostManaged | AutoSaveUiMode::Discovering => {}
+                        AutoSaveUiMode::AwaitingRoom | AutoSaveUiMode::Discovering => {}
                     }
                 }
                 tab_ui.add_space(6.0);
@@ -9218,7 +9242,20 @@ mod tests {
         let host_tip = normal_autosave_toggle_tooltip(true, false, false);
         assert!(host_tip.contains("主持人的电脑负责写入共享原件"));
         assert!(host_tip.contains("在线成员都可按 Ctrl+S 直接保存共享原件"));
-        click(&mut host);
+        let deadline = Instant::now() + Duration::from_secs(8);
+        while guest.tasks.shared_autosave != Some(false) {
+            host.poll_net();
+            guest.poll_net();
+            assert!(Instant::now() < deadline, "missing initial room policy");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        click(&mut guest);
+        while guest.tasks.shared_autosave != Some(true) || host.tasks.shared_autosave != Some(true) {
+            host.poll_net();
+            guest.poll_net();
+            assert!(Instant::now() < deadline, "member toggle did not converge");
+            std::thread::sleep(Duration::from_millis(5));
+        }
         assert_eq!(host.tasks.shared_autosave, Some(true));
         assert!(!host.app.autosave && !crate::ui_prefs::UiPrefs::load().autosave);
         let deadline = Instant::now() + Duration::from_secs(12);
@@ -9234,6 +9271,22 @@ mod tests {
         }
         assert!(host.tasks.last_save_ms.is_some());
         assert_eq!(sheetcore::xlsx::load(&path).unwrap().sheet(0).value(0, 0), Value::Number(35.0));
+        click(&mut host);
+        let deadline = Instant::now() + Duration::from_secs(8);
+        while guest.tasks.shared_autosave != Some(false) {
+            host.poll_net();
+            guest.poll_net();
+            assert!(Instant::now() < deadline, "host toggle did not reach peer");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(guest.app.autosave);
+        click(&mut guest);
+        while host.tasks.shared_autosave != Some(true) {
+            host.poll_net();
+            guest.poll_net();
+            assert!(Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(5));
+        }
         guest.leave_session();
         let deadline = Instant::now() + Duration::from_secs(8);
         while host.doc.collab.peers_list.len() > 1 {
@@ -9281,13 +9334,13 @@ mod tests {
         let out = draw(&mut app, vec![]);
         let pos = out.shapes.iter().find_map(|s| {
             let egui::Shape::Text(t) = &s.shape else { return None; };
-            if t.galley.text() != "主持人管理" { return None; }
+        if t.galley.text() != "暂不可用" { return None; }
             let rect = Rect::from_min_size(t.pos, t.galley.size());
             assert!(screen.contains_rect(rect) && s.clip_rect.contains_rect(rect));
             Some(rect.center())
         }).expect("访客必须能看到保存方式");
         let tree = out.platform_output.accesskit_update.as_ref().unwrap();
-        assert!(tree.nodes.iter().any(|(_, n)| n.label() == Some("主持人管理") && n.is_disabled()));
+        assert!(tree.nodes.iter().any(|(_, n)| n.label() == Some("暂不可用") && n.is_disabled()));
         let _ = draw(&mut app, vec![egui::Event::PointerMoved(pos)]);
         for pressed in [true, false] {
             let _ = draw(&mut app, vec![egui::Event::PointerButton {
@@ -9297,7 +9350,7 @@ mod tests {
         assert!(app.app.autosave && app.app.prefs.autosave);
         assert!(app.tasks.shared_autosave.is_none());
 
-        // 访客不能调整原件的自动保存，但可以手动保存。副本和原件的回执彼此独立。
+        // 尚未收到房间设置时不能误改本机偏好。副本和原件的回执彼此独立。
         use crate::collab_session::CollabSaveStatus;
         let pill = |status, has_local_copy| {
             collab_save_status_pill_spec(&status, has_local_copy, theme::palette()).unwrap()

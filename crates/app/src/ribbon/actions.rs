@@ -401,10 +401,20 @@ impl SheetApp {
                 }
             }
             "FileOnlinePeers" | "ReviewOnlinePeers" => {
-                st.visible = self.net.is_some();
-                st.label = Some(format!("在线 {}", self.doc.collab.peers_list.len()));
+                use crate::members_ui::ShareState;
+                let state = self.share_state();
+                st.visible = state.is_some();
+                st.label = state.map(|s| match s {
+                    ShareState::Live => format!("{} {}", crate::i18n::pick("在线", "Online"), self.doc.collab.peers_list.len().max(1)),
+                    ShareState::Lost => crate::i18n::pick("已断开", "Offline").into(),
+                    ShareState::Connecting => crate::i18n::pick("连接中", "Joining").into(),
+                    ShareState::TakingOver => crate::i18n::pick("接任中", "Checking").into(),
+                });
+                if let Some(s) = state.filter(|s| *s != ShareState::Live) {
+                    st.tip = Some(s.message().into());
+                }
             }
-            "PromoteHost" => st.visible = self.net.is_some() && self.doc.collab.room_lost,
+            "PromoteHost" => st.visible = self.can_take_over_room(),
             "PaperSize" => {
                 let page = &self.wb.sheet(self.sheet_idx).page;
                 st.label = Some(format!("纸张：{}", page.paper_label()));
@@ -1025,16 +1035,19 @@ impl SheetApp {
                 let idx = self.workspace.active_tab;
                 self.request_close_tab(idx);
             }
-            "Share" => {
-                if self.net.is_none() {
-                    self.start_host();
-                } else {
-                    self.dialogs.collab_chart_app.members_open = true;
+            "Share" | "ShowMembers" => self.dialogs.collab_chart_app.members_open = true,
+            "PromoteHost" => {
+                if self.can_take_over_room() {
+                    self.promote_to_host();
                 }
             }
-            "ShowMembers" => self.dialogs.collab_chart_app.members_open = true,
-            "PromoteHost" => self.promote_to_host(),
-            "JoinRoom" => self.join_shared(),
+            "JoinRoom" => {
+                if self.net.is_some() || self.dialogs.collab_chart_app.join_addr.trim().is_empty() {
+                    self.dialogs.collab_chart_app.members_open = true;
+                } else {
+                    self.request_join_shared();
+                }
+            }
             "CheckUpdate" => self.check_update(),
             "RegisterAssociation" => self.register_file_association(false),
             "SetDefaultApp" => self.register_file_association(true),

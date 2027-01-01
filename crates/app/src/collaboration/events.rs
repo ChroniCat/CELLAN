@@ -3888,7 +3888,12 @@ impl SheetApp {
                     self.status = format!("在线 {} 人", self.doc.collab.peers_list.len());
                     if let Some(net) = &self.net {
                         if net.hosting {
-                            net.announce_local_signed_update_to(site);
+                        // Freeze this room's setting when it gains its first peer. Changing the
+                        // personal default in another tab must not change a live session.
+                        if self.tasks.shared_autosave.is_none() {
+                            self.tasks.shared_autosave = net.room_autosave();
+                        }
+                        net.announce_local_signed_update_to(site);
                             if let Some(hb) = self.doc.collab.host_heartbeat.as_ref() {
                                 hb.trigger_now();
                             }
@@ -4442,6 +4447,13 @@ impl SheetApp {
                     }
                     self.set_status_warn(reason);
                 }
+                net::NetEvent::RoomAutosave(enabled) => {
+                    if let Some(net) = self.net.as_ref() {
+                        // A newer click may already have crossed this queued event.
+                        let current = net.room_autosave().unwrap_or(enabled);
+                        self.tasks.shared_autosave = Some(current);
+                    }
+                }
                 net::NetEvent::AuditModeRequested { site, name, strict } => {
                     if self.net.as_ref().is_some_and(|n| n.hosting) {
                         match self.handle_guest_audit_mode_request(&name, strict) {
@@ -4572,7 +4584,7 @@ impl SheetApp {
                             }
                             let clean_receipt_covers = !dirty
                                 && !self.wb.dirty
-                                && self.tasks.saving.is_none()
+                                && !self.tasks.adopting_save_in_flight()
                                 && self.doc.collab.outbox.batch_ack_satisfied(acked_op_ts)
                                 && self
                                     .net
@@ -4814,6 +4826,11 @@ impl SheetApp {
         if self.tasks.open_rx.is_some() || self.tasks.busy {
             net.reject_save_request(site, "主持人正在加载工作簿，请稍后再保存。".into());
             return true;
+        }
+        if self.tasks.exporting_copy {
+            // A copy does not replace the original or its session. Retry the
+            // shared save once the snapshot writer releases the slot.
+            return false;
         }
         if let Some(pending) = &self.tasks.saving {
             if signed {
@@ -7128,7 +7145,7 @@ mod ux_safety_collab_tests {
         );
 
         // Host autosaves -> Guest receives Msg::Saved -> Guest clears `wb.dirty == false` and all dirty meta flags!
-        host.app.autosave = true;
+        assert!(host.net.as_ref().unwrap().set_room_autosave(true));
         host.tasks.last_edit = stale;
         host.tasks.autosave_dirty_since = stale;
         pump_pair_until(&mut host, &mut guest, "host autosave clears guest dirty", |h, g| {
@@ -7369,7 +7386,7 @@ mod ux_safety_collab_tests {
                 && h.wb.styles.get(s0.style_of(3, 0)).format == "#,##0.00"
         });
         let stale = Some(std::time::Instant::now() - std::time::Duration::from_secs(30));
-        host.app.autosave = true;
+        assert!(host.net.as_ref().unwrap().set_room_autosave(true));
         host.tasks.last_edit = stale;
         host.tasks.autosave_dirty_since = stale;
         pump_pair_until(&mut host, &mut guest, "host autosave clears guest edits", |h, g| {

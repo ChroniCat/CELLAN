@@ -760,6 +760,8 @@ pub(crate) struct DocumentTasks {
     pub(crate) save_concurrent_edits_overflow: bool,
     /// 正在协作中。此时另存的副本仍会收到主持人的内容，下次另存还要询问是否加密。
     pub(crate) save_in_room: bool,
+    /// Export snapshot through the normal checked writer without adopting it.
+    pub(crate) exporting_copy: bool,
     /// Optional fresh `Deps` supplied by `doc_io/save.rs` for the current `poll_save` call so
     /// concurrent edits can adopt untainted cross-sheet results. On accepting a worker's
     /// dynamic graph this slot returns it with its calculated cells, preserving
@@ -2049,6 +2051,12 @@ impl DocumentTasks {
         self.saving.is_some() || self.open_rx.is_some() || self.csv_export.is_some()
     }
 
+    /// A copy export owns a snapshot and will never adopt its path, cells or disk base.
+    /// A shared-original receipt may still arrive and must be consumed exactly once.
+    pub(crate) fn adopting_save_in_flight(&self) -> bool {
+        self.saving.is_some() && !self.exporting_copy
+    }
+
     pub(crate) fn has_pending_calculation(&self, deps_pending: bool) -> bool {
         deps_pending || self.checking_open_formulas || self.needs_full || !self.dirty_recalc_seeds.is_empty()
     }
@@ -2428,7 +2436,7 @@ impl DocumentTasks {
         self.large_autosave_running = large_auto;
         let encryption_override = self.next_save_encryption_override.take();
         let omitted = self.picture_copy.as_ref().map(|copy| copy.omitted.clone());
-        let mut snapshot = wb.clone();
+        let mut snapshot = if self.exporting_copy { wb.clone() } else { wb.begin_save_snapshot() };
         if let Some(ref enc) = encryption_override {
             snapshot.encryption = Some(enc.clone());
         }
@@ -2445,8 +2453,8 @@ impl DocumentTasks {
             .path
             .as_deref()
             .is_some_and(|p| crate::single_instance::same_save_spelling(p, &target));
-        self.save_clean_copy = !wb.dirty
-            && (self.picture_copy.is_some() || (wb.path.is_some() && !same_path));
+        self.save_clean_copy = !snapshot.dirty
+            && (self.picture_copy.is_some() || (!same_path && (wb.path.is_some() || self.save_in_room)));
         if same_path {
             for site in self.queued_save_requesters.drain(..) {
                 if !self.pending_save_requesters.contains(&site) {
@@ -2470,11 +2478,12 @@ impl DocumentTasks {
         self.last_biff8_save_receipt = None;
         self.last_ooxml_chart_save_receipt = None;
         self.last_save_pivots_rebase = None;
-        // Subsequent edits set this back to true. Completion never clears it.
-        wb.dirty = false;
-        self.autosave_dirty_since = None;
-        self.autosave_observed_edit = None;
-        self.autosave_wave_edits = 0;
+        // A copy does not consume the original's pending edits or timer.
+        if !self.exporting_copy {
+            self.autosave_dirty_since = None;
+            self.autosave_observed_edit = None;
+            self.autosave_wave_edits = 0;
+        }
         let has_calc_work = Self::workbook_has_calc_work(&snapshot);
         let pending_recalc = self.recalc_pending() || (snapshot.precision_as_displayed && snapshot.needs_full_calc_on_load());
         let pending_recalc = pending_recalc || path_changed_with_env;
@@ -3240,6 +3249,13 @@ impl DocumentTasks {
         });
         // Edits made after dispatch already set wb.dirty again. Leave them intact.
         let was_clean = std::mem::take(&mut self.save_clean_copy);
+        if std::mem::take(&mut self.exporting_copy) {
+            match result {
+                Ok(snapshot) => crate::recalc_sched::dispose_large_value(snapshot),
+                Err(error) => return Some(Err(error)),
+            }
+            return None;
+        }
         if let Err(error) = &result {
             // A queued Ctrl+S was waiting for the new path. Never redirect it to
             // the source on failure, including when this copy started clean.

@@ -95,6 +95,51 @@ impl SheetApp {
             .find(|p| p.contains(id, cell))
     }
 
+    pub(crate) fn finish_external_pivot_delete(&mut self) {
+        self.pivot_ui.desktop.table = None;
+        self.pivot_ui.desktop.dismissed_table = None;
+        self.close_non_ai_sidebar(
+            crate::app_state::RightSidebarSlot::PivotFields,
+            crate::app_state::CloseReason::Preempted,
+        );
+    }
+
+    pub(crate) fn apply_external_pivot_history(&mut self, redo: bool) -> Option<bool> {
+        if self.doc.collab.shift_intro.pending_pivot_sync.iter().any(|p| p.patch.external.is_some()) {
+            self.status = "外部透视表操作正在同步，请稍后再撤销或重做".into();
+            return Some(false);
+        }
+        let (label, edit) = self.undo.peek_pivot_undo(redo)?;
+        if label != sheetcore::pivot_sync::EXTERNAL_DELETE { return None; }
+        let edit = edit.clone();
+        let Some(id) = (if redo { self.undo.top_redo_id() } else { self.undo.top_undo_id() }) else {
+            return Some(false);
+        };
+        if self.edit_blocked() { return Some(false); }
+        match self.submit_external_pivot(&edit, Some((id, redo))) {
+            Ok(()) => Some(true),
+            Err(reason) => {
+                self.status = reason;
+                Some(false)
+            }
+        }
+    }
+
+    fn submit_external_pivot(
+        &mut self, edit: &sheetcore::undo::PivotUndoEdit, history: Option<(u64, bool)>,
+    ) -> Result<(), String> {
+        let patch = sheetcore::pivot_sync::PivotSyncPatch::external_patch(
+            &self.wb, edit, history.is_some_and(|(_, redo)| !redo),
+        )?;
+        let change = patch.external.as_ref().unwrap();
+        if let Some((id,_)) = history && !self.undo.owns_external_step(change, id) {
+            return Err("外部透视表或合并区域已变化，已保留当前内容".into());
+        }
+        if self.wb.sheets.get(change.sheet).is_none() { return Err("找不到原工作表".into()); }
+        self.check_pivot_write(change.sheet, change.rect)?;
+        self.dispatch_external_pivot(std::sync::Arc::new(patch), history)
+    }
+
     pub(crate) fn external_pivot_command(&mut self, action: &str) -> bool {
         let Some(ext) = self.external_pivot_at(self.sel).cloned() else {
             return false;
@@ -118,111 +163,12 @@ impl SheetApp {
                 self.status = reason;
                 return true;
             }
-            let (r1, c1, r2, c2) = ext.rect;
-            let si = self.sheet_idx;
-            let was_shared_only = self.only_shared_cell_edits();
-            // A guest's deletion can still be refused by the host, which takes it back without
-            // looking at the history.
-            let guest = self.net.as_ref().map_or(self.doc.collab.room_lost, |n| !n.hosting);
-            let history = (!guest).then(|| sheetcore::undo::snapshot_sheet_in_place(&self.wb, si));
-            let base_sheets: Vec<String> =
-                self.wb.sheets.iter().map(|s| s.name.clone()).collect();
-            let removed_before = self.wb.pivots_removed_parts.clone();
-            let pivots_before = self.wb.pivots.clone();
-            let mut before_cells = Vec::new();
-            let mut unmerged_rects = Vec::new();
-            {
-                let sh = self.wb.sheet_mut(si);
-                for m in sh.merges.iter() {
-                    if m.0 <= r2 && m.2 >= r1 && m.1 <= c2 && m.3 >= c1 {
-                        unmerged_rects.push(*m);
-                    }
-                }
-                for r in r1..=r2 {
-                    for c in c1..=c2 {
-                        let cell = sh.get(r, c).map(|c| c.into_owned()).unwrap_or_default();
-                        let style = sh.style_of(r, c);
-                        if !cell.is_blank() || style != 0 {
-                            before_cells.push((r, c, cell, style));
-                        }
-                        sh.remove(r, c);
-                        sh.set_style(r, c, 0);
-                    }
-                }
-                sh.unmerge_range(r1, c1, r2, c2);
+            let result = sheetcore::pivot_sync::PivotSyncPatch::external_delete_edit(
+                &self.wb, self.sheet_idx, &ext.part,
+            ).map_err(str::to_owned).and_then(|edit| self.submit_external_pivot(&edit, None));
+            if let Err(reason) = result {
+                self.status = format!("未删除外部透视表，已保留原表：{reason}");
             }
-            self.wb
-                .external_pivots
-                .retain(|p| !(p.sheet_id == ext.sheet_id && p.part == ext.part));
-            if !ext.part.is_empty() && !self.wb.pivots_removed_parts.contains(&ext.part) {
-                self.wb.pivots_removed_parts.push(ext.part.clone());
-            }
-            self.pivot_ui.desktop.table = None;
-            self.pivot_ui.desktop.dismissed_table = None;
-            self.close_non_ai_sidebar(
-                crate::app_state::RightSidebarSlot::PivotFields,
-                crate::app_state::CloseReason::Preempted,
-            );
-            self.wb.dirty = true;
-            self.doc_gen = self.doc_gen.wrapping_add(1);
-            self.recalc_all_and_deps_adaptive();
-            if self.net.is_some() || self.doc.collab.room_lost {
-                let deltas: Vec<sheetcore::undo::CellDelta> = before_cells
-                    .into_iter()
-                    .map(|(row, col, before, before_style)| sheetcore::undo::CellDelta {
-                        sheet: si,
-                        row,
-                        col,
-                        before,
-                        after: sheetcore::model::Cell::default(),
-                        before_style,
-                        after_style: 0,
-                        dynamic: None,
-                    })
-                    .collect();
-                let temp_edit = sheetcore::undo::PivotUndoEdit {
-                    relocation: None,
-                    target_sheet: si,
-                    inserted_sheets: Vec::new(),
-                    linked_charts: Vec::new(),
-                    deltas,
-                    col_widths: Vec::new(),
-                    pivots_before,
-                    pivots_after: self.wb.pivots.clone(),
-                    removed_before,
-                    removed_after: self.wb.pivots_removed_parts.clone(),
-                };
-                let patch = sheetcore::pivot_sync::PivotSyncPatch::from_undo_edit(
-                    "删除外部数据透视表",
-                    &temp_edit,
-                    &self.wb,
-                    true,
-                );
-                self.doc.collab.shift_intro.unrecorded_pivot = Some(Box::new(temp_edit));
-                self.broadcast_pivot_sync(patch, base_sheets, was_shared_only);
-                if self.pivot_edit_refused() {
-                    self.wb.restore_external_pivot(si, ext, unmerged_rects);
-                    return true;
-                }
-                for rect in unmerged_rects {
-                    self.queue_or_broadcast_merge(si, rect, false);
-                }
-            }
-            if let Some(before) = history {
-                let after = before.capture_after(&self.wb);
-                self.commit_structure_tx(
-                    "删除外部数据透视表",
-                    (si, self.sel.0, self.sel.1),
-                    before,
-                    after,
-                    sheetcore::tx::TxEffects {
-                        invalidate_render_caches: true,
-                        touched_sheets: vec![si],
-                        ..Default::default()
-                    },
-                );
-            }
-            self.status = format!("已删除外部数据透视表「{}」", ext.name);
             return true;
         }
         let op = match action {
