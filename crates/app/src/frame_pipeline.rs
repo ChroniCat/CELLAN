@@ -973,39 +973,52 @@ pub(crate) fn normal_autosave_toggle_tooltip(
     shared_host: bool,
     autosave_on: bool,
     autorecover_on: bool,
-) -> &'static str {
+) -> String {
+    let tr = crate::i18n::pick;
     if shared_host {
-        if autosave_on {
-            crate::i18n::pick(
-                "此共享工作簿已开启自动保存，会在后台写回原文件；关闭后需按 Ctrl+S 手动保存，关闭前如有未保存修改会先弹窗询问。",
-                "AutoSave is on for this shared workbook and writes changes back in the background. When off, press Ctrl+S to save manually; closing with unsaved changes prompts for confirmation.",
-            )
+        let state = if autosave_on {
+            tr("自动保存已开启。此开关只影响当前共享工作簿。", "AutoSave is on. This switch affects only this shared workbook.")
         } else {
-            crate::i18n::pick(
-                "此共享工作簿已关闭自动保存，不会在后台或关闭时静默写回原文件；可按 Ctrl+S 手动保存，关闭前如有未保存修改会先弹窗询问。",
-                "AutoSave is off for this shared workbook and will not silently write back in the background or on close. Press Ctrl+S to save manually; closing with unsaved changes prompts for confirmation.",
-            )
-        }
-    } else {
-        match (autosave_on, autorecover_on) {
-            (true, true) => crate::i18n::pick(
-                "自动保存已开启：已保存工作簿会在后台自动写回原文件；关闭后不会自动写回，关闭有修改的工作簿时会先弹窗询问。自动恢复草稿为独立设置（当前已开启，可在「选项 → 保存与恢复」中单独关闭）。",
-                "AutoSave is on: saved workbooks write changes back in the background. When turned off, changes are not written silently and closing a modified workbook prompts for confirmation. AutoRecover drafts are configured independently (currently on in Options → Save & Recovery).",
-            ),
-            (true, false) => crate::i18n::pick(
-                "自动保存已开启：已保存工作簿会在后台自动写回原文件；关闭后不会自动写回，关闭有修改的工作簿时会先弹窗询问。独立的「自动恢复草稿」当前已关闭，不会生成异常退出恢复草稿（可在「选项 → 保存与恢复」中开启）。",
-                "AutoSave is on: saved workbooks write changes back in the background. When turned off, changes are not written silently and closing a modified workbook prompts for confirmation. Independent AutoRecover drafts are currently off, so no crash-recovery drafts are created (enable in Options → Save & Recovery).",
-            ),
-            (false, true) => crate::i18n::pick(
-                "自动保存已关闭：不会在后台或关闭时静默写回原文件，请按 Ctrl+S 手动保存；关闭有修改的工作簿时会弹出确认询问。独立的「自动恢复草稿」当前已开启，会在独立恢复区定时保留异常退出草稿。",
-                "AutoSave is off: changes are not silently written back in the background or on close (use Ctrl+S to save manually); closing a modified workbook prompts for confirmation. Independent AutoRecover drafts are currently on and save crash-recovery drafts separately.",
-            ),
-            (false, false) => crate::i18n::pick(
-                "自动保存已关闭：不会在后台或关闭时静默写回原文件，请按 Ctrl+S 手动保存；关闭有修改的工作簿时会弹出确认询问。独立的「自动恢复草稿」也已关闭，不会生成异常退出恢复草稿（可在「选项 → 保存与恢复」中单独开启）。",
-                "AutoSave is off: changes are not silently written back in the background or on close (use Ctrl+S to save manually); closing a modified workbook prompts for confirmation. Independent AutoRecover drafts are also off, so no crash-recovery drafts are created (enable separately in Options → Save & Recovery).",
-            ),
-        }
+            tr("自动保存已关闭。开启仅影响此共享工作簿。", "AutoSave is off. Turning it on affects only this shared workbook.")
+        };
+        let policy = tr(
+            "只有主持人的电脑写回共享原文件。开启后，连续修改会合并到后台保存，大表会根据保存耗时调整间隔。",
+            "Only the host writes the shared original. AutoSave groups edits in the background and adjusts the interval for large workbooks based on how long saves take.",
+        );
+        let manual = tr(
+            "按 Ctrl+S 可手动保存。关闭自动保存后，关表时如有未保存修改会先询问。",
+            "Use Ctrl+S to save manually. With AutoSave off, closing with unsaved changes prompts for confirmation.",
+        );
+        return format!("{state}\n{policy}\n{manual}");
     }
+    let policy = if autosave_on {
+        tr(
+            "自动保存已开启。连续修改会合并，后台写回原文件。此设置也适用于其他可自动保存的工作簿。",
+            "AutoSave is on. Edits are grouped and written to original files in the background across eligible workbooks.",
+        )
+    } else {
+        tr(
+            "开启后，连续修改会合并，后台写回原文件。其他可自动保存的工作簿中已有的修改也会写回。",
+            "AutoSave groups edits and writes them to original files in the background. Turning it on also saves pending edits in other eligible workbooks.",
+        )
+    };
+    let manual = tr(
+        "关闭自动保存后，不会在后台或关闭时静默写回。按 Ctrl+S 保存，关表时如有未保存修改会先询问。",
+        "With AutoSave off, changes are not silently written back. Use Ctrl+S to save. Closing with unsaved changes prompts for confirmation.",
+    );
+    let recovery = if autorecover_on {
+        tr("自动恢复草稿已单独开启。", "AutoRecover drafts are enabled separately.")
+    } else {
+        tr(
+            "自动恢复草稿已关闭，不会生成异常退出恢复草稿。",
+            "AutoRecover is off, so no crash-recovery drafts are created.",
+        )
+    };
+    let scope = tr(
+        "单独设置过的共享工作簿仍按各自的设置保存。",
+        "Shared workbooks with their own setting keep following it.",
+    );
+    format!("{policy}\n{scope}\n{manual}\n{recovery}")
 }
 
 struct CollabStatusPillSpec {
@@ -4455,8 +4468,9 @@ pub(crate) fn update_phase3_top_chrome_and_formula_bar(
                         r.tasks,
                         &r.doc.collab,
                     );
+                    // Keep a room override local to that workbook even after the last guest leaves.
                     let sh = r.net.as_ref().is_some_and(|n| n.hosting)
-                        && r.doc.collab.peers_list.len() > 1;
+                        && (r.doc.collab.peers_list.len() > 1 || r.tasks.shared_autosave.is_some());
                     let on = r.tasks.shared_autosave.unwrap_or(r.app.autosave);
                     let ar = r.app.prefs.autorecover;
                     (status, sh, on, ar)
@@ -4495,6 +4509,12 @@ pub(crate) fn update_phase3_top_chrome_and_formula_bar(
                                     .to_string()
                                 }
                             }
+                            CollabSaveStatus::GuestSyncedHostSaved { .. }
+                            | CollabSaveStatus::GuestSyncedWaitingHostSave { .. }
+                                if !delegated => crate::i18n::pick(
+                                    "共享原文件由主持人保存。若你使用本地副本，副本按本机的自动保存设置处理。",
+                                    "The host saves the shared original. A separate local copy follows your AutoSave preference.",
+                                ).to_string(),
                             CollabSaveStatus::GuestSyncing => crate::i18n::pick(
                                 "正在将更改同步给主持人，原文件由主持人托管保存。",
                                 "Syncing changes to the collaboration host. The host manages saving the original file.",
@@ -4641,12 +4661,7 @@ pub(crate) fn update_phase3_top_chrome_and_formula_bar(
                                 crate::i18n::pick("自动保存", "AutoSave"),
                                 ribbon_pal.text,
                                 normal_autosave_on,
-                                normal_autosave_toggle_tooltip(
-                                    shared_host,
-                                    normal_autosave_on,
-                                    autorecover_on,
-                                )
-                                .to_string(),
+                                String::new(), // Build the detailed explanation only on hover.
                             ),
                         }
                     }
@@ -4745,7 +4760,28 @@ pub(crate) fn update_phase3_top_chrome_and_formula_bar(
                     label,
                     label_color,
                 );
-                if as_resp.on_hover_text(hover_tip).clicked() {
+                let as_resp = if as_mode == AutoSaveUiMode::NormalToggle {
+                    as_resp.on_hover_ui(|ui| {
+                        ui.set_max_width(ui.spacing().tooltip_width);
+                        let r = host.ctx();
+                        let tr = crate::i18n::pick;
+                        if r.wb.path.is_none() {
+                            ui.strong(tr("此工作簿需先按 Ctrl+S 选择保存位置。", "Press Ctrl+S to choose a location for this workbook first."));
+                        } else if r.wb.document_signature_source.is_some()
+                            || r.wb.file_sharing.as_ref().is_some_and(|f| f.requires_password())
+                            || r.tasks.autosave_paused_for_format.is_some()
+                            || r.tasks.autosave_missing_pictures_told
+                        {
+                            ui.strong(tr("当前文件暂时无法自动写回。", "AutoSave cannot write this file right now."));
+                        } else if r.tasks.saving.is_some() {
+                            ui.strong(tr("此工作簿正在保存，关闭开关不会中断本次保存。", "Saving this workbook. Turning off AutoSave won’t cancel this save."));
+                        }
+                        ui.label(normal_autosave_toggle_tooltip(shared_host, normal_autosave_on, autorecover_on));
+                    })
+                } else {
+                    as_resp.on_hover_text(hover_tip)
+                };
+                if as_resp.clicked() {
                     match as_mode {
                         AutoSaveUiMode::PausedWarning => {
                             host.ctx_mut().dialogs.collab_chart_app.members_open = true;
@@ -4761,9 +4797,9 @@ pub(crate) fn update_phase3_top_chrome_and_formula_bar(
                                 st.app.prefs.save();
                             }
                             *st.status = match (shared_host, !pill_on) {
-                                (true, true) => crate::i18n::pick("已开启此共享工作簿的自动保存", "AutoSave on for this shared workbook"),
+                                (true, true) => crate::i18n::pick("已开启此共享工作簿的自动保存，主持人将在后台合并保存修改", "AutoSave on for this workbook only. The host saves grouped changes in the background."),
                                 (true, false) => crate::i18n::pick("此共享工作簿已关闭自动保存，按 Ctrl+S 保存", "AutoSave off for this shared workbook. Press Ctrl+S to save."),
-                                (false, true) => crate::i18n::pick("已开启自动保存", "AutoSave on"),
+                                (false, true) => crate::i18n::pick("已开启自动保存，适用的工作簿将在后台写回原文件", "AutoSave on. Eligible workbooks will be saved in the background."),
                                 (false, false) => crate::i18n::pick("已关闭自动保存，按 Ctrl+S 保存", "AutoSave off. Press Ctrl+S to save."),
                             }.into();
                         }
@@ -9160,6 +9196,96 @@ mod tests {
                 assert!(!app.undo.can_undo());
             }
         }
+    }
+
+    #[test]
+    fn autosave_host_toggle_writes_shared_original_and_stays_scoped_after_guest_leaves() {
+        let env = crate::test_env::TestEnv::new("autosave-host-switch");
+        let (path, mut host, mut guest) =
+            crate::document_tests::sharing_fixes_tests::connect_shared_drive_delegated_pair(
+                &env, "shared-switch.xlsx", crate::document_tests::book(10.0),
+            );
+        host.workspace.has_open_workbook = true;
+        host.app.autosave = false;
+        host.app.prefs.autosave = false;
+        host.app.prefs.save();
+        guest.app.autosave = true;
+        let ctx = egui::Context::default();
+        install_fonts(&ctx);
+        crate::i18n::sync_current_lang(crate::i18n::AppLang::ZhCn);
+        let click = |app: &mut crate::SheetApp| {
+            let draw = |app: &mut crate::SheetApp, events| {
+                ctx.run(
+                    egui::RawInput {
+                        screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, Vec2::new(1024., 720.))),
+                        events,
+                        ..Default::default()
+                    },
+                    |ctx| { let _ = update_phase3_top_chrome_and_formula_bar(app, ctx); },
+                )
+            };
+            let _ = draw(app, vec![]);
+            let out = draw(app, vec![]);
+            let pos = out.shapes.iter().find_map(|s| {
+                let egui::Shape::Text(t) = &s.shape else { return None };
+                (t.galley.text() == "自动保存").then(|| t.pos + t.galley.size() * 0.5)
+            }).expect("host AutoSave switch");
+            let _ = draw(app, vec![egui::Event::PointerMoved(pos)]);
+            for pressed in [true, false] {
+                let _ = draw(app, vec![egui::Event::PointerButton {
+                    pos, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE,
+                }]);
+            }
+        };
+
+        guest.sel = (0, 0);
+        guest.sel_end = guest.sel;
+        guest.begin_edit(Some("35".into()));
+        assert!(guest.commit_edit(None));
+        let deadline = Instant::now() + Duration::from_secs(8);
+        while host.wb.sheet(0).value(0, 0) != Value::Number(35.0)
+            || host.doc.collab.peers_list.len() < 2
+        {
+            guest.drain_collab_outbox_frame();
+            host.poll_net();
+            guest.poll_net();
+            assert!(Instant::now() < deadline, "guest edit did not reach host");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        host.tasks.last_edit = Some(Instant::now() - Duration::from_secs(6));
+        host.tick_autosave(None);
+        assert!(host.tasks.saving.is_none() && host.wb.dirty);
+        assert_eq!(sheetcore::xlsx::load(&path).unwrap().sheet(0).value(0, 0), Value::Number(10.0));
+        assert!(normal_autosave_toggle_tooltip(true, false, false).contains("只有主持人"));
+        click(&mut host);
+        assert_eq!(host.tasks.shared_autosave, Some(true));
+        assert!(!host.app.autosave && !crate::ui_prefs::UiPrefs::load().autosave);
+        let deadline = Instant::now() + Duration::from_secs(12);
+        while host.wb.dirty || guest.wb.dirty || host.tasks.saving.is_some() {
+            host.poll_net();
+            host.tick_autosave(None);
+            host.poll_save();
+            guest.poll_net();
+            guest.tick_autosave(None);
+            assert!(guest.tasks.saving.is_none() && guest.tasks.last_save_ms.is_none());
+            assert!(Instant::now() < deadline, "save or receipt stalled: {}", host.status);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(host.tasks.last_save_ms.is_some());
+        assert_eq!(sheetcore::xlsx::load(&path).unwrap().sheet(0).value(0, 0), Value::Number(35.0));
+        guest.leave_session();
+        let deadline = Instant::now() + Duration::from_secs(8);
+        while host.doc.collab.peers_list.len() > 1 {
+            host.poll_net();
+            assert!(Instant::now() < deadline, "guest did not leave");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        click(&mut host);
+        assert_eq!(host.tasks.shared_autosave, Some(false));
+        click(&mut host);
+        assert_eq!(host.tasks.shared_autosave, Some(true));
+        assert!(!host.app.autosave && !crate::ui_prefs::UiPrefs::load().autosave);
+        host.leave_session();
     }
 
     #[test]

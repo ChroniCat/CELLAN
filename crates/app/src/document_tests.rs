@@ -384,6 +384,13 @@ fn autosave_two_successive_cell_commits_reach_disk_promptly() {
     }
 }
 
+// Keep the control outside shared_perf_tests:: so the timed four-test gate
+// continues to measure the delegated workload with AutoSave enabled.
+#[test]
+fn three_shared_originals_sync_with_host_autosave_off() {
+    crate::shared_perf_tests::run_shared_edits(true, false);
+}
+
 #[test]
 fn autosave_writes_committed_edits_while_typing_and_after_switching_tabs() {
     let env = crate::test_env::TestEnv::new("autosave-edit-tabs");
@@ -393,6 +400,8 @@ fn autosave_writes_committed_edits_while_typing_and_after_switching_tabs() {
     let a = env.path("a.xlsx");
     app.wb.path = Some(a.clone());
     put(&mut app.wb, 11.0);
+    app.sel = (3, 2);
+    app.sel_end = app.sel;
     app.tasks.last_edit = Some(Instant::now());
     app.tick_autosave(None);
     assert!(app.tasks.saving.is_none());
@@ -414,6 +423,8 @@ fn autosave_writes_committed_edits_while_typing_and_after_switching_tabs() {
     assert!(app.tasks.saving.as_ref().is_some_and(|s| s.quiet));
     wait_for_background_saves(&mut app);
     assert_eq!(app.editing.as_ref().unwrap().buf, "uncommitted");
+    assert_eq!(crate::open_positions::lookup(&a).unwrap().sel, (3, 2));
+    assert_eq!(crate::open_positions::lookup(&b).unwrap().sel, (1, 0));
     assert_eq!(sheetcore::xlsx::load(&a).unwrap().sheets[0].value(0, 0), Value::Number(11.0));
     let saved = sheetcore::xlsx::load(&b).unwrap();
     assert_eq!(saved.sheets[0].value(0, 0), Value::Number(22.0));

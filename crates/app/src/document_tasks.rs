@@ -467,10 +467,10 @@ impl SaveBackupPrefs {
 }
 
 /// Per-tab scheduling context passed from `tick_autosave` into `autosave_due_for_doc_with_ctx`.
-#[derive(Clone, Copy, Debug, Default)]
-pub(crate) struct AutosaveContext {
-    /// True when this tab is hosting a live collaboration session with at least one connected peer.
-    pub shared_active_peers: bool,
+#[derive(Clone, Copy, Default)]
+pub(crate) struct AutosaveContext<'a> {
+    /// Query the room only when the result can change this tab's debounce window.
+    pub shared_active_peers: Option<&'a dyn Fn() -> bool>,
     /// Count of currently dirty large (`> 50k` cells) workbooks competing for autosave in this window.
     pub dirty_large_tabs: usize,
     /// True while a cell/note editor or keyboard input is active.
@@ -1680,7 +1680,11 @@ impl DocumentTasks {
     }
 
     pub(crate) fn large_for_autosave(wb: &Workbook) -> bool {
-        wb.sheets.iter().map(|s| s.len()).sum::<usize>() > Self::LARGE_AUTOSAVE_CELLS
+        let mut cells = 0;
+        wb.sheets.iter().any(|sheet| {
+            cells += sheet.len();
+            cells > Self::LARGE_AUTOSAVE_CELLS
+        })
     }
 
     pub(crate) fn workbook_has_calc_work(wb: &Workbook) -> bool {
@@ -1698,14 +1702,13 @@ impl DocumentTasks {
     ///   multi-tab large-workbook queue pressure scale the quiet window up smoothly (capped at
     ///   `<= 10s` and `<= max_ms`) so intermittent edits coalesce instead of thrashing every 1.5s
     ///   while post-editing drain remains prompt.
-    pub(crate) fn adaptive_large_quiet_ms(
+    fn adaptive_large_quiet_ms(
         &self,
-        wb: &Workbook,
-        shared_active_peers: bool,
+        total_cells: usize,
+        shared_active_peers: Option<&dyn Fn() -> bool>,
         dirty_large_tabs: usize,
         now: Instant,
     ) -> u64 {
-        let total_cells: usize = wb.sheets.iter().map(|s| s.len()).sum();
         let last_ms = self.last_save_ms.unwrap_or(0);
         let max_ms = last_ms.saturating_mul(8).clamp(5_000, 60_000);
         let recent_window_ms = max_ms.clamp(10_000, 30_000);
@@ -1719,8 +1722,9 @@ impl DocumentTasks {
             let size_floor = if total_cells >= 200_000 { 4_000 } else { 3_000 };
             quiet = quiet.max(last_ms.saturating_mul(2).clamp(size_floor, 8_000));
         }
-        if shared_active_peers {
-            quiet = quiet.max(last_ms.saturating_mul(2).clamp(4_000, 8_000));
+        let shared_quiet = last_ms.saturating_mul(2).clamp(4_000, 8_000);
+        if quiet < shared_quiet && shared_active_peers.is_some_and(|has_peers| has_peers()) {
+            quiet = shared_quiet;
         }
         if dirty_large_tabs >= 2 {
             let extra = ((dirty_large_tabs - 1).min(4) as u64).saturating_mul(1_000);
@@ -1730,11 +1734,21 @@ impl DocumentTasks {
     }
 
     /// Compute `(quiet_ms, max_ms)` autosave debounce/cap windows for `wb`.
+    #[cfg(test)]
     pub(crate) fn autosave_windows(&self, wb: &Workbook) -> (u64, u64) {
         let total_cells: usize = wb.sheets.iter().map(|s| s.len()).sum();
-        let last_ms = self.last_save_ms.unwrap_or(0);
         let office_backed = Self::office_autosave(wb);
         let legacy_binary = wb.path.as_deref().is_some_and(is_legacy_binary_path);
+        self.autosave_windows_for_size(total_cells, office_backed, legacy_binary)
+    }
+
+    fn autosave_windows_for_size(
+        &self,
+        total_cells: usize,
+        office_backed: bool,
+        legacy_binary: bool,
+    ) -> (u64, u64) {
+        let last_ms = self.last_save_ms.unwrap_or(0);
         if office_backed {
             // Office COM roundtrips and binary in-place patches spawn external processes
             // or rewrite/hash full containers; avoid interrupting active typing every 400ms-5s
@@ -1846,7 +1860,7 @@ impl DocumentTasks {
             doc_gen,
             ctx,
             AutosaveContext {
-                shared_active_peers: false,
+                shared_active_peers: None,
                 dirty_large_tabs: 1,
                 is_editing,
                 last_typing_input,
@@ -1863,7 +1877,7 @@ impl DocumentTasks {
         load_diag: Option<&sheetcore::xlsx::LoadDiag>,
         doc_gen: Option<u64>,
         ctx: Option<&egui::Context>,
-        sched: AutosaveContext,
+        sched: AutosaveContext<'_>,
     ) -> bool {
         // A second Ctrl+S while the first save is running must reach the same
         // source/diagnostic checks as an immediate manual save of a binary edit.
@@ -1923,13 +1937,15 @@ impl DocumentTasks {
         if self.manual_save_queued {
             return true;
         }
-        let large_ooxml = Self::large_for_autosave(wb)
-            && !wb.path.as_deref().is_some_and(is_legacy_binary_path)
-            && !Self::office_autosave(wb);
-        let (base_quiet_ms, max_ms) = self.autosave_windows(wb);
+        let total_cells = wb.sheets.iter().map(|s| s.len()).sum::<usize>();
+        let office_backed = Self::office_autosave(wb);
+        let legacy_binary = wb.path.as_deref().is_some_and(is_legacy_binary_path);
+        let large_ooxml = total_cells > Self::LARGE_AUTOSAVE_CELLS && !legacy_binary && !office_backed;
+        let (base_quiet_ms, max_ms) =
+            self.autosave_windows_for_size(total_cells, office_backed, legacy_binary);
         let quiet_ms = if large_ooxml {
             self.adaptive_large_quiet_ms(
-                wb,
+                total_cells,
                 sched.shared_active_peers,
                 sched.dirty_large_tabs,
                 now,
@@ -5113,6 +5129,41 @@ mod partial_calc_tests {
     }
 
     #[test]
+    fn autosave_reads_the_roster_only_when_peers_can_change_the_deadline() {
+        let env = crate::test_env::TestEnv::new("autosave-roster-probe");
+        let calls = std::cell::Cell::new(0);
+        let has_peers = || {
+            calls.set(calls.get() + 1);
+            true
+        };
+        let sched = AutosaveContext {
+            shared_active_peers: Some(&has_peers),
+            dirty_large_tabs: 1,
+            ..Default::default()
+        };
+        let mut wb = Workbook::new_blank();
+        wb.path = Some(env.path("roster.xlsx"));
+        let mut tasks = DocumentTasks::default();
+        let now = Instant::now();
+        tasks.last_edit = Some(now);
+        for _ in 0..100 {
+            assert!(!tasks.autosave_due_for_doc_with_ctx(&wb, None, None, None, sched));
+        }
+        wb.dirty = true;
+        tasks.autosave_due_for_doc_with_ctx(&wb, None, None, None, sched);
+        assert_eq!(calls.get(), 0, "clean and small books need no roster lock");
+        assert_eq!(tasks.adaptive_large_quiet_ms(50_001, Some(&has_peers), 1, now), 4_000);
+        assert_eq!(calls.get(), 1);
+        tasks.autosave_wave_edits = 2;
+        for _ in 0..100 {
+            assert_eq!(tasks.adaptive_large_quiet_ms(200_000, Some(&has_peers), 1, now), 4_000);
+        }
+        assert_eq!(calls.get(), 1, "burst already has the shared delay");
+        assert_eq!(tasks.adaptive_large_quiet_ms(199_999, Some(&has_peers), 1, now), 4_000);
+        assert_eq!(calls.get(), 2, "smaller bursts still need the shared delay");
+    }
+
+    #[test]
     fn adaptive_large_quiet_window_scales_for_bursts_shared_and_multitab_while_keeping_isolated_fast()
     {
         let mut wb = Workbook::new_blank();
@@ -5139,14 +5190,15 @@ mod partial_calc_tests {
         tasks.last_save_ms = Some(4_000);
         tasks.autosave_dirty_since = Some(now - Duration::from_secs(4));
         tasks.last_edit = Some(now - Duration::from_millis(1_550));
-        assert_eq!(tasks.adaptive_large_quiet_ms(&wb, false, 1, now), 1_500);
+        let cells = wb.sheet(0).len();
+        assert_eq!(tasks.adaptive_large_quiet_ms(cells, None, 1, now), 1_500);
         assert!(tasks.autosave_due_for_doc_with_ctx(
             &wb,
             None,
             None,
             None,
             AutosaveContext {
-                shared_active_peers: false,
+                shared_active_peers: None,
                 dirty_large_tabs: 1,
                 ..Default::default()
             },
@@ -5184,7 +5236,7 @@ mod partial_calc_tests {
             ),
             "2s quiet pause during multi-edit burst must defer instead of thrashing at 1.5s"
         );
-        assert_eq!(burst_tasks.adaptive_large_quiet_ms(&wb, false, 1, now), 5_000);
+        assert_eq!(burst_tasks.adaptive_large_quiet_ms(cells, None, 1, now), 5_000);
         // Once editing truly stops (> 5s), the burst drains promptly.
         burst_tasks.last_edit = Some(now - Duration::from_millis(5_200));
         assert!(burst_tasks.autosave_due_for_doc_with_ctx(
@@ -5205,14 +5257,14 @@ mod partial_calc_tests {
         shared_tasks.last_save_ms = Some(300);
         shared_tasks.autosave_dirty_since = Some(now - Duration::from_secs(3));
         shared_tasks.last_edit = Some(now - Duration::from_secs(2));
-        assert_eq!(shared_tasks.adaptive_large_quiet_ms(&wb, true, 1, now), 4_000);
+        assert_eq!(shared_tasks.adaptive_large_quiet_ms(cells, Some(&|| true), 1, now), 4_000);
         assert!(!shared_tasks.autosave_due_for_doc_with_ctx(
             &wb,
             None,
             None,
             None,
             AutosaveContext {
-                shared_active_peers: true,
+                shared_active_peers: Some(&|| true),
                 dirty_large_tabs: 1,
                 ..Default::default()
             },
@@ -5224,7 +5276,7 @@ mod partial_calc_tests {
             None,
             None,
             AutosaveContext {
-                shared_active_peers: true,
+                shared_active_peers: Some(&|| true),
                 dirty_large_tabs: 1,
                 ..Default::default()
             },
@@ -5232,7 +5284,7 @@ mod partial_calc_tests {
 
         // Multi-tab queue pressure (`dirty_large_tabs = 5`) caps cleanly at <= 10s.
         shared_tasks.last_save_ms = Some(2_000);
-        let mt_quiet = shared_tasks.adaptive_large_quiet_ms(&wb, true, 5, now);
+        let mt_quiet = shared_tasks.adaptive_large_quiet_ms(cells, Some(&|| true), 5, now);
         assert!(
             (6_000..=10_000).contains(&mt_quiet),
             "expected multi-tab shared quiet in 6..=10s, got {mt_quiet}ms"

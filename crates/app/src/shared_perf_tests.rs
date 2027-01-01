@@ -493,7 +493,7 @@ impl SaveSamples {
 
 #[test]
 fn two_editors_three_tabs_converge_and_reopen() {
-    run_shared_edits(false);
+    run_shared_edits(false, setting("ON", 0, 0, 1) == 1);
 }
 
 #[test]
@@ -551,10 +551,10 @@ fn delegated_cell_batch_cannot_cover_an_earlier_local_only_change() {
 
 #[test]
 fn three_shared_originals_delegate_autosave_and_reopen() {
-    run_shared_edits(true);
+    run_shared_edits(true, true);
 }
 
-fn run_shared_edits(delegated: bool) {
+pub(crate) fn run_shared_edits(delegated: bool, autosave: bool) {
     let env = crate::test_env::TestEnv::new("shared-editors");
     env.sc("SC_HOST_ADDR", "127.0.0.1");
     let rows = setting("ROWS", 8192, 4096, 500_000);
@@ -563,7 +563,6 @@ fn run_shared_edits(delegated: bool) {
     // Unset preserves the in-memory reference workload. Explicit 0 and 1 use
     // identical on-disk books, with autosave enabled only for the host in 1.
     let disk_fixture = delegated || std::env::var_os("CELLAN_SHARED_ON").is_some();
-    let autosave = delegated || setting("ON", 0, 0, 1) == 1;
     let mut apps = paired_apps(&env, &contexts, rows, disk_fixture, delegated);
     apps[0].app.autosave = autosave;
     let mut samples = [SaveSamples::default(), SaveSamples::default()];
@@ -753,6 +752,32 @@ fn run_shared_edits(delegated: bool) {
             for i in 0..3 {
                 assert!(tab_tasks(&apps[1], i).last_save_ms.is_none());
             }
+        }
+    }
+    if delegated && !autosave {
+        // The small integrity run can finish before the debounce expires.
+        // Exercise a due poll outside the measured interval in both clients.
+        let past = Instant::now() - Duration::from_secs(65);
+        for app in &mut apps {
+            for tab in &mut app.workspace.tabs {
+                let tasks = match tab {
+                    TabSlot::Active => &mut app.tasks,
+                    TabSlot::Parked(doc) => &mut doc.core.tasks,
+                };
+                tasks.last_edit = Some(past);
+                tasks.autosave_dirty_since = Some(past);
+            }
+            app.tick_autosave(None);
+        }
+        let baseline = std::fs::read(env.path("base.xlsx")).unwrap();
+        for i in 0..3 {
+            for app in &apps {
+                let tasks = tab_tasks(app, i);
+                assert!(tasks.saving.is_none() && tasks.last_save_ms.is_none());
+                assert!(tasks.autosave_retry_at.is_none() && book(app, i).dirty);
+            }
+            let original = std::fs::read(env.path(&format!("pair-{i}-1.xlsx"))).unwrap();
+            assert!(original == baseline, "tab {i} wrote through with AutoSave off");
         }
     }
     for app in apps.iter().rev() {

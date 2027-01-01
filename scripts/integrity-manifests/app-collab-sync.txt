@@ -1,4 +1,4 @@
-# Domain data-integrity manifest: app-collab-sync.txt (208 required regressions)
+# Domain data-integrity manifest: app-collab-sync.txt (required regressions)
 app-bin net::integrity_tests::fast_snapshot_handoff_retains_queued_full_base_across_delta_reconnect
 app-bin net::integrity_tests::legacy_gen9_axis_styles_use_legacy_snapshots_and_live_frames
 app-bin net::integrity_tests::guest_axis_styles_fall_back_to_legacy_gen9_host
@@ -11,6 +11,7 @@ app-bin collaboration::events::frame_budget_tests::parked_probe_keeps_fifo_and_e
 app-bin collaboration::session::collab_outbox_session_tests::outbox_frame_shares_one_budget_and_skips_disconnected_rooms
 app-bin collaboration::session::collab_outbox_session_tests::outbox_rotates_whole_style_chunks_without_overtaking
 app-bin shared_perf_tests::three_shared_originals_delegate_autosave_and_reopen
+app-bin document_tests::three_shared_originals_sync_with_host_autosave_off
 app-bin shared_perf_tests::delegated_cell_batch_cannot_cover_an_earlier_local_only_change
 app-bin net::integrity_tests::saved_digest_uses_exact_snapshot_cursor_without_rereading_file
 app-bin net::integrity_tests::ooxml_revision_requires_explicit_snapshot_and_non_biff8_save

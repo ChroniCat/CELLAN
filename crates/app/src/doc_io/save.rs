@@ -2322,6 +2322,7 @@ pub(crate) fn poll_save<H: DocIoHost>(host: &mut H) {
     let mut notices_to_set: Vec<NoticeBanner> = Vec::new();
     let mut quiet_notices_to_set: Vec<NoticeBanner> = Vec::new();
     let mut backup_saved: Vec<(u64, Option<PathBuf>, PathBuf)> = Vec::new();
+    let mut saved_positions = Vec::new();
     let mut first_paths = Vec::new();
     {
         let (mut c, a) = host.io_mut();
@@ -2415,7 +2416,7 @@ pub(crate) fn poll_save<H: DocIoHost>(host: &mut H) {
                         &c.doc.view.sheet_views,
                         c.tasks.open_rx.is_some() || c.tasks.open_path.is_some(),
                     ) {
-                        crate::open_positions::save_position(pos);
+                        saved_positions.push(pos);
                     }
                     let partial = !applied
                         && c.tasks.last_save_adoption == SaveCalcAdoption::PartialAdopted;
@@ -2777,7 +2778,7 @@ pub(crate) fn poll_save<H: DocIoHost>(host: &mut H) {
                             &doc.state.view.sheet_views,
                             doc.core.tasks.open_rx.is_some() || doc.core.tasks.open_path.is_some(),
                         ) {
-                            crate::open_positions::save_position(pos);
+                            saved_positions.push(pos);
                         }
                         if new_path {
                             if let Some(source) = previous_host_path.as_deref() {
@@ -3041,6 +3042,9 @@ pub(crate) fn poll_save<H: DocIoHost>(host: &mut H) {
             }
         }
     }
+    // Take the cross-process position lock and reload the store just once for
+    // all successful saves in this poll, in the original active/parked order.
+    crate::open_positions::save_positions(&saved_positions);
     if active_applied || active_cancel_stale_bg {
         host.cancel_silent_recalc();
     }
@@ -3589,10 +3593,11 @@ pub(crate) fn tick_autosave<H: DocIoHost>(host: &mut H, ctx: Option<&egui::Conte
             }
             let last_typing = a.last_typing_input;
             let active_bg_recalc = c.doc.calc.bg_recalc_rx.is_some();
-            let active_shared_peers = c
-                .net
-                .as_ref()
-                .is_some_and(|n| n.hosting && n.host_peer_count().is_some_and(|cnt| cnt > 1));
+            // Counting peers takes the room roster lock. Only the large-file
+            // debounce policy needs it, and only for the tab being considered.
+            let has_peers = |net: Option<&crate::net::Net>| {
+                net.and_then(|n| n.host_peer_count()).is_some_and(|count| count > 1)
+            };
             let due = match &mut c.workspace.tabs[index] {
                 TabSlot::Active => c.tasks.autosave_due_for_doc_with_ctx(
                     c.wb,
@@ -3600,7 +3605,7 @@ pub(crate) fn tick_autosave<H: DocIoHost>(host: &mut H, ctx: Option<&egui::Conte
                     Some(*c.doc_gen),
                     ctx,
                     crate::document_tasks::AutosaveContext {
-                        shared_active_peers: active_shared_peers,
+                        shared_active_peers: Some(&|| has_peers(c.net.as_ref())),
                         dirty_large_tabs,
                         is_editing,
                         last_typing_input: last_typing,
@@ -3608,16 +3613,13 @@ pub(crate) fn tick_autosave<H: DocIoHost>(host: &mut H, ctx: Option<&egui::Conte
                     },
                 ),
                 TabSlot::Parked(doc) => {
-                    let parked_shared_peers = doc.core.net.as_ref().is_some_and(|n| {
-                        n.hosting && n.host_peer_count().is_some_and(|cnt| cnt > 1)
-                    });
                     doc.core.tasks.autosave_due_for_doc_with_ctx(
                         &doc.core.wb,
                         doc.state.load.load_diag.as_ref(),
                         Some(doc.core.doc_gen),
                         ctx,
                         crate::document_tasks::AutosaveContext {
-                            shared_active_peers: parked_shared_peers,
+                            shared_active_peers: Some(&|| has_peers(doc.core.net.as_ref())),
                             dirty_large_tabs,
                             is_editing,
                             last_typing_input: last_typing,
