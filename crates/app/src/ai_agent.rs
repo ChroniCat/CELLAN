@@ -51,6 +51,17 @@ use std::collections::BTreeSet;
 use std::sync::{mpsc, Arc};
 
 const ERROR_DETAILS_MARKER: &str = "\n技术详情：";
+const STEER_TOOL_LOG_PREFIX: &str = "用户插话：";
+
+#[inline]
+fn is_steer_tool_log(log: &str) -> bool {
+    log.starts_with(STEER_TOOL_LOG_PREFIX)
+}
+
+#[inline]
+fn steer_tool_log_text(log: &str) -> Option<&str> {
+    log.strip_prefix(STEER_TOOL_LOG_PREFIX)
+}
 
 pub(crate) fn split_ai_error(err: &str) -> (&str, Option<&str>) {
     let split = err
@@ -673,7 +684,7 @@ fn url_origin(raw: &str) -> Option<(bool, String, u16)> {
 
 fn sanitize_diff_preview_cell(raw: &str, max_chars: usize) -> String {
     if raw.is_empty() {
-        return "（空）".to_string();
+        return crate::i18n::pick("（空）", "(empty)").to_owned();
     }
     let mut out = String::with_capacity(raw.len().min(max_chars.saturating_mul(4)));
     let mut count = 0usize;
@@ -863,7 +874,8 @@ pub struct AiState {
     undo_check_cache: std::collections::HashMap<usize, ((usize, u64, u64), bool)>,
     // Logs append within one turn. Replacing the history or dropping its
     // prefix clears positional entries before a visible index can be reused.
-    tool_err_count_cache: std::collections::HashMap<usize, (usize, Box<str>, usize)>,
+    // Tuple: (raw_log_len, last_log, real_action_count, real_err_count).
+    tool_err_count_cache: std::collections::HashMap<usize, (usize, Box<str>, usize, usize)>,
     user_galley_cache: std::collections::HashMap<
         usize,
         (u64, crate::grid_render_cache::FontAtlasId, Arc<egui::Galley>),
@@ -5199,11 +5211,15 @@ impl SheetApp {
                                                 if ui
                                                     .checkbox(
                                                         &mut trusted,
-                                                        "允许向此内网地址发送表格数据并免填 Key",
+                                                        crate::i18n::pick(
+                                                            "允许向此内网地址发送表格数据并免填 Key",
+                                                            "Allow sending workbook data to this LAN endpoint without an API key",
+                                                        ),
                                                     )
-                                                    .on_hover_text(
+                                                    .on_hover_text(crate::i18n::pick(
                                                         "HTTP 会在内网明文传送表格内容。授权仅适用于当前地址。DNS 名的所有解析地址都必须是私有 IP。",
-                                                    )
+                                                        "HTTP sends workbook contents in plaintext on the LAN. Consent applies only to this endpoint; all resolved DNS addresses must be private IPs.",
+                                                    ))
                                                     .changed()
                                                 {
                                                     self.ai.settings_error = None;
@@ -5285,14 +5301,64 @@ impl SheetApp {
                                             } else if self.ai.draft_cfg.execution_mode
                                                 == AiExecutionMode::Turbo
                                             {
+                                                let turbo_hint = if crate::i18n::is_en() {
+                                                    format!(
+                                                        "Skip prompts applies to this session only. On restart, mode reverts to saved \"{}\".",
+                                                        ai_mode_ui_label(
+                                                            self.ai.persisted_exec_mode
+                                                        )
+                                                    )
+                                                } else {
+                                                    format!(
+                                                        "跳过确认仅对本次会话生效。重启软件后将自动恢复为已保存的「{}」模式。",
+                                                        self.ai.persisted_exec_mode.label()
+                                                    )
+                                                };
                                                 ui.add(
                                                     egui::Label::new(
-                                                        egui::RichText::new(format!(
-                                                            "跳过确认仅对本次会话生效。重启软件后将自动恢复为已保存的「{}」模式。",
-                                                            self.ai.persisted_exec_mode.label()
-                                                        ))
-                                                        .size(11.0)
-                                                        .color(pal.warn_fg),
+                                                        egui::RichText::new(turbo_hint)
+                                                            .size(11.0)
+                                                            .color(pal.warn_fg),
+                                                    )
+                                                    .wrap(),
+                                                );
+                                            } else if self.ai.draft_cfg.execution_mode
+                                                != self.ai.persisted_exec_mode
+                                            {
+                                                let draft_label = ai_mode_ui_label(
+                                                    self.ai.draft_cfg.execution_mode,
+                                                );
+                                                let saved_label =
+                                                    ai_mode_ui_label(self.ai.persisted_exec_mode);
+                                                let (hint_text, hint_color) =
+                                                    if self.ai.draft_mode_explicitly_set {
+                                                        let msg = if crate::i18n::is_en() {
+                                                            format!(
+                                                                "Click Save Settings to save \"{draft_label}\" as the default mode."
+                                                            )
+                                                        } else {
+                                                            format!(
+                                                                "点击「保存设置」后将把「{draft_label}」设为默认模式。"
+                                                            )
+                                                        };
+                                                        (msg, pal.accent)
+                                                    } else {
+                                                        let msg = if crate::i18n::is_en() {
+                                                            format!(
+                                                                "\"{draft_label}\" is active for this session only (reverts to \"{saved_label}\" on restart). Click \"{draft_label}\" again and save to make it the default."
+                                                            )
+                                                        } else {
+                                                            format!(
+                                                                "「{draft_label}」仅对本次会话生效（重启后恢复为「{saved_label}」）。再次点击「{draft_label}」并保存可设为默认模式。"
+                                                            )
+                                                        };
+                                                        (msg, pal.warn_fg)
+                                                    };
+                                                ui.add(
+                                                    egui::Label::new(
+                                                        egui::RichText::new(hint_text)
+                                                            .size(11.0)
+                                                            .color(hint_color),
                                                     )
                                                     .wrap(),
                                                 );
@@ -5568,14 +5634,25 @@ impl SheetApp {
                                                         pal.text_weak,
                                                     ),
                                                     turn::OsPythonProbeStatus::Ready(Some(rt)) => (
-                                                        format!(
-                                                            "已检测到 Python {}（{}）",
-                                                            rt.version, rt.source
-                                                        ),
+                                                        if crate::i18n::is_en() {
+                                                            format!(
+                                                                "Detected Python {} ({})",
+                                                                rt.version, rt.source
+                                                            )
+                                                        } else {
+                                                            format!(
+                                                                "已检测到 Python {}（{}）",
+                                                                rt.version, rt.source
+                                                            )
+                                                        },
                                                         pal.brand_ink(),
                                                     ),
                                                     turn::OsPythonProbeStatus::Ready(None) => (
-                                                        "未检测到本机 Python 3.8+ 运行时".to_owned(),
+                                                        crate::i18n::pick(
+                                                            "未检测到本机 Python 3.8+ 运行时",
+                                                            "No local Python 3.8+ runtime detected",
+                                                        )
+                                                        .to_owned(),
                                                         pal.warn_fg,
                                                     ),
                                                 };
@@ -5681,15 +5758,22 @@ impl SheetApp {
                                                         ui.spacing_mut().item_spacing.y = 4.0;
                                                         ui.checkbox(
                                                             &mut self.ai.draft_cfg.native_tools,
-                                                            "启用原生工具调用",
+                                                            crate::i18n::pick(
+                                                                "启用原生工具调用",
+                                                                "Enable native tool calling",
+                                                            ),
                                                         )
-                                                        .on_hover_text(
+                                                        .on_hover_text(crate::i18n::pick(
                                                             "默认开启，让 AI 直接调用表格读写工具；仅当旧接口不支持工具参数报错时再关闭。",
-                                                        );
+                                                            "Enabled by default so AI invokes spreadsheet tools directly; disable only if a legacy endpoint rejects tool parameters.",
+                                                        ));
                                                         ui.add(
                                                             egui::Label::new(
                                                                 egui::RichText::new(
-                                                                    "仅在提示接口不支持工具调用时关闭，改用纯文本指令方式。",
+                                                                    crate::i18n::pick(
+                                                                        "仅在提示接口不支持工具调用时关闭，改用纯文本指令方式。",
+                                                                        "Disable only when the endpoint reports tool calls are unsupported, falling back to plain-text instructions.",
+                                                                    ),
                                                                 )
                                                                 .size(11.0)
                                                                 .color(pal.text_weak),
@@ -5701,15 +5785,22 @@ impl SheetApp {
                                                                 .ai
                                                                 .draft_cfg
                                                                 .allow_unframed_text,
-                                                            "兼容旧版流式网关（放宽分段结束校验）",
+                                                            crate::i18n::pick(
+                                                                "兼容旧版流式网关（放宽分段结束校验）",
+                                                                "Legacy streaming gateway compatibility (relax stream-end framing)",
+                                                            ),
                                                         )
-                                                        .on_hover_text(
+                                                        .on_hover_text(crate::i18n::pick(
                                                             "仅当旧版代理网关缺少流式结束空行导致回复一直等待时开启。",
-                                                        );
+                                                            "Enable only when a legacy proxy gateway omits trailing stream newlines and causes responses to hang.",
+                                                        ));
                                                         ui.add(
                                                             egui::Label::new(
                                                                 egui::RichText::new(
-                                                                    "若使用老旧内网中转代理时回复长期卡在生成中，可开启此兼容选项。",
+                                                                    crate::i18n::pick(
+                                                                        "若使用老旧内网中转代理时回复长期卡在生成中，可开启此兼容选项。",
+                                                                        "Enable this compatibility option if replies stay stuck generating behind an older internal proxy.",
+                                                                    ),
                                                                 )
                                                                 .size(11.0)
                                                                 .color(pal.text_weak),
@@ -6071,15 +6162,17 @@ impl SheetApp {
                                             ui.painter().text(
                                                 egui::pos2(mhdr.left() + 16.0, mhdr.center().y),
                                                 Align2::LEFT_CENTER,
-                                                format!(
-                                                    "{}（{line_count} 行）· {}",
-                                                    crate::i18n::pick("调用参数 JSON", "Arguments JSON"),
-                                                    if args_open {
-                                                        crate::i18n::pick("收起", "Collapse")
-                                                    } else {
-                                                        crate::i18n::pick("展开审阅", "Expand")
-                                                    }
-                                                ),
+                                                if crate::i18n::is_en() {
+                                                    format!(
+                                                        "Arguments JSON ({line_count} lines) · {}",
+                                                        if args_open { "Collapse" } else { "Expand" }
+                                                    )
+                                                } else {
+                                                    format!(
+                                                        "调用参数 JSON（{line_count} 行）· {}",
+                                                        if args_open { "收起" } else { "展开审阅" }
+                                                    )
+                                                },
                                                 FontId::proportional(12.0),
                                                 pal.text,
                                             );
@@ -6161,8 +6254,18 @@ impl SheetApp {
                                     if !is_python_confirm && self.ai.pending_preview.is_some() {
                                         self.ai.draw_approval_pages(ui);
                                         let diff = self.ai.pending_preview.as_ref().expect("active preview");
-                                        ui.label(
-                                            egui::RichText::new(format!(
+                                        let preview_hdr = if crate::i18n::is_en() {
+                                            format!(
+                                                "Preview details · {} sample(s){}",
+                                                diff.cells.len(),
+                                                if diff.cells.len() >= 512 {
+                                                    " (sample limit reached)"
+                                                } else {
+                                                    ""
+                                                }
+                                            )
+                                        } else {
+                                            format!(
                                                 "预览明细 · {} 条示例{}",
                                                 diff.cells.len(),
                                                 if diff.cells.len() >= 512 {
@@ -6170,9 +6273,12 @@ impl SheetApp {
                                                 } else {
                                                     ""
                                                 }
-                                            ))
-                                            .size(11.0)
-                                            .color(pal.text_weak),
+                                            )
+                                        };
+                                        ui.label(
+                                            egui::RichText::new(preview_hdr)
+                                                .size(11.0)
+                                                .color(pal.text_weak),
                                         );
                                         egui::Frame::NONE
                                             .fill(pal.card_bg)
@@ -6197,9 +6303,9 @@ impl SheetApp {
                                                                     for i in rows {
                                                                         if i == 0 {
                                                                             for h in [
-                                                                                "位置",
-                                                                                "原值 / 公式",
-                                                                                "新值 / 公式",
+                                                                                crate::i18n::pick("位置", "Location"),
+                                                                                crate::i18n::pick("原值 / 公式", "Before / Formula"),
+                                                                                crate::i18n::pick("新值 / 公式", "After / Formula"),
                                                                             ] {
                                                                                 ui.label(
                                                                                     egui::RichText::new(h)
@@ -6217,7 +6323,7 @@ impl SheetApp {
                                                                                         .rects
                                                                                         .is_empty()
                                                                                     {
-                                                                                        "工作表"
+                                                                                        crate::i18n::pick("工作表", "Sheet")
                                                                                             .into()
                                                                                     } else {
                                                                                         cell_name(
@@ -6421,25 +6527,39 @@ impl SheetApp {
                                     let icon = attachment_icon_for_entry(path, meta.is_file);
                                     let name = folder_display_name(path);
                                     let kind_lbl = if meta.is_file {
-                                        "只读文件"
+                                        crate::i18n::pick("只读文件", "Read-only file")
                                     } else {
-                                        "只读文件夹"
+                                        crate::i18n::pick("只读文件夹", "Read-only folder")
                                     };
                                     let size_note = meta
                                         .byte_len
                                         .map(|b| {
-                                            format!("（{}）", format_byte_size_short(b as usize))
+                                            if crate::i18n::is_en() {
+                                                format!(" ({})", format_byte_size_short(b as usize))
+                                            } else {
+                                                format!("（{}）", format_byte_size_short(b as usize))
+                                            }
                                         })
                                         .unwrap_or_default();
                                     let missing_note = if meta.exists {
                                         ""
                                     } else {
-                                        "\n提示：当前路径暂不可访问"
+                                        crate::i18n::pick(
+                                            "\n提示：当前路径暂不可访问",
+                                            "\nNote: this path is currently inaccessible",
+                                        )
                                     };
-                                    let tip = format!(
-                                        "{kind_lbl}{size_note}：{}\n不会修改原文件，点击 × 移除{missing_note}",
-                                        path.display()
-                                    );
+                                    let tip = if crate::i18n::is_en() {
+                                        format!(
+                                            "{kind_lbl}{size_note}: {}\nOriginal files will not be modified; click × to remove{missing_note}",
+                                            path.display()
+                                        )
+                                    } else {
+                                        format!(
+                                            "{kind_lbl}{size_note}：{}\n不会修改原文件，点击 × 移除{missing_note}",
+                                            path.display()
+                                        )
+                                    };
                                     if ai_attachment_chip(
                                         ui,
                                         egui::Id::new(("ai_ro_chip", mi)),
@@ -6454,11 +6574,22 @@ impl SheetApp {
                                 }
                                 if let Some(out_dir) = &self.ai.sandbox_output_dir {
                                     let name = folder_display_name(out_dir);
-                                    let label = format!("导出至 {name}");
-                                    let tip = format!(
-                                        "自定义导出目录：{}\n仅新建文件，严禁覆盖或删除已有文件；点击 × 恢复默认同级 CELLAN_导出",
-                                        out_dir.display()
-                                    );
+                                    let label = if crate::i18n::is_en() {
+                                        format!("Export to {name}")
+                                    } else {
+                                        format!("导出至 {name}")
+                                    };
+                                    let tip = if crate::i18n::is_en() {
+                                        format!(
+                                            "Custom export folder: {}\nCreate new files only; never overwrite or delete existing files. Click × to restore default sibling export folder",
+                                            out_dir.display()
+                                        )
+                                    } else {
+                                        format!(
+                                            "自定义导出目录：{}\n仅新建文件，严禁覆盖或删除已有文件；点击 × 恢复默认同级 CELLAN_导出",
+                                            out_dir.display()
+                                        )
+                                    };
                                     if ai_attachment_chip(
                                         ui,
                                         egui::Id::new("ai_out_chip"),
@@ -7250,27 +7381,34 @@ impl SheetApp {
                                                 .insert(idx, (sig, row_resp.response.rect.height()));
                                         }
                                         AiRole::Assistant => {
-                                            let err_count = {
+                                            let (action_count, err_count) = {
                                                 let logs = &self.ai.messages[idx].tool_logs;
                                                 if logs.is_empty() {
-                                                    0
+                                                    (0usize, 0usize)
                                                 } else {
                                                     let last = logs.last().map_or("", String::as_str);
-                                                    if let Some((length, tail, count)) =
+                                                    if let Some((length, tail, actions, count)) =
                                                         self.ai.tool_err_count_cache.get(&idx)
                                                         && *length == logs.len()
                                                         && tail.as_ref() == last
                                                     {
-                                                        *count
+                                                        (*actions, *count)
                                                     } else {
-                                                        let count = logs
-                                                            .iter()
-                                                            .filter(|l| classify_tool_log(l).1)
-                                                            .count();
+                                                        let mut actions = 0usize;
+                                                        let mut count = 0usize;
+                                                        for l in logs {
+                                                            if is_steer_tool_log(l) {
+                                                                continue;
+                                                            }
+                                                            actions += 1;
+                                                            if classify_tool_log(l).1 {
+                                                                count += 1;
+                                                            }
+                                                        }
                                                         self.ai
                                                             .tool_err_count_cache
-                                                            .insert(idx, (logs.len(), last.into(), count));
-                                                        count
+                                                            .insert(idx, (logs.len(), last.into(), actions, count));
+                                                        (actions, count)
                                                     }
                                                 }
                                             };
@@ -7351,7 +7489,8 @@ impl SheetApp {
                                                     msg.error.as_ref().map(String::len),
                                                 )
                                                     .hash(&mut h);
-                                                compact_timeline.hash(&mut h);
+                                                (action_count, is_last && self.ai.busy, compact_timeline)
+                                                    .hash(&mut h);
                                                 for entry in &msg.timeline {
                                                     entry.expanded.hash(&mut h);
                                                     match &entry.kind {
@@ -7685,7 +7824,7 @@ impl SheetApp {
                                                     }
 
                                                     // 简单的成功回合共享摘要行，展开后仍显示完整的按时间排序的记录。
-                                                    if !msg.tool_logs.is_empty() && (!has_timeline || compact_timeline) {
+                                                    if action_count > 0 && (!has_timeline || compact_timeline) {
                                                         let any_err = err_count > 0;
                                                         let tools_running = is_last
                                                             && ai_busy
@@ -7774,50 +7913,50 @@ impl SheetApp {
                                                                         if any_err {
                                                                             format!(
                                                                                 "Running sheet actions ({} done, {} failed)",
-                                                                                msg.tool_logs.len(),
+                                                                                action_count,
                                                                                 err_count
                                                                             )
                                                                         } else {
                                                                             format!(
                                                                                 "Running sheet actions ({} done)",
-                                                                                msg.tool_logs.len()
+                                                                                action_count
                                                                             )
                                                                         }
                                                                     } else if any_err {
                                                                         format!(
                                                                             "Ran {} sheet actions ({} failed)",
-                                                                            msg.tool_logs.len(),
+                                                                            action_count,
                                                                             err_count
                                                                         )
                                                                     } else {
                                                                         format!(
                                                                             "Completed {} sheet actions",
-                                                                            msg.tool_logs.len()
+                                                                            action_count
                                                                         )
                                                                     }
                                                                 } else if tools_running {
                                                                     if any_err {
                                                                         format!(
                                                                             "正在执行表格操作（已完成 {} 项，{} 项失败）",
-                                                                            msg.tool_logs.len(),
+                                                                            action_count,
                                                                             err_count
                                                                         )
                                                                     } else {
                                                                         format!(
                                                                             "正在执行表格操作（已完成 {} 项）",
-                                                                            msg.tool_logs.len()
+                                                                            action_count
                                                                         )
                                                                     }
                                                                 } else if any_err {
                                                                     format!(
                                                                         "已执行 {} 项表格操作（{} 项失败）",
-                                                                        msg.tool_logs.len(),
+                                                                        action_count,
                                                                         err_count
                                                                     )
                                                                 } else {
                                                                     format!(
                                                                         "已完成 {} 项表格操作",
-                                                                        msg.tool_logs.len()
+                                                                        action_count
                                                                     )
                                                                 };
                                                                 let hdr_fg = if tools_running {
@@ -7915,6 +8054,9 @@ impl SheetApp {
                                                                                         msg.tool_logs
                                                                                             .iter()
                                                                                             .enumerate()
+                                                                                            .filter(|(_, tl)| {
+                                                                                                !is_steer_tool_log(tl)
+                                                                                            })
                                                                                     {
                                                                                         draw_ai_tool_step(
                                                                                             ui,
@@ -7950,7 +8092,7 @@ impl SheetApp {
                                                                                     ),
                                                                                 );
                                                                         };
-                                                                    if msg.tool_logs.len() > 7 {
+                                                                    if action_count > 7 {
                                                                         egui::ScrollArea::vertical()
                                                                             .id_salt((
                                                                                 "ai_tools_scroll",
@@ -7982,6 +8124,37 @@ impl SheetApp {
                                                             pal,
                                                             anim_t,
                                                         );
+                                                    }
+
+                                                    if is_last && ai_busy {
+                                                        let applied_steers = msg
+                                                            .timeline
+                                                            .iter()
+                                                            .filter(|e| {
+                                                                matches!(
+                                                                    e.kind,
+                                                                    AiTimelineKind::Steer { .. }
+                                                                )
+                                                            })
+                                                            .count();
+                                                        for pending_steer in msg
+                                                            .tool_logs
+                                                            .iter()
+                                                            .filter_map(|l| steer_tool_log_text(l))
+                                                            .skip(applied_steers)
+                                                        {
+                                                            draw_ai_steer_card(
+                                                                ui,
+                                                                inner_card_w,
+                                                                pal,
+                                                                crate::i18n::pick(
+                                                                    "插话纠偏 · 等待生效",
+                                                                    "Steer · Pending",
+                                                                ),
+                                                                pending_steer,
+                                                                &[],
+                                                            );
+                                                        }
                                                     }
 
                                                     // c) 助手 Markdown 正文阅读流
@@ -9006,7 +9179,12 @@ impl SheetApp {
 }
 
 fn completed_action_timeline(msg: &AiMessage) -> bool {
-    if msg.tool_logs.len() < 2 {
+    let real_actions = msg
+        .tool_logs
+        .iter()
+        .filter(|l| !is_steer_tool_log(l))
+        .count();
+    if real_actions < 2 {
         return false;
     }
     let mut successful_actions = 0;
@@ -9020,7 +9198,7 @@ fn completed_action_timeline(msg: &AiMessage) -> bool {
             _ => return false,
         }
     }
-    successful_actions == msg.tool_logs.len()
+    successful_actions == real_actions
 }
 
 fn classify_tool_log(log: &str) -> (Icon, bool) {
@@ -9895,7 +10073,19 @@ fn ai_execution_mode_pill(
             ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
         }
         ui_kit::a11y_name(&seg_resp, lbl, true, Some(is_active));
-        if seg_resp.on_hover_text(ai_mode_ui_tip(mode)).clicked()
+        let tip = if is_active && !is_turbo && mode != persisted {
+            format!(
+                "{}\n{}",
+                ai_mode_ui_tip(mode),
+                crate::i18n::pick(
+                    "当前仅本次会话生效（未保存为默认）；再次点击即可保存为默认模式。",
+                    "Active for this session only (not saved as default); click again to save as default.",
+                ),
+            )
+        } else {
+            ai_mode_ui_tip(mode).to_owned()
+        };
+        if seg_resp.on_hover_text(tip).clicked()
             && (!is_active || (!is_turbo && mode != persisted))
         {
             clicked_mode = Some(mode);
@@ -10651,59 +10841,13 @@ fn draw_ai_timeline_list(
             AiTimelineKind::Steer {
                 text, attachments, ..
             } => {
-                let st_resp = egui::Frame::NONE
-                    .fill(pal.accent_tint)
-                    .stroke(Stroke::new(1.0_f32, pal.accent_border()))
-                    .corner_radius(f32::from(crate::tokens::surface::PILL_R))
-                    .inner_margin(egui::Margin {
-                        left: 11,
-                        right: 8,
-                        top: 5,
-                        bottom: 5,
-                    })
-                    .show(ui, |ui| {
-                        ui.set_width((inner_card_w - 21.0).max(60.0));
-                        ui.spacing_mut().item_spacing.y = 3.0;
-                        ui.horizontal(|ui| {
-                            ui.spacing_mut().item_spacing.x = 4.0;
-                            let (ir, _) =
-                                ui.allocate_exact_size(Vec2::splat(12.0), Sense::hover());
-                            ui_icons::draw(ui.painter(), ir, Icon::CommentNext, pal.brand_ink());
-                            ui.label(
-                                egui::RichText::new(crate::i18n::pick("插话纠偏", "Steer"))
-                                    .font(ui_kit::medium_in(ui.ctx(), 11.0))
-                                    .color(pal.brand_ink()),
-                            );
-                        });
-                        ui.add(
-                            egui::Label::new(
-                                egui::RichText::new(text).size(12.0).color(pal.text),
-                            )
-                            .selectable(true)
-                            .wrap(),
-                        );
-                        if !attachments.is_empty() {
-                            ui.add(
-                                egui::Label::new(
-                                    egui::RichText::new(format!(
-                                        "附带：{}",
-                                        attachments.join("、")
-                                    ))
-                                    .size(11.0)
-                                    .color(pal.text_weak),
-                                )
-                                .wrap(),
-                            );
-                        }
-                    });
-                let r = st_resp.response.rect;
-                ui.painter().rect_filled(
-                    Rect::from_min_max(
-                        egui::pos2(r.left() + 1.0, r.top() + 4.0),
-                        egui::pos2(r.left() + 4.0, r.bottom() - 4.0),
-                    ),
-                    1.5,
-                    pal.accent,
+                draw_ai_steer_card(
+                    ui,
+                    inner_card_w,
+                    pal,
+                    crate::i18n::pick("插话纠偏", "Steer"),
+                    text,
+                    attachments,
                 );
             }
             AiTimelineKind::ApprovalDenied {
@@ -10872,6 +11016,65 @@ fn draw_ai_timeline_list(
         }
     }
     toggled
+}
+
+fn draw_ai_steer_card(
+    ui: &mut egui::Ui,
+    inner_card_w: f32,
+    pal: crate::theme::ThemePalette,
+    header_label: &str,
+    text: &str,
+    attachments: &[String],
+) {
+    let st_resp = egui::Frame::NONE
+        .fill(pal.accent_tint)
+        .stroke(Stroke::new(1.0_f32, pal.accent_border()))
+        .corner_radius(f32::from(crate::tokens::surface::PILL_R))
+        .inner_margin(egui::Margin {
+            left: 11,
+            right: 8,
+            top: 5,
+            bottom: 5,
+        })
+        .show(ui, |ui| {
+            ui.set_width((inner_card_w - 21.0).max(60.0));
+            ui.spacing_mut().item_spacing.y = 3.0;
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 4.0;
+                let (ir, _) = ui.allocate_exact_size(Vec2::splat(12.0), Sense::hover());
+                ui_icons::draw(ui.painter(), ir, Icon::CommentNext, pal.brand_ink());
+                ui.label(
+                    egui::RichText::new(header_label)
+                        .font(ui_kit::medium_in(ui.ctx(), 11.0))
+                        .color(pal.brand_ink()),
+                );
+            });
+            ui.add(
+                egui::Label::new(egui::RichText::new(text).size(12.0).color(pal.text))
+                    .selectable(true)
+                    .wrap(),
+            );
+            if !attachments.is_empty() {
+                let att_txt = if crate::i18n::is_en() {
+                    format!("Attached: {}", attachments.join(", "))
+                } else {
+                    format!("附带：{}", attachments.join("、"))
+                };
+                ui.add(
+                    egui::Label::new(egui::RichText::new(att_txt).size(11.0).color(pal.text_weak))
+                        .wrap(),
+                );
+            }
+        });
+    let r = st_resp.response.rect;
+    ui.painter().rect_filled(
+        Rect::from_min_max(
+            egui::pos2(r.left() + 1.0, r.top() + 4.0),
+            egui::pos2(r.left() + 4.0, r.bottom() - 4.0),
+        ),
+        1.5,
+        pal.accent,
+    );
 }
 
 fn draw_ai_tool_step(

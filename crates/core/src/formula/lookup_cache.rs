@@ -4583,6 +4583,21 @@ impl SharedCondColumn {
 pub(crate) type ApproxPosResult = (Option<Arc<Vec<usize>>>, bool);
 pub(crate) type XLookupSortedIndex = Arc<Vec<(FValue, usize, usize)>>;
 
+const MAX_APPROX_BYTES: usize = 128 * 1024 * 1024;
+const MAX_APPROX_COLS: usize = 32;
+
+#[inline]
+fn approx_bytes_limit() -> usize {
+    #[cfg(test)]
+    {
+        crate::capacity::expansion_cost::limit("approx.bytes", MAX_APPROX_BYTES)
+    }
+    #[cfg(not(test))]
+    {
+        MAX_APPROX_BYTES
+    }
+}
+
 /// Persistent single-column cache for approximate lookups (`VLOOKUP(..., TRUE)`, `MATCH(..., 1/-1)`,
 /// `LOOKUP`, and `XLOOKUP`/`XMATCH` approximate & binary modes).
 /// Validated across unrelated sheet edits via `Arc::ptr_eq` on 256-row `ColSlab`s!
@@ -4597,6 +4612,7 @@ pub(crate) struct SharedApproxCol {
     bool_pos: OnceLock<ApproxPosResult>,
     any_pos: OnceLock<ApproxPosResult>,
     xlookup_sorted: OnceLock<XLookupSortedIndex>,
+    owner: std::sync::Weak<SharedLookupState>,
 }
 
 impl SharedApproxCol {
@@ -4610,20 +4626,63 @@ impl SharedApproxCol {
             super::functions::LookupKind::Bool => &self.bool_pos,
             super::functions::LookupKind::AnyNonError => &self.any_pos,
         };
-        slot.get_or_init(|| {
+        let was_init = slot.get().is_some();
+        let res = slot.get_or_init(|| {
             let (p, desc) = kind.positions_with_desc_sorted(&self.data, self.len, 1);
             (p.map(Arc::new), desc)
-        })
+        });
+        if !was_init {
+            self.sync_owner_approx_bytes();
+        }
+        res
     }
 
     pub(crate) fn xlookup_sorted(&self) -> &XLookupSortedIndex {
-        self.xlookup_sorted.get_or_init(|| {
+        let was_init = self.xlookup_sorted.get().is_some();
+        let res = self.xlookup_sorted.get_or_init(|| {
             Arc::new(super::functions::xlookup_build_sorted_index(
                 &self.data,
                 self.len,
                 1,
             ))
-        })
+        });
+        if !was_init {
+            self.sync_owner_approx_bytes();
+        }
+        res
+    }
+
+    fn sync_owner_approx_bytes(&self) {
+        let Some(state) = self.owner.upgrade() else {
+            return;
+        };
+        let Ok(mut guard) = state.caches.lock() else {
+            return;
+        };
+        let max_bytes = approx_bytes_limit();
+        let mut target_pos = None;
+        for (idx, entry) in guard.approx.iter_mut().enumerate() {
+            if std::ptr::eq(Arc::as_ptr(&entry.col), self as *const SharedApproxCol) {
+                entry.bytes = entry.col.approx_bytes();
+                target_pos = Some(idx);
+                break;
+            }
+        }
+        let Some(pos) = target_pos else {
+            return;
+        };
+        if guard.approx[pos].bytes > max_bytes {
+            guard.approx.remove(pos);
+            return;
+        }
+        if let Some(updated) = guard.approx.remove(pos) {
+            guard.approx.push_back(updated);
+        }
+        while guard.approx.len() > 1
+            && guard.approx.iter().map(|e| e.bytes).sum::<usize>() > max_bytes
+        {
+            guard.approx.pop_front();
+        }
     }
 
     fn slabs_match(&self, slabs: &[Option<Arc<ColSlab>>]) -> bool {
@@ -4640,8 +4699,17 @@ impl SharedApproxCol {
     }
 
     fn approx_bytes(&self) -> usize {
+        let pos_bytes = |cell: &OnceLock<ApproxPosResult>| {
+            cell.get()
+                .and_then(|(p, _)| p.as_ref())
+                .map_or(0, |v| v.capacity() * std::mem::size_of::<usize>())
+        };
         self.len * std::mem::size_of::<FValue>()
             + self.slabs.capacity() * std::mem::size_of::<Option<Arc<ColSlab>>>()
+            + pos_bytes(&self.num_pos)
+            + pos_bytes(&self.text_pos)
+            + pos_bytes(&self.bool_pos)
+            + pos_bytes(&self.any_pos)
             + self
                 .xlookup_sorted
                 .get()
@@ -5324,8 +5392,7 @@ impl SharedLookup {
         range: RangeKey,
         eval_scope: &LookupEvalScope<'_>,
     ) -> Option<(Arc<SharedApproxCol>, usize)> {
-        const MAX_APPROX_BYTES: usize = 128 * 1024 * 1024;
-        const MAX_APPROX_COLS: usize = 32;
+        let max_approx_bytes = approx_bytes_limit();
 
         let (si, r1_i, c1_i, r2_i, c2_i) = range;
         if c1_i != c2_i || r1_i < 0 || c1_i < 0 || r2_i < r1_i {
@@ -5549,12 +5616,16 @@ impl SharedLookup {
             bool_pos: OnceLock::new(),
             any_pos: OnceLock::new(),
             xlookup_sorted: OnceLock::new(),
+            owner: Arc::downgrade(&self.0),
         });
         let bytes = built.approx_bytes();
-        if bytes <= MAX_APPROX_BYTES
+        if bytes <= max_approx_bytes
             && let Ok(mut guard) = self.0.caches.lock()
         {
             const MAX_PER_KEY: usize = 2;
+            for entry in guard.approx.iter_mut() {
+                entry.bytes = entry.col.approx_bytes();
+            }
             let mut same = guard.approx.iter().filter(|e| e.key == range).count();
             while same >= MAX_PER_KEY {
                 if let Some(pos) = guard.approx.iter().position(|e| e.key == range) {
@@ -5567,7 +5638,7 @@ impl SharedLookup {
             while !guard.approx.is_empty()
                 && (guard.approx.len() >= MAX_APPROX_COLS
                     || bytes + guard.approx.iter().map(|e| e.bytes).sum::<usize>()
-                        > MAX_APPROX_BYTES)
+                        > max_approx_bytes)
             {
                 guard.approx.pop_front();
             }
@@ -7147,5 +7218,184 @@ mod tests {
                 .get_or_build_vertical_status(&sheet, range, &LookupEvalScope::UNSCOPED),
             VerticalBuildResult::Ineligible
         ));
+    }
+}
+
+#[cfg(test)]
+mod m5p3b_tests {
+    use crate::{Cell, Value, Workbook};
+
+    // #80: SharedApproxCol lazy xlookup_sorted build must sync ApproxEntry.bytes and trim excess capacity.
+    #[test]
+    fn m5p3b_80_approx_cache_updates_budget_after_lazy_sorted_index() {
+        let mut wb = Workbook::new_blank();
+        for r in 0..1024u32 {
+            wb.sheets[0].set(
+                r,
+                0,
+                Cell {
+                    value: Value::Number(((r / 64) + 1) as f64),
+                    formula: None,
+                },
+            );
+        }
+        // Start with binary XMATCH (search_mode=2), which populates SharedApproxCol without xlookup_sorted.
+        wb.sheets[0].set(
+            0,
+            1,
+            Cell {
+                value: Value::Empty,
+                formula: Some("=XMATCH(7.5,A1:A1024,1,2)".into()),
+            },
+        );
+        crate::formula::recalc_all_force(&mut wb);
+        let bin_pos = match wb.sheets[0].value(0, 1) {
+            Value::Number(v) => v,
+            other => panic!("binary XMATCH expected Number, got {other:?}"),
+        };
+        assert!(
+            (449.0..=512.0).contains(&bin_pos),
+            "binary XMATCH position {bin_pos} outside 449..=512"
+        );
+        {
+            let guard = wb.sheets[0].shared_lookup.0.caches.lock().unwrap();
+            assert_eq!(guard.approx.len(), 1);
+            let entry = &guard.approx[0];
+            assert!(
+                entry.col.xlookup_sorted.get().is_none(),
+                "binary search must not eagerly allocate xlookup_sorted"
+            );
+            assert_eq!(entry.bytes, entry.col.approx_bytes());
+        }
+
+        // Transition to forward (1) and reverse (-1) approximate XMATCH on the same column.
+        wb.sheets[0].set(
+            1,
+            1,
+            Cell {
+                value: Value::Empty,
+                formula: Some("=XMATCH(7.5,A1:A1024,1,1)".into()),
+            },
+        );
+        wb.sheets[0].set(
+            2,
+            1,
+            Cell {
+                value: Value::Empty,
+                formula: Some("=XMATCH(7.5,A1:A1024,1,-1)".into()),
+            },
+        );
+        crate::formula::recalc_all_force(&mut wb);
+        assert_eq!(wb.sheets[0].value(1, 1), Value::Number(449.0));
+        assert_eq!(wb.sheets[0].value(2, 1), Value::Number(512.0));
+        {
+            let guard = wb.sheets[0].shared_lookup.0.caches.lock().unwrap();
+            assert_eq!(guard.approx.len(), 1);
+            let entry = &guard.approx[0];
+            let sorted = entry
+                .col
+                .xlookup_sorted
+                .get()
+                .expect("forward/reverse approximate XMATCH must populate xlookup_sorted");
+            assert_eq!(sorted.len(), 16);
+            assert!(
+                sorted.capacity() <= sorted.len() * 2,
+                "deduplicated xlookup_sorted retained bloated capacity {} for {} unique keys",
+                sorted.capacity(),
+                sorted.len()
+            );
+            assert_eq!(
+                entry.bytes,
+                entry.col.approx_bytes(),
+                "ApproxEntry.bytes ({}) drifted from live approx_bytes() ({}) after lazy xlookup_sorted init",
+                entry.bytes,
+                entry.col.approx_bytes()
+            );
+        }
+
+        // Unrelated edit reuse + inserting another approximate column must keep all entries accounted.
+        wb.sheets[0].set(
+            0,
+            2,
+            Cell {
+                value: Value::Number(99.0),
+                formula: None,
+            },
+        );
+        for r in 0..1024u32 {
+            wb.sheets[0].set(
+                r,
+                3,
+                Cell {
+                    value: Value::Number(((r / 64) + 1) as f64),
+                    formula: None,
+                },
+            );
+        }
+        wb.sheets[0].set(
+            0,
+            4,
+            Cell {
+                value: Value::Empty,
+                formula: Some("=XMATCH(7.5,D1:D1024,1,1)".into()),
+            },
+        );
+        crate::formula::recalc_all_force(&mut wb);
+        assert_eq!(wb.sheets[0].value(1, 1), Value::Number(449.0));
+        assert_eq!(wb.sheets[0].value(2, 1), Value::Number(512.0));
+        assert_eq!(wb.sheets[0].value(0, 4), Value::Number(449.0));
+        {
+            let guard = wb.sheets[0].shared_lookup.0.caches.lock().unwrap();
+            assert_eq!(guard.approx.len(), 2);
+            for entry in &guard.approx {
+                assert_eq!(entry.bytes, entry.col.approx_bytes());
+            }
+        }
+
+        // Lazy xlookup_sorted build must also trigger budget eviction when total exceeds cap.
+        let mut evict_sheet = crate::Sheet::new("Evict");
+        for r in 0..1024u32 {
+            evict_sheet.set(
+                r,
+                0,
+                Cell {
+                    value: Value::Number(r as f64),
+                    formula: None,
+                },
+            );
+            evict_sheet.set(
+                r,
+                1,
+                Cell {
+                    value: Value::Number((r + 2000) as f64),
+                    formula: None,
+                },
+            );
+        }
+        let (ac1, _) = evict_sheet
+            .shared_lookup
+            .get_or_build_approx_col(&evict_sheet, (0, 0, 0, 1023, 0), &super::LookupEvalScope::UNSCOPED)
+            .unwrap();
+        let (ac2, _) = evict_sheet
+            .shared_lookup
+            .get_or_build_approx_col(&evict_sheet, (0, 0, 1, 1023, 1), &super::LookupEvalScope::UNSCOPED)
+            .unwrap();
+        let base_one = ac1.approx_bytes();
+        let sorted_extra = 1024 * std::mem::size_of::<(super::FValue, usize, usize)>();
+        let tight_cap = base_one + sorted_extra + base_one / 2;
+        assert!(base_one * 2 < tight_cap);
+        assert!(base_one * 2 + sorted_extra > tight_cap);
+        crate::capacity::expansion_cost::observe(Some(("approx.bytes", tight_cap)), || {
+            let s = ac2.xlookup_sorted();
+            assert_eq!(s.len(), 1024);
+        });
+        {
+            let guard = evict_sheet.shared_lookup.0.caches.lock().unwrap();
+            let total: usize = guard.approx.iter().map(|e| e.bytes).sum();
+            assert_eq!(guard.approx.len(), 1, "older approx entry must be evicted after lazy sorted growth");
+            assert!(std::sync::Arc::ptr_eq(&guard.approx[0].col, &ac2));
+            assert_eq!(guard.approx[0].bytes, guard.approx[0].col.approx_bytes());
+            assert!(total <= tight_cap, "approx cache total {total} exceeded cap {tight_cap}");
+        }
     }
 }

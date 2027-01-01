@@ -2199,9 +2199,16 @@ fn draw_sparkline(
     let lo_col = if bw { [100, 100, 100] } else { [234, 88, 12] };
 
     let zero_y = iy + ih * ((0.0 - vmin) / span).clamp(0.0, 1.0) as f32;
-    if sp.axis || sp.kind == SparkKind::WinLoss {
-        out.lines
-            .push((ix, zero_y, ix + iw, zero_y, 0.4, [150, 150, 150]));
+    let mid_y = iy + ih * 0.5;
+    if sp.axis {
+        let axis_y = match sp.kind {
+            SparkKind::WinLoss => Some(mid_y),
+            SparkKind::Column => Some(zero_y),
+            SparkKind::Line => (vmin <= 0.0 && vmax >= 0.0).then_some(zero_y),
+        };
+        if let Some(ay) = axis_y {
+            out.lines.push((ix, ay, ix + iw, ay, 0.4, [150, 150, 150]));
+        }
     }
 
     let (hi_idx, lo_idx) = {
@@ -2277,7 +2284,6 @@ fn draw_sparkline(
         SparkKind::Column | SparkKind::WinLoss => {
             let slot = iw / n as f32;
             let bw_bar = (slot * 0.72).max(1.0);
-            let mid_y = iy + ih * 0.5;
             for (i, v_opt) in vals.iter().enumerate() {
                 let v = match v_opt {
                     Some(v) if v.is_finite() => *v,
@@ -6571,13 +6577,23 @@ fn emit_out_to_pdf_page(doc: &mut Doc, out: Out) {
             crate::image_embed::pdf_picture(&name, &ext, &bytes, crop)
         {
             let pdf_crop = (has_crop && !baked_crop).then_some(crop);
+            let effective_orientation = if baked_crop { 1 } else { orientation };
             let name = doc.add_image_with_baked_crop(img, baked_crop);
             if let Some(data) = mask {
                 doc.set_image_mask(&name, data);
             }
-            doc.set_image_orientation(&name, orientation);
+            doc.set_image_orientation(&name, effective_orientation);
             doc.page_mut().image_oriented(
-                &name, x, y, w, h, pdf_crop, rot_deg, flip_h, flip_v, orientation,
+                &name,
+                x,
+                y,
+                w,
+                h,
+                pdf_crop,
+                rot_deg,
+                flip_h,
+                flip_v,
+                effective_orientation,
             );
         } else if w > 0. && h > 0. {
             // A corrupt frame or decoder limit should be visible on the exported page.

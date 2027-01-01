@@ -439,6 +439,8 @@ impl HostSnapshotCache {
                 {
                     let mut st = lock_unpoison(&flight.state);
                     st.followers = st.followers.saturating_add(1);
+                    #[cfg(test)]
+                    flight.cvar.notify_all();
                 }
                 LookupOutcome::Follow(flight)
             } else {
@@ -586,6 +588,38 @@ impl HostSnapshotCache {
     #[cfg(test)]
     pub(crate) fn set_ttl_for_test(&self, idle_ttl: Duration) {
         lock_unpoison(&self.inner).idle_ttl = idle_ttl;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn wait_for_in_flight_followers(
+        &self,
+        key: SnapshotCacheKey,
+        min_followers: usize,
+        timeout: Duration,
+    ) -> bool {
+        let deadline = Instant::now() + timeout;
+        let flight = loop {
+            let found = lock_unpoison(&self.inner).in_flight.get(&key).cloned();
+            if let Some(flight) = found {
+                break flight;
+            }
+            if Instant::now() >= deadline {
+                return false;
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        };
+        let mut st = lock_unpoison(&flight.state);
+        while st.followers < min_followers && !st.finished && !st.aborted {
+            let Some(rem) = deadline.checked_duration_since(Instant::now()) else {
+                return false;
+            };
+            let (g, _) = flight
+                .cvar
+                .wait_timeout(st, rem)
+                .unwrap_or_else(|e| e.into_inner());
+            st = g;
+        }
+        st.followers >= min_followers
     }
 
     /// Total prepared payload bytes currently retained in the cache.
@@ -1640,12 +1674,14 @@ mod tests {
         };
         let builds = Arc::new(AtomicUsize::new(0));
         let barrier = Arc::new(Barrier::new(10));
+        let chunk0_seen = Arc::new((Mutex::new(0usize), Condvar::new()));
 
         let mut handles = Vec::with_capacity(10);
         for _ in 0..10 {
             let c = cache.clone();
             let b = Arc::clone(&builds);
             let bar = Arc::clone(&barrier);
+            let c0 = Arc::clone(&chunk0_seen);
             handles.push(std::thread::spawn(move || {
                 bar.wait();
                 let mut got = Vec::new();
@@ -1656,13 +1692,38 @@ mod tests {
                         for idx in 0..5 {
                             emit(make_payload(&format!("chunk-{idx}"), 128));
                             if idx == 0 {
-                                // Keep the flight open briefly so concurrent followers stream live.
-                                std::thread::sleep(Duration::from_millis(20));
+                                // Synchronize on all 9 followers subscribing and receiving chunk 0
+                                // before producing the rest so coalescing is deterministic.
+                                assert!(
+                                    c.wait_for_in_flight_followers(
+                                        key_v1,
+                                        9,
+                                        Duration::from_secs(3),
+                                    ),
+                                    "all 9 concurrent followers must subscribe to the same in-flight build"
+                                );
+                                let deadline = Instant::now() + Duration::from_secs(3);
+                                let mut seen = lock_unpoison(&c0.0);
+                                while *seen < 10 {
+                                    let rem = deadline
+                                        .checked_duration_since(Instant::now())
+                                        .expect("all 10 joiners must receive chunk 0 while in-flight");
+                                    seen = c0
+                                        .1
+                                        .wait_timeout(seen, rem)
+                                        .unwrap_or_else(|e| e.into_inner())
+                                        .0;
+                                }
                             }
                         }
                     },
                     |chunk| {
                         got.push(chunk);
+                        if got.len() == 1 {
+                            let mut seen = lock_unpoison(&c0.0);
+                            *seen += 1;
+                            c0.1.notify_all();
+                        }
                         true
                     },
                 );
@@ -1919,11 +1980,13 @@ mod tests {
         };
         let oversized_builds = Arc::new(AtomicUsize::new(0));
         let bar = Arc::new(Barrier::new(2));
+        let chunk0_seen = Arc::new((Mutex::new(0usize), Condvar::new()));
         let mut hs = Vec::new();
         for _ in 0..2 {
             let c = cache.clone();
             let ob = Arc::clone(&oversized_builds);
             let b = Arc::clone(&bar);
+            let c0 = Arc::clone(&chunk0_seen);
             hs.push(std::thread::spawn(move || {
                 b.wait();
                 let mut got = Vec::new();
@@ -1932,20 +1995,56 @@ mod tests {
                     |emit| {
                         ob.fetch_add(1, Ordering::SeqCst);
                         emit(make_payload("big-0", 1_500));
-                        std::thread::sleep(Duration::from_millis(15));
+                        // Wait until the follower has actually subscribed to `in_flight` AND
+                        // observed the first chunk before emitting the second chunk.
+                        assert!(
+                            c.wait_for_in_flight_followers(
+                                oversized_key,
+                                1,
+                                Duration::from_secs(3),
+                            ),
+                            "follower must subscribe to in-flight oversized build"
+                        );
+                        let deadline = Instant::now() + Duration::from_secs(3);
+                        let mut seen = lock_unpoison(&c0.0);
+                        while *seen < 2 {
+                            let rem = deadline
+                                .checked_duration_since(Instant::now())
+                                .expect("both readers must observe first chunk while build is in-flight");
+                            seen = c0
+                                .1
+                                .wait_timeout(seen, rem)
+                                .unwrap_or_else(|e| e.into_inner())
+                                .0;
+                        }
+                        drop(seen);
                         emit(make_payload("big-1", 1_500));
                     },
                     |chunk| {
                         got.push(chunk);
+                        if got.len() == 1 {
+                            let mut seen = lock_unpoison(&c0.0);
+                            *seen += 1;
+                            c0.1.notify_all();
+                        }
                         true
                     },
                 );
                 assert!(ok);
-                got.len()
+                got
             }));
         }
-        for h in hs {
-            assert_eq!(h.join().expect("oversized joiner"), 2);
+        let oversized_results: Vec<Vec<Arc<PreparedPayload>>> = hs
+            .into_iter()
+            .map(|h| h.join().expect("oversized joiner"))
+            .collect();
+        assert_eq!(oversized_results[0].len(), 2);
+        assert_eq!(oversized_results[1].len(), 2);
+        for (a, b) in oversized_results[0].iter().zip(oversized_results[1].iter()) {
+            assert!(
+                Arc::ptr_eq(a, b),
+                "both readers must share the exact same Arc chunks from one in-flight build"
+            );
         }
         assert_eq!(oversized_builds.load(Ordering::SeqCst), 1);
         assert!(cache.cached_bytes() <= cap);
@@ -2340,7 +2439,8 @@ mod tests {
         // Bounded channel of size 2 simulates a slow leader whose intro channel fills immediately.
         let (leader_tx, leader_rx) = std::sync::mpsc::sync_channel::<Arc<PreparedPayload>>(2);
         let (started_tx, started_rx) = std::sync::mpsc::channel::<()>();
-        let (follower_joined_tx, follower_joined_rx) = std::sync::mpsc::channel::<()>();
+        let (follower_first_chunk_tx, follower_first_chunk_rx) =
+            std::sync::mpsc::sync_channel::<()>(1);
         let build_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
 
         let c_leader = cache.clone();
@@ -2350,9 +2450,15 @@ mod tests {
                 key,
                 |emit| {
                     bc.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+                    // Emit chunk 0 (uses 1 of 2 leader_tx slots without blocking) and wait
+                    // until the follower has both subscribed to `in_flight` AND received chunk 0.
+                    let line0 = "{\"t\":\"Watermark\",\"seq\":0}";
+                    emit(sheetcore::wire::prepare_payload(line0, false));
                     let _ = started_tx.send(());
-                    let _ = follower_joined_rx.recv();
-                    for i in 0..total_chunks {
+                    follower_first_chunk_rx
+                        .recv_timeout(Duration::from_secs(3))
+                        .expect("follower must observe chunk 0 before leader emits remaining chunks");
+                    for i in 1..total_chunks {
                         let line = format!("{{\"t\":\"Watermark\",\"seq\":{i}}}");
                         emit(sheetcore::wire::prepare_payload(&line, false));
                     }
@@ -2368,7 +2474,7 @@ mod tests {
             )
         });
 
-        started_rx.recv().unwrap();
+        started_rx.recv_timeout(Duration::from_secs(3)).unwrap();
         let c_follower = cache.clone();
         let (follower_done_tx, follower_done_rx) = std::sync::mpsc::channel::<Vec<u64>>();
         let follower_handle = std::thread::spawn(move || {
@@ -2380,6 +2486,9 @@ mod tests {
                 |chunk| {
                     if let Msg::Watermark { seq, .. } = decode_prepared_msg(&chunk) {
                         seqs.push(seq);
+                        if seq == 0 {
+                            let _ = follower_first_chunk_tx.send(());
+                        }
                     }
                     true
                 },
@@ -2387,9 +2496,11 @@ mod tests {
             assert!(ok);
             let _ = follower_done_tx.send(seqs);
         });
-        // Give follower a moment to register on `in_flight`, then let build_fn proceed.
-        std::thread::sleep(Duration::from_millis(10));
-        let _ = follower_joined_tx.send(());
+        // Synchronize on real `in_flight` follower subscription instead of sleeping.
+        assert!(
+            cache.wait_for_in_flight_followers(key, 1, Duration::from_secs(3)),
+            "follower must deterministically subscribe to the in-flight leader build"
+        );
 
         // CRITICAL F34 ASSERTION: follower MUST finish receiving ALL 12 chunks BEFORE we ever
         // read a single item from `leader_rx` (whose capacity is only 2)!

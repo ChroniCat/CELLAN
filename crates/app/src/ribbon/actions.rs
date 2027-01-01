@@ -2175,18 +2175,28 @@ impl SheetApp {
                 // 冻结当前单元格上方的行与左侧的列（和 Excel 的「冻结窗格」一致，与拆分互斥）
                 let si = self.sheet_idx;
                 let (r, c) = self.sel;
-                let target = if r == 0 && c == 0 { None } else { Some((r, c)) };
-                if self
-                    .commit_peer_eq_meta(si, "冻结窗格", sheetcore::sync::SheetMetaKind::Freeze(target))
-                    .is_ok()
+                if r > crate::structural_ops::MAX_FREEZE_ROWS
+                    || c > crate::structural_ops::MAX_FREEZE_COLS
                 {
-                    self.doc.view.split_panes = None;
-                    self.doc.view.split_scroll = egui::Vec2::ZERO;
-                    self.status = if r == 0 && c == 0 {
-                        "已取消冻结".into()
-                    } else {
-                        format!("冻结在 {}：上方 {} 行、左侧 {} 列", cell_name(r, c), r, c)
-                    };
+                    self.status = format!(
+                        "最多支持冻结上方 {} 行、左侧 {} 列",
+                        crate::structural_ops::MAX_FREEZE_ROWS,
+                        crate::structural_ops::MAX_FREEZE_COLS
+                    );
+                } else {
+                    let target = if r == 0 && c == 0 { None } else { Some((r, c)) };
+                    if self
+                        .commit_peer_eq_meta(si, "冻结窗格", sheetcore::sync::SheetMetaKind::Freeze(target))
+                        .is_ok()
+                    {
+                        self.doc.view.split_panes = None;
+                        self.doc.view.split_scroll = egui::Vec2::ZERO;
+                        self.status = if r == 0 && c == 0 {
+                            "已取消冻结".into()
+                        } else {
+                            format!("冻结在 {}：上方 {} 行、左侧 {} 列", cell_name(r, c), r, c)
+                        };
+                    }
                 }
             }
             // UI-30：旧「页面布局」菜单里的并排比较，搬到视图页签的窗口组

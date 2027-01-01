@@ -25,7 +25,8 @@ use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::sync::{
     Arc,
-    atomic::{AtomicUsize, Ordering},
+    atomic::{AtomicBool, AtomicUsize, Ordering},
+    mpsc,
 };
 use std::thread;
 use std::time::{Duration, Instant};
@@ -78,6 +79,118 @@ fn read_http_request_body(stream: &mut TcpStream) -> Vec<u8> {
         raw.extend_from_slice(&buf[..n]);
     }
     raw[header_end..header_end + content_len].to_vec()
+}
+
+fn try_read_http_request_body(stream: &mut TcpStream) -> Option<Vec<u8>> {
+    stream
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .ok()?;
+    let mut raw = Vec::new();
+    let mut buf = [0u8; 4096];
+    let header_end = loop {
+        let n = stream.read(&mut buf).ok()?;
+        if n == 0 {
+            return None;
+        }
+        raw.extend_from_slice(&buf[..n]);
+        if let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+            break pos + 4;
+        }
+    };
+    let headers = String::from_utf8_lossy(&raw[..header_end]);
+    let content_len = headers
+        .lines()
+        .find_map(|l| {
+            let (k, v) = l.split_once(':')?;
+            k.eq_ignore_ascii_case("Content-Length")
+                .then(|| v.trim().parse::<usize>().ok())
+                .flatten()
+        })
+        .unwrap_or(0);
+    while raw.len() < header_end + content_len {
+        let n = stream.read(&mut buf).ok()?;
+        if n == 0 {
+            break;
+        }
+        raw.extend_from_slice(&buf[..n]);
+    }
+    Some(raw[header_end..raw.len().min(header_end + content_len)].to_vec())
+}
+
+struct MockStallServer {
+    port: u16,
+    req_rx: mpsc::Receiver<()>,
+    accepted: Arc<AtomicUsize>,
+    stop: Arc<AtomicBool>,
+    handle: Option<thread::JoinHandle<()>>,
+}
+
+impl MockStallServer {
+    fn spawn() -> Self {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        listener.set_nonblocking(true).unwrap();
+        let (req_tx, req_rx) = mpsc::channel();
+        let accepted = Arc::new(AtomicUsize::new(0));
+        let stop = Arc::new(AtomicBool::new(false));
+        let accepted_srv = Arc::clone(&accepted);
+        let stop_srv = Arc::clone(&stop);
+        let handle = thread::spawn(move || {
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while !stop_srv.load(Ordering::Acquire) && Instant::now() < deadline {
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        accepted_srv.fetch_add(1, Ordering::SeqCst);
+                        let _ = stream.set_nonblocking(false);
+                        if try_read_http_request_body(&mut stream).is_some() {
+                            let _ = req_tx.send(());
+                        }
+                        while !stop_srv.load(Ordering::Acquire) && Instant::now() < deadline {
+                            thread::sleep(Duration::from_millis(10));
+                        }
+                        break;
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+        Self {
+            port,
+            req_rx,
+            accepted,
+            stop,
+            handle: Some(handle),
+        }
+    }
+
+    fn wait_request_received(&self, timeout: Duration) {
+        self.req_rx
+            .recv_timeout(timeout)
+            .expect("mock stall server must receive in-flight request before cancellation");
+    }
+
+    fn accepted_count(&self) -> usize {
+        self.accepted.load(Ordering::SeqCst)
+    }
+
+    fn stop_and_join(mut self) {
+        self.stop.store(true, Ordering::Release);
+        if let Some(h) = self.handle.take() {
+            h.join().unwrap();
+        }
+    }
+}
+
+impl Drop for MockStallServer {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Release);
+        if let Some(h) = self.handle.take() {
+            let _ = h.join();
+        }
+    }
 }
 
 fn send_sse_text(stream: &mut TcpStream, content: &str) {
@@ -308,29 +421,31 @@ fn translate_loopback_cancel_and_batch_error_isolation_and_retry() {
     assert_eq!(panel.batch_error_count(), 0);
 
     // Part 2: Cancellation mid-stream aborts cleanly without touching workbook.
-    let stall_listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    let stall_port = stall_listener.local_addr().unwrap().port();
-    let stall_server = thread::spawn(move || {
-        if let Ok((mut stream, _)) = stall_listener.accept() {
-            let _ = read_http_request_body(&mut stream);
-            thread::sleep(Duration::from_millis(600));
-        }
-    });
+    // Synchronize on explicit request-received signal and bound server lifetime with stop flag.
+    let stall_server = MockStallServer::spawn();
     let mut cancel_panel =
-        TranslatePanel::new(app.wb.sheets[0].identity, loopback_ai_config(stall_port));
+        TranslatePanel::new(app.wb.sheets[0].identity, loopback_ai_config(stall_server.port));
     cancel_panel.settle_collect(&app.split_view(), 0, &app.sel_rects());
     cancel_panel
         .start_translation(&app.split_view(), 0, &app.sel_rects())
         .unwrap();
+    stall_server.wait_request_received(Duration::from_secs(5));
     assert!(cancel_panel.is_running());
-    thread::sleep(Duration::from_millis(40));
     cancel_panel.stop_translation();
     let t0 = Instant::now();
     cancel_panel.wait_translation();
     assert!(t0.elapsed() < Duration::from_secs(3), "cancel should abort promptly");
+    assert!(!cancel_panel.is_running());
     assert_eq!(cancel_panel.translated_unique_count(), 0);
+    assert_eq!(cancel_panel.batch_error_count(), 0);
     assert_eq!(app.undo.depth(), (0, 0));
-    let _ = stall_server.join();
+    assert_eq!(stall_server.accepted_count(), 1);
+    let join_t0 = Instant::now();
+    stall_server.stop_and_join();
+    assert!(
+        join_t0.elapsed() < Duration::from_secs(2),
+        "stall server must exit promptly on stop signal"
+    );
 }
 
 #[test]
@@ -740,4 +855,42 @@ fn h16_translate_panel_body_uses_lightweight_check_without_calling_build_commit_
         "stale sheet must be rejected by check_can_apply"
     );
     assert_eq!(panel.build_commit_calls(), 0);
+}
+
+#[test]
+fn m5p3d2_1436_cancel_before_first_request_finishes_cleanly_without_hanging() {
+    let _env = TestEnv::new("m5p3d2-1436-cancel-early");
+    let ctx = egui::Context::default();
+    let mut app = new_app(&ctx);
+    seed_department_sheet(&mut app);
+    app.sel = (1, 0);
+    app.sel_end = (4, 0);
+
+    let stall_server = MockStallServer::spawn();
+    let mut panel =
+        TranslatePanel::new(app.wb.sheets[0].identity, loopback_ai_config(stall_server.port));
+    panel.settle_collect(&app.split_view(), 0, &app.sel_rects());
+    panel
+        .start_translation(&app.split_view(), 0, &app.sel_rects())
+        .unwrap();
+    // Cancel immediately without waiting for request 1 to arrive at the server.
+    panel.stop_translation();
+    let t0 = Instant::now();
+    panel.wait_translation();
+    assert!(
+        t0.elapsed() < Duration::from_secs(3),
+        "immediate cancel before first request must finish promptly"
+    );
+    assert!(!panel.is_running());
+    assert_eq!(panel.translated_unique_count(), 0);
+    assert_eq!(panel.batch_error_count(), 0);
+    assert_eq!(app.undo.depth(), (0, 0));
+    assert!(stall_server.accepted_count() <= 1);
+
+    let join_t0 = Instant::now();
+    stall_server.stop_and_join();
+    assert!(
+        join_t0.elapsed() < Duration::from_secs(2),
+        "mock server must shut down promptly even when zero requests were accepted"
+    );
 }

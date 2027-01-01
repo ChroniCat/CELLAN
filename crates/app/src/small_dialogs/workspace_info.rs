@@ -38,6 +38,7 @@ pub(crate) fn draw_undo_history_popup(
         return None;
     }
     let en = crate::i18n::is_en();
+    let hover_id = egui::Id::new("undo_hist_hover");
     let mut pick: Option<usize> = None;
     let mut hover_idx: Option<usize> = None;
     let area = egui::Area::new(egui::Id::new("qat_undo_history"))
@@ -47,8 +48,7 @@ pub(crate) fn draw_undo_history_popup(
             ui_kit::popup_frame(ui.style()).show(ui, |ui| {
                 ui.set_width(if en { 230.0_f32 } else { 210.0_f32 });
                 let pal = theme::palette();
-                let cur_hover: Option<usize> =
-                    ui.data(|d| d.get_temp(egui::Id::new("undo_hist_hover")));
+                let cur_hover: Option<usize> = ui.data(|d| d.get_temp::<usize>(hover_id));
                 ui.scope(|ui| {
                     let base_widgets = ui.visuals().widgets.clone();
                     ui_kit::style_list_scrollbar(ui);
@@ -83,7 +83,15 @@ pub(crate) fn draw_undo_history_popup(
                             }
                         });
                 });
-                ui.data_mut(|d| d.insert_temp(egui::Id::new("undo_hist_hover"), hover_idx));
+                ui.data_mut(|d| match hover_idx {
+                    Some(h) => d.insert_temp::<usize>(hover_id, h),
+                    None => {
+                        let _ = d.remove_temp::<usize>(hover_id);
+                    }
+                });
+                if hover_idx != cur_hover {
+                    ui.ctx().request_repaint();
+                }
                 ui.separator();
                 let n = hover_idx.map(|h| h + 1).unwrap_or(1);
                 let summary = if en {
@@ -102,6 +110,7 @@ pub(crate) fn draw_undo_history_popup(
             });
         });
     if let Some(steps) = pick {
+        ctx.data_mut(|d| d.remove_temp::<usize>(hover_id));
         *popup = None;
         return Some((!is_undo, steps));
     }
@@ -111,6 +120,7 @@ pub(crate) fn draw_undo_history_popup(
                 .input(|i| i.pointer.interact_pos())
                 .is_some_and(|p| !area.response.rect.contains(p)))
     {
+        ctx.data_mut(|d| d.remove_temp::<usize>(hover_id));
         *popup = None;
     }
     None

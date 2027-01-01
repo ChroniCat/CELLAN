@@ -1088,9 +1088,6 @@ fn collect_rect_set(sheet: &Sheet, rect: (u32, u32, u32, u32)) -> std::collectio
             if lo >= end {
                 continue;
             }
-            let hi = end - 1;
-            let start_w = lo / 64;
-            let end_w = hi / 64;
             match slab.as_ref() {
                 crate::store::ColSlab::Numbers(ns) => {
                     ns.for_each_occupied_in(lo, end, |_, n| {
@@ -1118,71 +1115,81 @@ fn collect_rect_set(sheet: &Sheet, rect: (u32, u32, u32, u32)) -> std::collectio
                             }
                         }
                     } else {
-                        for w in start_w..=end_w {
-                            let mut bits = vs.present[w];
-                            if w == start_w {
-                                bits &= !0u64 << (lo % 64);
-                            }
-                            if w == end_w && (hi % 64) < 63 {
-                                bits &= (1u64 << ((hi % 64) + 1)) - 1;
-                            }
-                            while bits != 0 {
-                                let tz = bits.trailing_zeros() as usize;
-                                bits &= bits - 1;
-                                if let Some(v) = vs.get_val(w * 64 + tz) {
-                                    v.with_display_str(|s| {
-                                        if !s.is_empty() && !set.contains(s) {
-                                            set.insert(s.to_string());
-                                        }
-                                    });
+                        let _ = vs.try_for_each_view_in(lo, end, |_, view| -> Result<(), ()> {
+                            let val = view.value();
+                            match val.as_ref() {
+                                Value::Empty => {}
+                                Value::Number(n) => {
+                                    let nb = if *n == 0.0 { 0u64 } else { n.to_bits() };
+                                    if seen_nums.insert(nb) {
+                                        set.insert(crate::model::format_number(*n));
+                                    }
                                 }
+                                Value::Text(s) if !s.is_empty() => {
+                                    let ptr = s.as_ptr() as usize;
+                                    if seen_ptrs.insert(ptr) && !set.contains(s.as_ref()) {
+                                        set.insert(s.to_string());
+                                    }
+                                }
+                                Value::Bool(true) => {
+                                    if !seen_true {
+                                        seen_true = true;
+                                        set.insert("TRUE".to_string());
+                                    }
+                                }
+                                Value::Bool(false) => {
+                                    if !seen_false {
+                                        seen_false = true;
+                                        set.insert("FALSE".to_string());
+                                    }
+                                }
+                                v => v.with_display_str(|s| {
+                                    if !s.is_empty() && !set.contains(s) {
+                                        set.insert(s.to_string());
+                                    }
+                                }),
                             }
-                        }
+                            Ok(())
+                        });
                     }
                 }
                 crate::store::ColSlab::Mixed(cs) => {
-                    let pm = cs.row_mask();
-                    for w in start_w..=end_w {
-                        let mut bits = pm[w];
-                        if w == start_w {
-                            bits &= !0u64 << (lo % 64);
-                        }
-                        if w == end_w && (hi % 64) < 63 {
-                            bits &= (1u64 << ((hi % 64) + 1)) - 1;
-                        }
-                        while bits != 0 {
-                            let tz = bits.trailing_zeros() as usize;
-                            bits &= bits - 1;
-                            if let Some(cell) = cs.get_cell(w * 64 + tz) {
-                                match &cell.value {
-                                    Value::Empty => {}
-                                    Value::Text(s) if !s.is_empty() => {
-                                        let ptr = s.as_ptr() as usize;
-                                        if seen_ptrs.insert(ptr) && !set.contains(s.as_ref()) {
-                                            set.insert(s.to_string());
-                                        }
-                                    }
-                                    Value::Bool(true) => {
-                                        if !seen_true {
-                                            seen_true = true;
-                                            set.insert("TRUE".to_string());
-                                        }
-                                    }
-                                    Value::Bool(false) => {
-                                        if !seen_false {
-                                            seen_false = true;
-                                            set.insert("FALSE".to_string());
-                                        }
-                                    }
-                                    v => v.with_display_str(|s| {
-                                        if !s.is_empty() && !set.contains(s) {
-                                            set.insert(s.to_string());
-                                        }
-                                    }),
+                    let _ = cs.try_for_each_view_in(lo, end, |_, view| -> Result<(), ()> {
+                        let val = view.value();
+                        match val.as_ref() {
+                            Value::Empty => {}
+                            Value::Number(n) => {
+                                let nb = if *n == 0.0 { 0u64 } else { n.to_bits() };
+                                if seen_nums.insert(nb) {
+                                    set.insert(crate::model::format_number(*n));
                                 }
                             }
+                            Value::Text(s) if !s.is_empty() => {
+                                let ptr = s.as_ptr() as usize;
+                                if seen_ptrs.insert(ptr) && !set.contains(s.as_ref()) {
+                                    set.insert(s.to_string());
+                                }
+                            }
+                            Value::Bool(true) => {
+                                if !seen_true {
+                                    seen_true = true;
+                                    set.insert("TRUE".to_string());
+                                }
+                            }
+                            Value::Bool(false) => {
+                                if !seen_false {
+                                    seen_false = true;
+                                    set.insert("FALSE".to_string());
+                                }
+                            }
+                            v => v.with_display_str(|s| {
+                                if !s.is_empty() && !set.contains(s) {
+                                    set.insert(s.to_string());
+                                }
+                            }),
                         }
-                    }
+                        Ok(())
+                    });
                 }
             }
         }
@@ -1839,14 +1846,14 @@ struct CachedRectEntry {
     sheet_id: u64,
     rect: (u32, u32, u32, u32),
     last_version: crate::store::CellVersion,
-    slabs: Vec<(u32, u32, std::sync::Arc<crate::store::ColSlab>)>,
+    slabs: Vec<(u32, u32, std::sync::Weak<crate::store::ColSlab>)>,
     set: std::sync::Arc<std::collections::HashSet<String>>,
 }
 
 fn rect_slabs(
     sheet: &Sheet,
     (r1, c1, r2, c2): (u32, u32, u32, u32),
-) -> Vec<(u32, u32, std::sync::Arc<crate::store::ColSlab>)> {
+) -> Vec<(u32, u32, std::sync::Weak<crate::store::ColSlab>)> {
     let p1 = r1 / crate::store::PAGE_ROWS;
     let p2 = r2 / crate::store::PAGE_ROWS;
     let mut out = Vec::new();
@@ -1856,7 +1863,7 @@ fn rect_slabs(
         let hi_excl = ((r2 - base).min(crate::store::PAGE_ROWS - 1) + 1) as usize;
         for (col, slab) in page.cols.iter_entries_in(c1, c2) {
             if slab.has_any_in(lo, hi_excl) {
-                out.push((pi, col, slab.clone()));
+                out.push((pi, col, std::sync::Arc::downgrade(slab)));
             }
         }
     }
@@ -1867,7 +1874,7 @@ fn rect_slabs(
 fn slabs_match_rect(
     sheet: &Sheet,
     (r1, c1, r2, c2): (u32, u32, u32, u32),
-    cached: &[(u32, u32, std::sync::Arc<crate::store::ColSlab>)],
+    cached: &[(u32, u32, std::sync::Weak<crate::store::ColSlab>)],
 ) -> bool {
     let p1 = r1 / crate::store::PAGE_ROWS;
     let p2 = r2 / crate::store::PAGE_ROWS;
@@ -1881,7 +1888,12 @@ fn slabs_match_rect(
                 let Some((cpi, ccol, cslab)) = cached.get(idx) else {
                     return false;
                 };
-                if *cpi != pi || *ccol != col || !std::sync::Arc::ptr_eq(cslab, slab) {
+                if *cpi != pi
+                    || *ccol != col
+                    || !cslab
+                        .upgrade()
+                        .is_some_and(|arc| std::sync::Arc::ptr_eq(&arc, slab))
+                {
                     return false;
                 }
                 idx += 1;
@@ -1959,6 +1971,10 @@ fn cached_list_set_for_shifted(
         }
         let set = std::sync::Arc::new(collect_rect_set(sheet, rect));
         let slabs = rect_slabs(sheet, rect);
+        cache.retain(|e| {
+            !(e.sheet_id == sheet.identity && e.rect == rect)
+                && e.slabs.iter().all(|(_, _, w)| w.strong_count() > 0)
+        });
         if cache.len() >= 64 {
             cache.pop();
         }

@@ -4651,8 +4651,18 @@ fn host_preserves_locked_and_hidden_flags_on_remote_axis_styles_when_protected()
     );
 
     let sync_deadline = Instant::now() + Duration::from_secs(5);
-    while (!host.wb.styles.get(host.wb.sheet(0).row_styles.get(&2).copied().unwrap_or(0)).bold
-        || !host.wb.styles.get(host.wb.sheet(0).col_styles.get(&1).copied().unwrap_or(0)).bold)
+    while (!host
+        .wb
+        .sheet(0)
+        .row_styles
+        .get(&2)
+        .is_some_and(|&sid| sid != 0 && host.wb.styles.get(sid).bold)
+        || !host
+            .wb
+            .sheet(0)
+            .col_styles
+            .get(&1)
+            .is_some_and(|&sid| sid != 0 && host.wb.styles.get(sid).bold))
         && Instant::now() < sync_deadline
     {
         host.poll_net();
@@ -4661,22 +4671,76 @@ fn host_preserves_locked_and_hidden_flags_on_remote_axis_styles_when_protected()
     }
 
     // 房主应保留加粗，但强制还原 locked=true 与 hidden=false，单元格 (2, 1) 仍被锁定
-    let r_st = host.wb.styles.get(host.wb.sheet(0).row_styles.get(&2).copied().unwrap_or(0));
-    let c_st = host.wb.styles.get(host.wb.sheet(0).col_styles.get(&1).copied().unwrap_or(0));
+    let host_r_sid = host
+        .wb
+        .sheet(0)
+        .row_styles
+        .get(&2)
+        .copied()
+        .expect("host row 2 must have explicit axis style id");
+    let host_c_sid = host
+        .wb
+        .sheet(0)
+        .col_styles
+        .get(&1)
+        .copied()
+        .expect("host col 1 must have explicit axis style id");
+    assert_ne!(host_r_sid, 0, "host row 2 axis style id must be non-default");
+    assert_ne!(host_c_sid, 0, "host col 1 axis style id must be non-default");
+    let r_st = host.wb.styles.get(host_r_sid).clone();
+    let c_st = host.wb.styles.get(host_c_sid).clone();
     assert!(r_st.bold && r_st.locked && !r_st.hidden, "row axis style must preserve locked/hidden: {r_st:?}");
     assert!(c_st.bold && c_st.locked && !c_st.hidden, "col axis style must preserve locked/hidden: {c_st:?}");
     assert!(host.cell_locked_on(0, 2, 1), "cell (2,1) must stay locked after remote axis style");
 
-    // 访客端也收到回滚的权威轴样式
+    // 访客端必须实际收到回滚的权威轴样式（显式非零 style_id，且全部属性与房主有效样式一致）
     let rev_deadline = Instant::now() + Duration::from_secs(5);
-    while (!guest.wb.styles.get(guest.wb.sheet(0).row_styles.get(&2).copied().unwrap_or(0)).locked
-        || !guest.wb.styles.get(guest.wb.sheet(0).col_styles.get(&1).copied().unwrap_or(0)).locked)
+    while (!guest
+        .wb
+        .sheet(0)
+        .row_styles
+        .get(&2)
+        .is_some_and(|&sid| sid != 0 && guest.wb.styles.get(sid) == &r_st)
+        || !guest
+            .wb
+            .sheet(0)
+            .col_styles
+            .get(&1)
+            .is_some_and(|&sid| sid != 0 && guest.wb.styles.get(sid) == &c_st))
         && Instant::now() < rev_deadline
     {
         host.poll_net();
         guest.poll_net();
         std::thread::sleep(Duration::from_millis(5));
     }
+    let guest_r_sid = guest
+        .wb
+        .sheet(0)
+        .row_styles
+        .get(&2)
+        .copied()
+        .expect("guest row 2 must receive explicit authoritative axis style id");
+    let guest_c_sid = guest
+        .wb
+        .sheet(0)
+        .col_styles
+        .get(&1)
+        .copied()
+        .expect("guest col 1 must receive explicit authoritative axis style id");
+    assert_ne!(guest_r_sid, 0, "guest row 2 axis style id must be non-default");
+    assert_ne!(guest_c_sid, 0, "guest col 1 axis style id must be non-default");
+    let guest_r_st = guest.wb.styles.get(guest_r_sid);
+    let guest_c_st = guest.wb.styles.get(guest_c_sid);
+    assert!(
+        guest_r_st.bold && guest_r_st.locked && !guest_r_st.hidden,
+        "guest row axis style must preserve bold/locked/hidden: {guest_r_st:?}"
+    );
+    assert!(
+        guest_c_st.bold && guest_c_st.locked && !guest_c_st.hidden,
+        "guest col axis style must preserve bold/locked/hidden: {guest_c_st:?}"
+    );
+    assert_eq!(guest_r_st, &r_st, "guest row axis style must match host effective style");
+    assert_eq!(guest_c_st, &c_st, "guest col axis style must match host effective style");
     assert!(guest.cell_locked_on(0, 2, 1));
 
     guest.leave_session();
@@ -7138,22 +7202,48 @@ fn failover_p1_shared_drive_graceful_close_multi_guest_fast_seamless_takeover() 
 
     // 乙、丙并发顺延：无需干等 3 秒定时器，毫秒级仅选出 1 位新宿主、另一位自动转连
     let deadline = Instant::now() + Duration::from_secs(6);
+    let mut failover_converged = false;
     while Instant::now() < deadline {
         peer_b.poll_net();
         peer_c.poll_net();
         peer_b.tick_session_monitor(&ctx);
         peer_c.tick_session_monitor(&ctx);
-        let b_host = peer_b.net.as_ref().is_some_and(|n| n.hosting);
-        let c_host = peer_c.net.as_ref().is_some_and(|n| n.hosting);
-        let b_guest_ok = peer_b.net.as_ref().is_some_and(|n| !n.hosting)
+        let b_host_room = peer_b
+            .net
+            .as_ref()
+            .filter(|n| n.hosting)
+            .map(|n| n.session_id.as_str());
+        let c_host_room = peer_c
+            .net
+            .as_ref()
+            .filter(|n| n.hosting)
+            .map(|n| n.session_id.as_str());
+        let b_guest_room = (peer_b.net.as_ref().is_some_and(|n| !n.hosting)
             && peer_b.doc.collab.joined_doc
             && !peer_b.doc.collab.room_lost
-            && !peer_b.doc.collab.in_snapshot;
-        let c_guest_ok = peer_c.net.as_ref().is_some_and(|n| !n.hosting)
+            && !peer_b.doc.collab.in_snapshot)
+            .then(|| peer_b.net.as_ref().map(|n| n.connected_room_id()))
+            .flatten();
+        let c_guest_room = (peer_c.net.as_ref().is_some_and(|n| !n.hosting)
             && peer_c.doc.collab.joined_doc
             && !peer_c.doc.collab.room_lost
-            && !peer_c.doc.collab.in_snapshot;
-        if (b_host && c_guest_ok) || (c_host && b_guest_ok) {
+            && !peer_c.doc.collab.in_snapshot)
+            .then(|| peer_c.net.as_ref().map(|n| n.connected_room_id()))
+            .flatten();
+        let b_host_c_joined_new = b_host_room.is_some_and(|new_room| {
+            c_host_room.is_none()
+                && new_room != old_session.as_str()
+                && c_guest_room.as_deref() == Some(new_room)
+                && c_guest_room.as_deref() != Some(old_session.as_str())
+        });
+        let c_host_b_joined_new = c_host_room.is_some_and(|new_room| {
+            b_host_room.is_none()
+                && new_room != old_session.as_str()
+                && b_guest_room.as_deref() == Some(new_room)
+                && b_guest_room.as_deref() != Some(old_session.as_str())
+        });
+        if b_host_c_joined_new || c_host_b_joined_new {
+            failover_converged = true;
             break;
         }
         std::thread::sleep(Duration::from_millis(10));
@@ -7164,6 +7254,10 @@ fn failover_p1_shared_drive_graceful_close_multi_guest_fast_seamless_takeover() 
     assert!(
         b_host ^ c_host,
         "多成员并发顺延必须且仅选出 1 位新宿主 (b_host={b_host}, c_host={c_host}, elapsed={elapsed:?})"
+    );
+    assert!(
+        failover_converged,
+        "剩余成员必须在超时前切入新宿主房间而非停留在旧房间 (elapsed={elapsed:?}, old_session={old_session})"
     );
     assert!(
         elapsed < Duration::from_secs(4),

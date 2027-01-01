@@ -7,7 +7,34 @@ use eframe::egui::{self, accesskit::Role};
 use sheetcore::model::{Cell, Value, Workbook};
 use sheetcore::xlinks::ExternalBook;
 
-use super::store;
+mod store {
+    #![allow(unused_imports)]
+    pub(super) use super::super::store::{
+        add_file, dir, list, load, rename, save_workbook,
+    };
+
+    thread_local! {
+        static HELD_ON_THIS_THREAD: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    }
+
+    pub(super) struct Guard(#[allow(dead_code)] std::sync::MutexGuard<'static, ()>);
+
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            HELD_ON_THIS_THREAD.with(|c| c.set(c.get().saturating_sub(1)));
+        }
+    }
+
+    pub(super) fn lock() -> Guard {
+        let g = super::super::store::lock();
+        HELD_ON_THIS_THREAD.with(|c| c.set(c.get() + 1));
+        Guard(g)
+    }
+
+    pub(super) fn held_on_current_thread() -> bool {
+        HELD_ON_THIS_THREAD.with(|c| c.get() > 0)
+    }
+}
 use crate::SheetApp;
 use crate::test_env::TestEnv;
 
@@ -161,7 +188,13 @@ impl Probe {
 
     fn go_home(&mut self) {
         self.app.workspace.show_start = true;
-        self.until("读取模板列表", |app| app.app.my_templates.listed && !app.app.my_templates.busy());
+        if store::held_on_current_thread() {
+            // Same-thread lock holder (e.g. loading-placeholder tests) intentionally blocks the
+            // background worker while inspecting loading state; only wait for refresh dispatch.
+            self.until("触发读取模板列表", |app| app.app.my_templates.listed && !app.app.my_templates.busy());
+        } else {
+            self.until("读取模板列表完成", |app| app.app.my_templates.list_refresh_settled());
+        }
         let _ = self.step(vec![]);
     }
 
@@ -761,6 +794,9 @@ fn home_shows_recent_templates_only_when_some_exist() {
     let dir = dir(&env);
     let mut p = Probe::new();
     p.go_home();
+    assert!(p.app.app.my_templates.list_refresh_settled());
+    assert!(p.app.app.my_templates.list_completed_gen() >= 1);
+    assert!(p.app.app.my_templates.items().is_empty());
     assert!(!p.has("全部模板"), "没有自己的模板时首页保持原样");
     p.click("模板库");
     assert!(p.has("添加文件…"));
@@ -771,9 +807,19 @@ fn home_shows_recent_templates_only_when_some_exist() {
     }
     let mut p = Probe::new();
     p.go_home();
-    for name in ["四", "三", "二"] {
-        assert!(p.has(name), "首页应有「{name}」");
-    }
+    assert!(p.app.app.my_templates.list_refresh_settled());
+    let listed_names: Vec<&str> = p.app.app.my_templates.items().iter().map(|i| i.name.as_str()).collect();
+    assert_eq!(listed_names, ["四", "三", "二", "一"], "4 个模板应按最近使用倒序完整载入");
+    let buttons = p.nodes(Role::Button);
+    let pos_of = |label: &str| {
+        buttons
+            .iter()
+            .find(|(l, _)| l == label)
+            .unwrap_or_else(|| panic!("首页应有「{label}」"))
+            .1
+    };
+    let (x4, x3, x2) = (pos_of("四").x, pos_of("三").x, pos_of("二").x);
+    assert!(x4 < x3 && x3 < x2, "首页快捷行应按最近使用顺序从左到右排列: {x4} < {x3} < {x2}");
     assert!(!p.has("一"), "首页最多三个");
     p.click("二");
     p.settle();
@@ -781,8 +827,99 @@ fn home_shows_recent_templates_only_when_some_exist() {
     assert_eq!(p.app.wb.save_file_stem(), "二");
     assert_eq!(store::list(&dir)[0].name, "二", "刚用过的排最前");
     p.go_home();
+    assert!(p.app.app.my_templates.list_refresh_settled());
+    let reordered: Vec<&str> = p.app.app.my_templates.items().iter().map(|i| i.name.as_str()).collect();
+    assert_eq!(reordered, ["二", "四", "三", "一"], "再次回到首页时列表应反映最新顺序");
     p.click("全部模板");
     assert!(p.has("更多操作：一"));
+}
+
+#[test]
+fn m5p3d2_792_go_home_waits_for_async_template_list_under_vault_contention() {
+    let env = TestEnv::new("m5p3d2-792-template-list-contention");
+    let dir = dir(&env);
+
+    // 1. Empty vault under cross-thread vault mutex contention: refresh is requested,
+    //    stays unsettled while held, and completes cleanly once released.
+    let (locked_tx, locked_rx) = std::sync::mpsc::channel();
+    let (release_tx, release_rx) = std::sync::mpsc::channel();
+    let empty_holder = std::thread::spawn(move || {
+        let _guard = super::store::lock();
+        let _ = locked_tx.send(());
+        let _ = release_rx.recv();
+    });
+    locked_rx.recv().unwrap();
+
+    let mut p = Probe::new();
+    p.app.workspace.show_start = true;
+    for _ in 0..3 {
+        let _ = p.step(vec![]);
+    }
+    assert!(p.app.app.my_templates.listed, "entering home must request initial list refresh");
+    assert!(p.app.app.my_templates.list_requested_gen() >= 1);
+    assert_eq!(
+        p.app.app.my_templates.list_completed_gen(),
+        0,
+        "list refresh must NOT report completed while vault mutex is held"
+    );
+    assert!(!p.app.app.my_templates.list_refresh_settled());
+
+    release_tx.send(()).unwrap();
+    empty_holder.join().unwrap();
+    p.go_home();
+    assert!(p.app.app.my_templates.list_refresh_settled());
+    assert_eq!(
+        p.app.app.my_templates.list_completed_gen(),
+        p.app.app.my_templates.list_requested_gen()
+    );
+    assert!(p.app.app.my_templates.items().is_empty());
+    assert!(!p.has("全部模板"));
+
+    // 2. 4-template vault under live cross-thread contention held across Probe::go_home():
+    //    go_home() must block until contention clears AND the real 4-template list publishes.
+    for (n, name) in ["甲", "乙", "丙", "丁"].into_iter().enumerate() {
+        store::save_workbook(&dir, &book((n + 1) as f64), name, &[]).unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(3));
+    }
+
+    let (locked_tx, locked_rx) = std::sync::mpsc::channel();
+    let content_holder = std::thread::spawn(move || {
+        let guard = super::store::lock();
+        locked_tx.send(()).unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(120));
+        let released_at = std::time::Instant::now();
+        drop(guard);
+        released_at
+    });
+    locked_rx.recv().unwrap();
+
+    let mut p = Probe::new();
+    p.go_home();
+    let returned_at = std::time::Instant::now();
+    let released_at = content_holder.join().unwrap();
+    assert!(
+        returned_at >= released_at,
+        "Probe::go_home must wait until vault lock contention releases and real list publishes"
+    );
+    assert!(p.app.app.my_templates.list_refresh_settled());
+    let listed: Vec<&str> = p.app.app.my_templates.items().iter().map(|i| i.name.as_str()).collect();
+    assert_eq!(listed, ["丁", "丙", "乙", "甲"]);
+
+    let buttons = p.nodes(Role::Button);
+    let pos_of = |label: &str| {
+        buttons
+            .iter()
+            .find(|(l, _)| l == label)
+            .unwrap_or_else(|| panic!("首页应展示「{label}」"))
+            .1
+    };
+    let (x4, x3, x2) = (pos_of("丁").x, pos_of("丙").x, pos_of("乙").x);
+    assert!(x4 < x3 && x3 < x2, "4 模板首页快捷行顺序应为 丁 < 丙 < 乙: {x4}, {x3}, {x2}");
+    assert!(!p.has("甲"), "首页快捷行最多展示最近 3 个模板");
+    p.click("全部模板");
+    for name in ["丁", "丙", "乙", "甲"] {
+        assert!(p.has(&format!("更多操作：{name}")), "模板库应包含「{name}」");
+    }
 }
 
 #[test]

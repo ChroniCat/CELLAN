@@ -1217,17 +1217,54 @@ fn m55_cross_entry_rejection_atomicity_protection_format_and_collab_lock() {
     ];
     for entry in format_reject_entries {
         crate::clear_test_clipboard();
-        let (mut host, mut guest) = collab_pair_with_wb(&env, populate_canonical_s0);
-        // A2 设为加粗解锁，A1 为非加粗底色解锁；开启保护且 format_cells=false
-        let mut bold_unlocked = host.wb.styles.get(host.wb.sheet(0).style_of(1, 0)).clone();
-        bold_unlocked.bold = true;
-        let bold_unlocked_sid = host.wb.styles.intern(bold_unlocked);
-        host.wb.sheets[0].set_style(1, 0, bold_unlocked_sid);
-        guest.wb.sheets[0].set_style(1, 0, bold_unlocked_sid);
-        host.wb.sheets[0].protection = Some(SheetProtection {
-            sheet: true,
-            ..Default::default()
+        // A2 在建房快照同步前即统一 intern 为加粗解锁，确保 Host 与 Guest 的样式表及初始有效样式完全一致；
+        // A1 为非加粗底色解锁；开启保护且 format_cells=false
+        let (mut host, mut guest) = collab_pair_with_wb(&env, |wb| {
+            populate_canonical_s0(wb);
+            let mut bold_unlocked = wb.styles.get(wb.sheet(0).style_of(1, 0)).clone();
+            bold_unlocked.bold = true;
+            let bold_unlocked_sid = wb.styles.intern(bold_unlocked);
+            wb.sheets[0].set_style(1, 0, bold_unlocked_sid);
+            wb.sheets[0].protection = Some(SheetProtection {
+                sheet: true,
+                ..Default::default()
+            });
         });
+        let bold_unlocked_sid = host.wb.sheet(0).style_of(1, 0);
+        let guest_a2_sid = guest.wb.sheet(0).style_of(1, 0);
+        let host_a2_st = host.wb.styles.get(bold_unlocked_sid).clone();
+        let guest_a2_st = guest.wb.styles.get(guest_a2_sid).clone();
+        assert!(
+            !host_a2_st.locked && host_a2_st.bold,
+            "{}: host A2 must start unlocked & bold before editing: {:?}",
+            entry.name(),
+            host_a2_st
+        );
+        assert!(
+            !guest_a2_st.locked && guest_a2_st.bold,
+            "{}: guest A2 must start unlocked & bold before editing (no missing-style fallback): {:?}",
+            entry.name(),
+            guest_a2_st
+        );
+        assert_eq!(
+            host_a2_st,
+            guest_a2_st,
+            "{}: host & guest must share identical effective A2 style before editing",
+            entry.name()
+        );
+        let host_a1_st = host.wb.styles.get(host.wb.sheet(0).style_of(0, 0)).clone();
+        let guest_a1_st = guest.wb.styles.get(guest.wb.sheet(0).style_of(0, 0)).clone();
+        assert!(
+            !host_a1_st.locked && !host_a1_st.bold,
+            "{}: host A1 must start unlocked & non-bold before editing",
+            entry.name()
+        );
+        assert_eq!(
+            host_a1_st,
+            guest_a1_st,
+            "{}: host & guest must share identical effective A1 style before editing",
+            entry.name()
+        );
         host.wb.dirty = false;
         let s0_host = capture_equiv_grid(&host.wb, 0, 3, 5);
         let s0_guest = capture_equiv_grid(&guest.wb, 0, 3, 5);

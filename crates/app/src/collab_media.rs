@@ -972,6 +972,8 @@ struct HostMediaSeederInner {
     idle_workers: usize,
     max_workers: usize,
     stopped: bool,
+    #[cfg(test)]
+    pause_dequeue: bool,
 }
 
 /// Bounded-concurrency, priority-aware host media seeder pool with same-archive batching.
@@ -1003,6 +1005,8 @@ impl HostMediaSeederQueue {
                     idle_workers: 0,
                     max_workers: max_workers.max(1),
                     stopped: false,
+                    #[cfg(test)]
+                    pause_dequeue: false,
                 }),
                 Condvar::new(),
             )),
@@ -1251,7 +1255,11 @@ fn run_media_seeder_worker(
                     worker_guard.released = true;
                     return;
                 }
-                if let Some(j) = g.queue.pop_front() {
+                #[cfg(test)]
+                let paused = g.pause_dequeue;
+                #[cfg(not(test))]
+                let paused = false;
+                if !paused && let Some(j) = g.queue.pop_front() {
                     decrement_peer_queued(&mut g.per_peer_queued, (j.site, j.conn_id));
                     let req_key = (j.site, j.conn_id, j.req_id);
                     g.in_flight_cancels.insert(req_key, Arc::clone(&j.cancelled));
@@ -1497,8 +1505,11 @@ const GUEST_REASSEMBLY_MAX_ABORTED: usize = 4_096;
 pub(crate) struct GuestMediaReassembler {
     conn_gen: u64,
     active: HashMap<u64, ActiveMediaAssembly>,
-    aborted: HashSet<u64>,
-    aborted_order: VecDeque<u64>,
+    /// Maps aborted `req_id` -> monotonic `abort_seq` so late-final-chunk tombstones can be
+    /// compacted safely without colliding with or evicting newer entries.
+    aborted: HashMap<u64, u64>,
+    aborted_order: VecDeque<(u64, u64)>,
+    next_abort_seq: u64,
     buffered_bytes: usize,
     reserved_bytes: usize,
     max_buffered_bytes: usize,
@@ -1515,8 +1526,9 @@ impl GuestMediaReassembler {
         Self {
             conn_gen: 0,
             active: HashMap::new(),
-            aborted: HashSet::new(),
+            aborted: HashMap::new(),
             aborted_order: VecDeque::new(),
+            next_abort_seq: 0,
             buffered_bytes: 0,
             reserved_bytes: 0,
             max_buffered_bytes,
@@ -1525,31 +1537,63 @@ impl GuestMediaReassembler {
 
     pub(crate) fn reset_for_connection(&mut self, conn_gen: u64) {
         self.conn_gen = conn_gen;
-        self.active.clear();
-        self.aborted.clear();
-        self.aborted_order.clear();
-        self.buffered_bytes = 0;
-        self.reserved_bytes = 0;
+        self.clear();
     }
 
     pub(crate) fn clear(&mut self) {
         self.active.clear();
         self.aborted.clear();
         self.aborted_order.clear();
+        if self.aborted_order.capacity() > GUEST_REASSEMBLY_MAX_ABORTED.saturating_mul(2) {
+            self.aborted_order.shrink_to(GUEST_REASSEMBLY_MAX_ABORTED);
+        }
+        self.next_abort_seq = 0;
         self.buffered_bytes = 0;
         self.reserved_bytes = 0;
     }
 
+    fn trim_stale_aborted_front(&mut self) {
+        while let Some(&(id, seq)) = self.aborted_order.front() {
+            if self.aborted.get(&id) == Some(&seq) {
+                break;
+            }
+            self.aborted_order.pop_front();
+        }
+    }
+
+    fn clear_aborted(&mut self, req_id: u64) {
+        if self.aborted.remove(&req_id).is_some() {
+            if self.aborted.is_empty() {
+                self.aborted_order.clear();
+            } else {
+                self.trim_stale_aborted_front();
+            }
+        }
+    }
+
     fn mark_aborted(&mut self, req_id: u64) {
-        if req_id == 0 || !self.aborted.insert(req_id) {
+        if req_id == 0 || self.aborted.contains_key(&req_id) {
             return;
         }
-        self.aborted_order.push_back(req_id);
-        while self.aborted.len() > GUEST_REASSEMBLY_MAX_ABORTED {
-            if let Some(old) = self.aborted_order.pop_front() {
-                self.aborted.remove(&old);
-            } else {
+        self.next_abort_seq = self.next_abort_seq.wrapping_add(1);
+        let seq = self.next_abort_seq;
+        self.aborted.insert(req_id, seq);
+        self.aborted_order.push_back((req_id, seq));
+        self.trim_stale_aborted_front();
+        if self.aborted_order.len() > GUEST_REASSEMBLY_MAX_ABORTED
+            && self.aborted_order.len() > self.aborted.len()
+        {
+            self.aborted_order
+                .retain(|&(id, s)| self.aborted.get(&id) == Some(&s));
+        }
+        while self.aborted.len() > GUEST_REASSEMBLY_MAX_ABORTED
+            || self.aborted_order.len() > GUEST_REASSEMBLY_MAX_ABORTED
+        {
+            let Some((old_id, old_seq)) = self.aborted_order.pop_front() else {
                 break;
+            };
+            if self.aborted.get(&old_id) == Some(&old_seq) {
+                self.aborted.remove(&old_id);
             }
         }
     }
@@ -1582,9 +1626,9 @@ impl GuestMediaReassembler {
         if conn_gen != self.conn_gen || req_id == 0 {
             return ReassemblyOutcome::Ignored;
         }
-        if self.aborted.contains(&req_id) {
+        if self.aborted.contains_key(&req_id) {
             if done {
-                self.aborted.remove(&req_id);
+                self.clear_aborted(req_id);
             }
             return ReassemblyOutcome::Ignored;
         }
@@ -2775,11 +2819,14 @@ mod tests {
         catalog.replace_whitelist(vec![e1.clone(), e2.clone()]);
 
         let reader_calls = Arc::new(AtomicUsize::new(0));
+        let requested_batches: Arc<Mutex<Vec<Vec<String>>>> = Arc::new(Mutex::new(Vec::new()));
         let calls_c = Arc::clone(&reader_calls);
+        let batches_c = Arc::clone(&requested_batches);
         let d1_c = data1.clone();
         let d2_c = data2.clone();
         let reader: BatchPackageReader = Arc::new(move |_src, parts| {
             calls_c.fetch_add(1, Ordering::AcqRel);
+            batches_c.lock().unwrap().push(parts.to_vec());
             let mut m = HashMap::new();
             for p in parts {
                 if p == "xl/media/image1.png" {
@@ -2823,6 +2870,11 @@ mod tests {
         let seeder = HostMediaSeederQueue::with_max_workers(catalog.clone(), reader, 1);
         let sink = Arc::new(CollectSink(Mutex::new(Vec::new())));
         let alive = Arc::new(AtomicBool::new(true));
+        // Hold worker dequeue until BOTH same-archive jobs are queued so batching is deterministic.
+        {
+            let (lock, _) = &*seeder.inner;
+            lock.lock().unwrap().pause_dequeue = true;
+        }
         for (req_id, sha, entry) in [(1, sha1, e1), (2, sha2, e2)] {
             assert!(seeder.enqueue(HostMediaJob {
                 site: 2,
@@ -2838,6 +2890,13 @@ mod tests {
                 sink: sink.clone(),
             }));
         }
+        {
+            let (lock, cvar) = &*seeder.inner;
+            let mut g = lock.lock().unwrap();
+            assert_eq!(g.queue.len(), 2, "both same-archive jobs must be queued before worker dequeues");
+            g.pause_dequeue = false;
+            cvar.notify_all();
+        }
         let deadline = Instant::now() + Duration::from_secs(3);
         while Instant::now() < deadline {
             if sink.0.lock().unwrap().len() == 2 {
@@ -2846,9 +2905,20 @@ mod tests {
             std::thread::sleep(Duration::from_millis(5));
         }
         seeder.stop();
-        assert_eq!(sink.0.lock().unwrap().len(), 2);
-        // Batching ensures 1 or at most 2 reads (usually 1 if job2 queued before worker ran).
-        assert!(reader_calls.load(Ordering::Acquire) <= 2);
+        let delivered = sink.0.lock().unwrap().clone();
+        assert_eq!(delivered.len(), 2);
+        assert!(delivered.iter().any(|(id, bytes)| *id == 1 && bytes == &data1));
+        assert!(delivered.iter().any(|(id, bytes)| *id == 2 && bytes == &data2));
+        // Deterministically assert exactly 1 batched package read covering both parts.
+        assert_eq!(
+            reader_calls.load(Ordering::Acquire),
+            1,
+            "two queued same-archive parts must coalesce into exactly 1 batch package read"
+        );
+        let batches = requested_batches.lock().unwrap().clone();
+        assert_eq!(batches.len(), 1);
+        assert!(batches[0].iter().any(|p| p == "xl/media/image1.png"));
+        assert!(batches[0].iter().any(|p| p == "xl/media/image2.png"));
         assert_eq!(catalog.lru_stats().0, 2);
     }
 
@@ -3034,22 +3104,50 @@ mod tests {
 
     #[test]
     fn h17_host_catalog_undo_retained_survives_replace_whitelist_and_restores_bytes() {
-        let cat = HostMediaCatalog::default();
+        // Use a tight normal-LRU cap (200 KiB / 2 entries) so capacity pressure genuinely evicts
+        // `big` from the normal LRU before undo restore, proving restoration uses `undo_retained`.
+        let cat = HostMediaCatalog::with_lru_limits(200 * 1024, 2);
         let big = Arc::new(vec![0x5E; 128 * 1024]);
         let sha = sha256_digest(&big);
+        let unretained = Arc::new(vec![0x41; 64 * 1024]);
+        let unretained_sha = sha256_digest(&unretained);
         cat.upsert_in_memory(sha, Arc::clone(&big));
         cat.retain_undo_bytes(sha, Arc::clone(&big));
+        cat.upsert_in_memory(unretained_sha, Arc::clone(&unretained));
+
+        // Drive normal-LRU eviction with two 128 KiB assets so BOTH `big` and `unretained` are
+        // evicted from the normal LRU while `big` remains solely in `undo_retained`.
+        let filler1 = Arc::new(vec![0xA1; 128 * 1024]);
+        let filler2 = Arc::new(vec![0xB2; 128 * 1024]);
+        cat.upsert_in_memory(sha256_digest(&filler1), filler1);
+        cat.upsert_in_memory(sha256_digest(&filler2), filler2);
+        assert!(
+            cat.get_cached_bytes(&sha).is_none(),
+            "big must be evicted from normal LRU before testing undo_retained restore"
+        );
+        assert!(
+            cat.get_cached_bytes(&unretained_sha).is_none(),
+            "unretained control must also be evicted from normal LRU"
+        );
 
         // Deleting picture revokes it from active whitelist via replace_whitelist.
         cat.replace_whitelist(Vec::new());
         assert_eq!(cat.allowed_len(), 0);
         assert!(cat.lookup_allowed(2, &sha, Instant::now()).is_err());
 
-        // Undo restores bytes from undo_retained AND re-authorizes whitelist for Guests.
+        // Negative control: an asset evicted from normal LRU and NOT retained for undo cannot restore.
+        assert!(
+            cat.restore_undo_bytes(&unretained_sha).is_none(),
+            "evicted asset absent from undo_retained must NOT restore"
+        );
+
+        // Undo restores bytes strictly from `undo_retained`, repopulates normal LRU, AND
+        // re-authorizes whitelist for Guests.
         let restored = cat
             .restore_undo_bytes(&sha)
-            .expect("undo_retained must survive replace_whitelist");
+            .expect("undo_retained must survive normal LRU eviction and replace_whitelist");
         assert_eq!(restored.as_slice(), big.as_slice());
+        assert!(cat.get_cached_bytes(&sha).is_some());
         assert!(cat.lookup_allowed(2, &sha, Instant::now()).is_ok());
 
         // Session teardown (`clear()`) clears undo_retained too.
@@ -3159,3 +3257,73 @@ mod tests {
 
 #[cfg(test)]
 mod m5p2b_history;
+
+#[cfg(test)]
+mod m5p3b_tests {
+    #[test]
+    fn m5p3b_716_abort_then_late_final_chunk_keeps_aborted_order_bounded() {
+        let _env = crate::test_env::TestEnv::new("m5p3b-716-abort-order-queue");
+        let bytes = b"abcd";
+        let digest = super::sha256_digest(bytes);
+        let cap = super::GUEST_REASSEMBLY_MAX_ABORTED;
+
+        // Case 1: Repeated abort followed by a late final chunk (done = true) must keep
+        // `aborted_order` bounded and consistent with `aborted` (no unbounded stale IDs).
+        let mut receiver = super::GuestMediaReassembler::default();
+        receiver.reset_for_connection(4);
+        for req in 1..=(cap as u64 + 2_048) {
+            let _ = receiver.accept_chunk(4, req, digest, 0, 4, &bytes[..2], false);
+            receiver.abort_request(req);
+            assert!(matches!(
+                receiver.accept_chunk(4, req, digest, 2, 4, &bytes[2..], true),
+                super::ReassemblyOutcome::Ignored
+            ));
+        }
+        assert_eq!(receiver.active_len(), 0);
+        assert_eq!(receiver.reserved_bytes, 0);
+        assert_eq!(receiver.aborted.len(), 0);
+        assert!(
+            receiver.aborted_order.len() <= cap,
+            "#716 Case 1: aborted_order grew unboundedly past cap {cap}: len={}",
+            receiver.aborted_order.len()
+        );
+
+        // Case 2: One live aborted request pinned at the head (no trailing done = true) followed
+        // by many aborted + late-final-chunk requests must still keep `aborted_order` bounded
+        // without prematurely evicting the live aborted request.
+        receiver.reset_for_connection(5);
+        let _ = receiver.accept_chunk(5, 1, digest, 0, 4, &bytes[..2], false);
+        receiver.abort_request(1);
+        for req in 2..=(cap as u64 + 2_048) {
+            let _ = receiver.accept_chunk(5, req, digest, 0, 4, &bytes[..2], false);
+            receiver.abort_request(req);
+            assert!(matches!(
+                receiver.accept_chunk(5, req, digest, 2, 4, &bytes[2..], true),
+                super::ReassemblyOutcome::Ignored
+            ));
+        }
+        assert_eq!(receiver.aborted.len(), 1);
+        assert!(
+            receiver.aborted_order.len() <= cap,
+            "#716 Case 2: head-pinned live abort caused aborted_order to grow past cap {cap}: len={}",
+            receiver.aborted_order.len()
+        );
+        assert!(matches!(
+            receiver.accept_chunk(5, 1, digest, 2, 4, &bytes[2..], false),
+            super::ReassemblyOutcome::Ignored
+        ));
+
+        // Case 3: Pure aborts without trailing done = true remain strictly capped at `cap`
+        // for both `aborted` and `aborted_order`, and reconnect/clear resets both to 0.
+        receiver.reset_for_connection(6);
+        for req in 1..=(cap as u64 + 512) {
+            receiver.abort_request(req);
+        }
+        assert_eq!(receiver.aborted.len(), cap);
+        assert_eq!(receiver.aborted_order.len(), cap);
+
+        receiver.clear();
+        assert_eq!(receiver.aborted.len(), 0);
+        assert_eq!(receiver.aborted_order.len(), 0);
+    }
+}

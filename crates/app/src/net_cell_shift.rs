@@ -102,6 +102,11 @@ enum CommittedPayload {
     RoomTx(Arc<RoomTxPatch>),
 }
 
+enum RoomTxCommitOutcome {
+    Committed(Option<(u64, u64)>),
+    AlreadyCommitted,
+}
+
 struct CommittedShift {
     id: u64,
     stamp: Stamp,
@@ -3088,6 +3093,56 @@ impl CellShiftHost {
         conn: Option<u64>,
     ) -> Result<(), String> {
         self.validate_and_commit_room_tx_cached(site, id, phase, revision, patch, conn, None)
+            .map(|_| ())
+    }
+
+    fn replay_committed_room_tx_ack(
+        &self,
+        site: u32,
+        id: u64,
+        phase: CellShiftPhase,
+        digest: [u8; 32],
+        conn: Option<u64>,
+    ) -> bool {
+        let committed = {
+            let journal = lock_unpoison(&self.transactions);
+            journal
+                .latest
+                .get(&site)
+                .filter(|receipt| {
+                    receipt.id == id
+                        && receipt.stamp.0 == phase
+                        && receipt.request_digest == digest
+                })
+                .and_then(|receipt| match &receipt.payload {
+                    CommittedPayload::RoomTx(patch) => Some((receipt.stamp, patch.clone())),
+                    CommittedPayload::CellShift(_) => None,
+                })
+        };
+        let Some(((r_phase, first_ts, seq), committed_patch)) = committed else {
+            return false;
+        };
+        if let Some(conn_id) = conn {
+            let sender = lock_unpoison(&self.roster)
+                .peers
+                .get(&site)
+                .filter(|(cid, _, _)| *cid == conn_id)
+                .map(|(_, ptx, _)| ptx.clone());
+            if let Some(tx) = sender {
+                let _ = self.cmd.send(Cmd::Deliver(
+                    vec![tx],
+                    RoomChange::Message(Msg::RoomTxCommitted {
+                        site,
+                        id,
+                        phase: r_phase,
+                        first_ts,
+                        seq,
+                        patch: committed_patch,
+                    }),
+                ));
+            }
+        }
+        true
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -3100,7 +3155,7 @@ impl CellShiftHost {
         patch: Arc<RoomTxPatch>,
         conn: Option<u64>,
         precomputed: Option<([u8; 32], Option<String>)>,
-    ) -> Result<(), String> {
+    ) -> Result<RoomTxCommitOutcome, String> {
         // A duplicate reads the source at commit. If a write came in during UI validation,
         // repeat the full check on the updated source, including names, locks and permissions.
         let copy = phase == CellShiftPhase::Forward && matches!(&*patch,
@@ -3112,7 +3167,7 @@ impl CellShiftHost {
             }
             result = self.try_commit_room_tx(site, id, phase, revision, patch.clone(), conn, None, None);
         }
-        result.map(|_| ())
+        result
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -3126,7 +3181,7 @@ impl CellShiftHost {
         conn: Option<u64>,
         precomputed: Option<([u8; 32], Option<String>)>,
         checked_host_seq: Option<u64>,
-    ) -> Result<Option<(u64, u64)>, String> {
+    ) -> Result<RoomTxCommitOutcome, String> {
         if id == 0 || (precomputed.is_none() && !patch.wire_valid()) {
             return Err("无效的协作事务操作".into());
         }
@@ -3166,17 +3221,8 @@ impl CellShiftHost {
             } else {
                 lock_unpoison(&self.order)
             };
-            if lock_unpoison(&self.transactions)
-                .latest
-                .get(&site)
-                .is_some_and(|receipt| {
-                    receipt.id == id
-                        && receipt.stamp.0 == phase
-                        && receipt.request_digest == digest
-                        && matches!(receipt.payload, CommittedPayload::RoomTx(_))
-                })
-            {
-                return Ok(None);
+            if self.replay_committed_room_tx_ack(site, id, phase, digest, conn) {
+                return Ok(RoomTxCommitOutcome::AlreadyCommitted);
             }
             self.check_room_tx(site, conn, revision, requires_full_overlay, &patch)?;
             self.check_room_tx_locks(site, phase, &patch)?;
@@ -3272,6 +3318,10 @@ impl CellShiftHost {
         self.check_room_tx_locks(site, phase, &canonical)?;
         let mut wm = lock_unpoison(&self.wm);
         if wm.seq != observed {
+            drop(wm);
+            if self.replay_committed_room_tx_ack(site, id, phase, digest, conn) {
+                return Ok(RoomTxCommitOutcome::AlreadyCommitted);
+            }
             return Err(ROOM_EDIT_RACED.into());
         }
         let forward = phase != CellShiftPhase::Undo;
@@ -3648,7 +3698,7 @@ impl CellShiftHost {
         } else {
             emit_room_watermark(&self.cmd, &self.roster, seq, revision);
         }
-        Ok(checked_host_seq.map(|_| (seq, first_ts)))
+        Ok(RoomTxCommitOutcome::Committed(checked_host_seq.map(|_| (seq, first_ts))))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -5670,11 +5720,17 @@ impl Net {
             self.site, id, CellShiftPhase::Forward, revision, patch, None,
             Some((digest, Some(json))), Some(observed),
         );
-        if !matches!(result, Ok(Some(_))) {
-            self.pending_structure.store(false, Ordering::Release);
-            return result.and_then(|_| Err("该协作历史步骤已处理，请核对工作簿".into()));
+        match result {
+            Ok(RoomTxCommitOutcome::Committed(Some(pair))) => Ok(Some(pair)),
+            Ok(_) => {
+                self.pending_structure.store(false, Ordering::Release);
+                Err("该协作历史步骤已处理，请核对工作簿".into())
+            }
+            Err(err) => {
+                self.pending_structure.store(false, Ordering::Release);
+                Err(err)
+            }
         }
-        result
     }
 
     pub(crate) fn request_room_tx(
@@ -5691,7 +5747,9 @@ impl Net {
             *lock_unpoison(&self.room_tx_pending) = Some((id, phase, patch.clone()));
             let revision = self.structure_seen();
             let site = self.site;
+            let shift_pending = self.shift_pending.clone();
             let pending = self.room_tx_pending.clone();
+            let pending_structure = self.pending_structure.clone();
             spawn_collecting_thread(move || {
                 let precomputed = {
                     let has_peers = !lock_unpoison(&host.roster).peers.is_empty();
@@ -5708,19 +5766,33 @@ impl Net {
                     }
                 };
                 match precomputed {
-                    Ok(pre) => {
-                        if let Err(reason) = host.validate_and_commit_room_tx_cached(
-                            site,
-                            id,
-                            phase,
-                            revision,
-                            patch,
-                            None,
-                            Some(pre),
-                        ) {
+                    Ok(pre) => match host.validate_and_commit_room_tx_cached(
+                        site,
+                        id,
+                        phase,
+                        revision,
+                        patch,
+                        None,
+                        Some(pre),
+                    ) {
+                        Ok(RoomTxCommitOutcome::Committed(_)) => {}
+                        Ok(RoomTxCommitOutcome::AlreadyCommitted) => {
+                            let shift = lock_unpoison(&shift_pending);
+                            let mut entry = lock_unpoison(&pending);
+                            if entry
+                                .as_ref()
+                                .is_some_and(|(expected, mode, _)| *expected == id && *mode == phase)
+                            {
+                                entry.take();
+                                if shift.is_none() {
+                                    pending_structure.store(false, Ordering::Release);
+                                }
+                            }
+                        }
+                        Err(reason) => {
                             reject_pending_room_tx(&host.events, &pending, id, phase, reason);
                         }
-                    }
+                    },
                     Err(reason) => {
                         reject_pending_room_tx(&host.events, &pending, id, phase, reason);
                     }

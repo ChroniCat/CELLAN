@@ -160,6 +160,27 @@ fn assert_f64_near(label: &str, got: Option<f64>, expected: f64) {
     );
 }
 
+/// Sum deduplicated heap payload bytes across all pure `ColSlab::Numbers` slabs in one or more stores.
+/// Unlike `Store::total_cell_heap_bytes()` (which only counts string/formula bytes and returns 0
+/// for numeric slabs), this directly measures `NumberSlab` payload allocations and deduplicates
+/// CoW-shared `Arc<ColSlab>` instances by pointer identity.
+fn deduplicated_numeric_slab_payload_bytes(stores: &[&Store]) -> usize {
+    let mut seen = std::collections::HashSet::<usize>::new();
+    let mut total = 0usize;
+    for store in stores {
+        for (_, page) in store.iter_pages() {
+            for (_, slab) in page.cols.iter_entries() {
+                if seen.insert(Arc::as_ptr(slab) as usize) {
+                    if let ColSlab::Numbers(ns) = slab.as_ref() {
+                        total += ns.heap_payload_bytes();
+                    }
+                }
+            }
+        }
+    }
+    total
+}
+
 // ---------------------------------------------------------------------------
 // 1b-1. NumberSlab sparse state & transition lifecycle
 // ---------------------------------------------------------------------------
@@ -187,15 +208,31 @@ fn p1b_number_slab_sparse_and_transitions() {
 
     // 2) 512 single-cell offset-255 slabs allocate way less than 1 MiB dense (512 * 2048 B = 1 MiB).
     let mut wide = Store::default();
+    let mut dense_control = Store::default();
     for p in 0..8u32 {
         for c in 0..64u32 {
-            wide.set(p * PAGE_ROWS + 255, c, num((p * 64 + c) as f64));
+            let base = p * PAGE_ROWS;
+            wide.set(base + 255, c, num((p * 64 + c) as f64));
+            // Dense control: 33 items per slab (offsets 0..32 + 255) -> upgrades to 256-slot Dense f64 Vec.
+            for off in 0..32u32 {
+                dense_control.set(base + off, c, num((p * 64 + c + off) as f64));
+            }
+            dense_control.set(base + 255, c, num((p * 64 + c) as f64));
         }
     }
+    let sparse_payload = deduplicated_numeric_slab_payload_bytes(&[&wide]);
+    let dense_payload = deduplicated_numeric_slab_payload_bytes(&[&dense_control]);
     assert!(
-        wide.total_cell_heap_bytes() < 64 * 1024,
-        "512 sparse 1-cell NumberSlabs heap payload should be < 64 KiB, got {}",
-        wide.total_cell_heap_bytes()
+        sparse_payload > 0 && sparse_payload < 64 * 1024,
+        "512 sparse 1-cell NumberSlabs heap payload should be in (0, 64 KiB), got {sparse_payload} B"
+    );
+    assert!(
+        dense_payload >= 512 * 2048,
+        "512 dense 33-item NumberSlabs control should allocate >= 1 MiB (512 * 2048 B), got {dense_payload} B"
+    );
+    assert!(
+        dense_payload >= sparse_payload * 16,
+        "dense control ({dense_payload} B) must be >= 16x larger than sparse ({sparse_payload} B)"
     );
 
     // 3) Up to 32 numbers stays Sparse; 33rd upgrades to Dense; deleting down to 16 demotes back.
@@ -1433,5 +1470,98 @@ fn review_fix7_and_8_array_prefix_left_error_precedence_and_mar_range_qual() {
     assert!(
         !tpl.has_3d_qual(),
         "Mar!B2:Mar!C3 must not set has_3d_qual (B2:Mar! is not a 3D sheet span)"
+    );
+}
+
+#[test]
+fn m5p3d1_29_numeric_slab_payload_delta_and_dict_merge_overflow_above_192() {
+    // 1) Deduplicated numeric slab payload counter measures real NumberSlab bytes (whereas
+    //    `total_cell_heap_bytes()` only counts strings/formulas and returns 0 for pure numbers).
+    let mut sparse = Store::default();
+    let mut dense = Store::default();
+    for p in 0..8u32 {
+        for c in 0..64u32 {
+            let base = p * PAGE_ROWS;
+            sparse.set(base + 255, c, num((p * 64 + c) as f64));
+            for off in 0..32u32 {
+                dense.set(base + off, c, num((p * 64 + c + off) as f64));
+            }
+            dense.set(base + 255, c, num((p * 64 + c) as f64));
+        }
+    }
+    assert_eq!(sparse.total_cell_heap_bytes(), 0);
+    assert_eq!(dense.total_cell_heap_bytes(), 0);
+
+    let sparse_bytes = deduplicated_numeric_slab_payload_bytes(&[&sparse]);
+    let dense_bytes = deduplicated_numeric_slab_payload_bytes(&[&dense]);
+    assert!(sparse_bytes >= 512 * std::mem::size_of::<f64>());
+    assert!(sparse_bytes <= 512 * 64);
+    assert!(dense_bytes >= 512 * 256 * std::mem::size_of::<f64>());
+    assert!(dense_bytes - sparse_bytes >= 512 * (2048 - 64));
+
+    // CoW-cloned store shares Arc<ColSlab> pointers: deduplicated count stays equal to one copy.
+    let sparse_clone = sparse.clone();
+    assert_eq!(
+        deduplicated_numeric_slab_payload_bytes(&[&sparse, &sparse_clone]),
+        sparse_bytes
+    );
+
+    // 2) Adjacent DictText slab merge during non-256-aligned row insert:
+    //    - 90 + 90 (with 50+90=140 <= 192 on the split page) stays Dict;
+    //    - 160 + 160 (with 50+160=210 > DICT_TEXT_MAX_UNIQUE=192) overflows to Dense cleanly.
+    let mut store = Store::default();
+    for r in 0..(PAGE_ROWS * 3) {
+        let page_id = r / PAGE_ROWS;
+        store.set(r, 0, txt(&format!("BELOW_P{page_id}_{}", r % 90)));
+        store.set(r, 1, txt(&format!("OVER_P{page_id}_{}", r % 160)));
+    }
+    for col in [0u32, 1u32] {
+        for p in 0..3u32 {
+            assert!(
+                matches!(
+                    store.page(p).unwrap().cols.get(col).unwrap().as_ref(),
+                    ColSlab::Values(vs) if vs.is_dict_text()
+                ),
+                "pre-remap page {p} col {col} must be Dict"
+            );
+        }
+    }
+
+    let mut cleared = CellJournal::default();
+    store.remap_axis(true, 17, |r| Some(if r >= 17 { r + 50 } else { r }), &mut cleared);
+
+    // New page 2 holds old rows 462..512 (50 rows from page 1) + old rows 512..718 (206 rows from page 2).
+    // Col 0 has 50 + 90 = 140 <= 192 distinct values -> remains Dict.
+    assert!(
+        matches!(
+            store.page(2).unwrap().cols.get(0).unwrap().as_ref(),
+            ColSlab::Values(vs) if vs.is_dict_text()
+        ),
+        "col 0 (50 + 90 = 140 <= {DICT_TEXT_MAX_UNIQUE}) should remain Dict"
+    );
+    // Col 1 has 50 + 160 = 210 > 192 distinct values -> must fall back to Dense!
+    assert!(
+        matches!(
+            store.page(2).unwrap().cols.get(1).unwrap().as_ref(),
+            ColSlab::Values(vs) if !vs.is_dict_text() && !vs.is_sparse()
+        ),
+        "col 1 (50 + 160 = 210 > {DICT_TEXT_MAX_UNIQUE}) must overflow to Dense"
+    );
+    // Verify shifted values round-trip accurately across the split boundary on page 2.
+    assert_eq!(
+        store.get(512, 1).unwrap().value.clone(),
+        Value::text(format!("OVER_P1_{}", 462 % 160))
+    );
+    assert_eq!(
+        store.get(561, 1).unwrap().value.clone(),
+        Value::text(format!("OVER_P1_{}", 511 % 160))
+    );
+    assert_eq!(
+        store.get(562, 1).unwrap().value.clone(),
+        Value::text(format!("OVER_P2_{}", 512 % 160))
+    );
+    assert_eq!(
+        store.get(767, 1).unwrap().value.clone(),
+        Value::text(format!("OVER_P2_{}", 717 % 160))
     );
 }

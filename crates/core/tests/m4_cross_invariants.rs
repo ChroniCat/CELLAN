@@ -1814,35 +1814,128 @@ fn m4_core_failed_transactions_preserve_strict_atomicity() {
         assert_unchanged(&wb, &history, "stale_cas:ConditionalPastePatch");
     }
 
-    // 4. Sheet protection preflight guard + unconfirmed rollback atomicity
+    // 4. Core sheet-protection preflight guard + real mixed locked/unlocked batch Tx rejection + unconfirmed rollback atomicity
+    //    (Note: plain `TxIntent::CellBatch` delegates password-unlocked edit-range grants to the app layer,
+    //     while `cell_write_blocked_reason` and `TxIntent::ImageBatch` enforce sheet-protection preflight
+    //     directly inside `WorkbookTx::execute`.)
     {
         let mut prot_wb = baseline.clone();
         prot_wb.sheets[0].protection = Some(SheetProtection::default());
         prot_wb.dirty = false;
         let prot_snap = prot_wb.clone();
 
-        // Batch containing one unlocked cell and one locked cell must be rejected before mutating EITHER!
+        // Prepare unlocked cell (17,0) alongside default-locked cell (17,1).
         let unlocked_sid = prot_wb.styles.intern(CellStyle {
             locked: false,
             ..prot_wb.styles.get(0).clone()
         });
         prot_wb.sheets[0].set_style(17, 0, unlocked_sid);
+        prot_wb.dirty = false;
         let prot_snap_with_unlock = prot_wb.clone();
-        let candidate_coords = [(17u32, 0u32), (17u32, 1u32)]; // (17,1) has default locked=true
-        let all_writable = candidate_coords.iter().all(|&(r, c)| {
-            prot_wb.sheets[0].protection.is_none()
-                || !prot_wb.styles.get(prot_wb.sheets[0].style_of(r, c)).locked
-                || prot_wb.sheets[0]
-                    .protected_ranges
-                    .iter()
-                    .any(|pr| pr.contains(r, c))
-        });
-        assert!(!all_writable, "locked cell (17,1) must fail protection check");
+        let prot_history = UndoStack::new();
+
+        // 4a. Core cell protection predicate distinguishes unlocked / passwordless allow-edit range vs locked.
+        assert!(
+            sheetcore::image_batch::cell_write_blocked_reason(&prot_wb, 0, 17, 0).is_none(),
+            "explicitly unlocked cell (17,0) must pass core protection check"
+        );
+        assert!(
+            sheetcore::image_batch::cell_write_blocked_reason(&prot_wb, 0, 24, 0).is_none(),
+            "passwordless allow-edit range cell (24,0) must pass core protection check"
+        );
+        assert!(
+            sheetcore::image_batch::cell_write_blocked_reason(&prot_wb, 0, 17, 1).is_some(),
+            "default-locked cell (17,1) must be rejected by core protection check"
+        );
+
+        // 4b. Submit the mixed [unlocked (17,0), locked (17,1)] batch through a real core transaction
+        //     (`WorkbookTx::execute` + `TxIntent::ImageBatch`) -> MUST reject atomically with `TxError::WriteBlocked`
+        //     leaving even the earlier unlocked cell (17,0), `wb.dirty`, and undo history untouched!
+        let mixed_intent = sheetcore::image_batch::ImageBatchIntent {
+            sheet: 0,
+            label: "mixed_locked_unlocked_batch".into(),
+            cell_writes: vec![
+                CellWrite::cell(17, 0, num(123.0)), // unlocked cell listed first!
+                CellWrite::cell(17, 1, num(456.0)), // locked cell must abort the entire batch!
+            ],
+            added_cell_images: Default::default(),
+            retire_cell_image_ids: Vec::new(),
+            pictures_after: None,
+            hydrated_before_pictures: None,
+            row_heights: Vec::new(),
+        };
+        assert_eq!(
+            WorkbookTx::execute(
+                &mut prot_wb,
+                TxIntent::ImageBatch(Box::new(mixed_intent)),
+                (0, 17, 0),
+            )
+            .unwrap_err(),
+            TxError::WriteBlocked,
+            "mixed unlocked+locked batch must be rejected by real core tx preflight"
+        );
+        assert!(!prot_wb.dirty, "rejected mixed batch must not mark wb.dirty");
+        assert_eq!(
+            prot_history.depth(),
+            (0, 0),
+            "rejected mixed batch must not push undo history"
+        );
         assert_semantic_eq(
             &prot_snap_with_unlock,
             &prot_wb,
             &trace,
-            "protection:rejected_batch",
+            "protection:rejected_mixed_batch_tx",
+        );
+
+        // 4c. Positive control on a clone: unlocked-only batch succeeds through the exact same tx path,
+        //     proving 4b failed specifically due to locked cell (17,1).
+        {
+            let mut ok_wb = prot_wb.clone();
+            let unlocked_only = sheetcore::image_batch::ImageBatchIntent {
+                sheet: 0,
+                label: "unlocked_only_batch".into(),
+                cell_writes: vec![CellWrite::cell(17, 0, num(123.0))],
+                added_cell_images: Default::default(),
+                retire_cell_image_ids: Vec::new(),
+                pictures_after: None,
+                hydrated_before_pictures: None,
+                row_heights: Vec::new(),
+            };
+            WorkbookTx::execute(
+                &mut ok_wb,
+                TxIntent::ImageBatch(Box::new(unlocked_only)),
+                (0, 17, 0),
+            )
+            .expect("unlocked-only batch must succeed on protected sheet");
+            assert_eq!(ok_wb.sheets[0].value(17, 0), Value::Number(123.0));
+        }
+
+        // 4d. StructuralWithCells on a protected sheet must also reject atomically with WriteBlocked.
+        assert_eq!(
+            WorkbookTx::execute(
+                &mut prot_wb,
+                TxIntent::StructuralWithCells {
+                    sheet: 0,
+                    op: Structural::InsertRows { at: 17, n: 1 },
+                    writes: vec![sheetcore::tx::StyledCellWrite {
+                        row: 17,
+                        col: 0,
+                        cell: Some(num(777.0)),
+                        style: None,
+                    }],
+                },
+                (0, 17, 0),
+            )
+            .unwrap_err(),
+            TxError::WriteBlocked
+        );
+        assert!(!prot_wb.dirty);
+        assert_eq!(prot_history.depth(), (0, 0));
+        assert_semantic_eq(
+            &prot_snap_with_unlock,
+            &prot_wb,
+            &trace,
+            "protection:rejected_structural_with_cells",
         );
 
         // And if an unconfirmed local transaction is rejected by collaboration before host
@@ -2820,7 +2913,7 @@ fn m4_core_incremental_vs_full_recalc_stress_under_dynamic_arrays_and_structural
 fn m4_core_spill_blank_noop_clear_all_blocker_undo_and_foreign_dynamic_roundtrip() {
     let trace = Trace::new("m4_core_targeted_regressions", 0x4D34_E001);
 
-    // 1. Cross-sheet declared_dynamic_formulas preserved across InsertCols & DeleteRows (#REF!) Undo/Redo
+    // 1a. Cross-sheet declared_dynamic_formulas preserved across InsertCols & DeleteCols shift-back Undo/Redo
     {
         let mut wb = Workbook::new_blank();
         wb.sheets[0].name = "Src".into();
@@ -2828,10 +2921,11 @@ fn m4_core_spill_blank_noop_clear_all_blocker_undo_and_foreign_dynamic_roundtrip
         wb.sheets[0].set_with_dynamic_declaration(0, 1, fml("=SEQUENCE(3,1,10,5)"), true);
         wb.sheets[1].set_with_dynamic_declaration(0, 0, fml("=SUM(Src!B1#)+Src!B1"), true);
         recalc_all_force(&mut wb);
+        assert_eq!(wb.sheets[1].value(0, 0), Value::Number(55.0));
         let s0 = wb.clone();
         let mut history = UndoStack::new();
 
-        // InsertCols shifts Src!B1 -> Src!C1
+        // InsertCols at col 0 shifts Src!B1 -> Src!C1 (col 2)
         let c1 = WorkbookTx::execute(
             &mut wb,
             TxIntent::from_structural(0, &Structural::InsertCols { at: 0, n: 1 }),
@@ -2841,8 +2935,9 @@ fn m4_core_spill_blank_noop_clear_all_blocker_undo_and_foreign_dynamic_roundtrip
         recalc_all_force(&mut wb);
         history.push_tx(c1);
         assert!(wb.sheets[1].is_declared_dynamic_formula(0, 0));
+        assert_eq!(wb.sheets[1].value(0, 0), Value::Number(55.0));
 
-        // DeleteCols on col 1 destroys Src!C1 -> #REF! in View!A1
+        // DeleteCols on col 1 deletes the empty column before C1, shifting Src!C1 back to Src!B1 (= 55)
         let c2 = WorkbookTx::execute(
             &mut wb,
             TxIntent::from_structural(0, &Structural::DeleteCols { at: 1, n: 1 }),
@@ -2851,6 +2946,7 @@ fn m4_core_spill_blank_noop_clear_all_blocker_undo_and_foreign_dynamic_roundtrip
         .unwrap();
         recalc_all_force(&mut wb);
         history.push_tx(c2);
+        assert_eq!(wb.sheets[1].value(0, 0), Value::Number(55.0));
         let s1 = wb.clone();
 
         // Undo both -> S2 == S0 (including declared_dynamic_formulas == true on View!A1!)
@@ -2867,6 +2963,96 @@ fn m4_core_spill_blank_noop_clear_all_blocker_undo_and_foreign_dynamic_roundtrip
             recalc_all_force(&mut wb);
         }
         assert_semantic_eq(&s1, &wb, &trace, "foreign_dynamic:S3==S1");
+    }
+
+    // 1b. Deleting the actual shifted source anchor col 2 (Src!C1) must yield `#REF!` in View!A1,
+    //     update dynamic-array metadata cleanly, restore `55` on Undo, and return `#REF!` on Redo!
+    {
+        let mut wb = Workbook::new_blank();
+        wb.sheets[0].name = "Src".into();
+        wb.sheets.push(Sheet::new("View"));
+        wb.sheets[0].set_with_dynamic_declaration(0, 1, fml("=SEQUENCE(3,1,10,5)"), true);
+        wb.sheets[1].set_with_dynamic_declaration(0, 0, fml("=SUM(Src!B1#)+Src!B1"), true);
+        recalc_all_force(&mut wb);
+        assert_eq!(wb.sheets[1].value(0, 0), Value::Number(55.0));
+        let s0 = wb.clone();
+        let mut history = UndoStack::new();
+
+        // InsertCols at col 0 shifts Src!B1 (col 1) -> Src!C1 (col 2)
+        let c1 = WorkbookTx::execute(
+            &mut wb,
+            TxIntent::from_structural(0, &Structural::InsertCols { at: 0, n: 1 }),
+            (0, 0, 0),
+        )
+        .unwrap();
+        recalc_all_force(&mut wb);
+        history.push_tx(c1);
+        assert!(wb.sheets[0].is_declared_dynamic_formula(0, 2));
+        assert_eq!(wb.sheets[0].spill_shapes.get(&CellRef::new(0, 2)), Some(&(3, 1)));
+        assert_eq!(wb.sheets[1].value(0, 0), Value::Number(55.0));
+        assert!(
+            wb.sheets[1]
+                .get(0, 0)
+                .and_then(|c| c.formula.as_deref().map(str::to_owned))
+                .is_some_and(|f| f.contains("Src!C1#")),
+            "View!A1 must track shifted Src!C1#"
+        );
+        let s_after_insert = wb.clone();
+
+        // DeleteCols on actual shifted source anchor col 2 destroys Src!C1 -> `#REF!` in View!A1!
+        let c2 = WorkbookTx::execute(
+            &mut wb,
+            TxIntent::from_structural(0, &Structural::DeleteCols { at: 2, n: 1 }),
+            (0, 0, 2),
+        )
+        .unwrap();
+        recalc_all_force(&mut wb);
+        history.push_tx(c2);
+        assert_eq!(
+            wb.sheets[1].value(0, 0),
+            Value::Error(sheetcore::formula::ErrKind::Ref),
+            "deleting shifted source col 2 must produce #REF! in View!A1"
+        );
+        assert!(
+            wb.sheets[1]
+                .get(0, 0)
+                .and_then(|c| c.formula.as_deref().map(str::to_owned))
+                .is_some_and(|f| f.contains("#REF!")),
+            "View!A1 formula must rewrite deleted col 2 reference to #REF!"
+        );
+        assert!(wb.sheets[1].is_declared_dynamic_formula(0, 0));
+        assert!(
+            wb.sheets[0].spilled.is_empty() && wb.sheets[0].spill_shapes.is_empty(),
+            "deleting anchor col 2 must clear Src spill metadata"
+        );
+        assert!(!wb.sheets[0].is_declared_dynamic_formula(0, 2));
+        let s1_ref = wb.clone();
+
+        // Undo DeleteCols(col 2) restores Src!C1 and View!A1 == 55!
+        assert_eq!(history.undo_workbook(&mut wb, allow_all).unwrap().skipped, 0);
+        recalc_all_force(&mut wb);
+        assert_eq!(wb.sheets[1].value(0, 0), Value::Number(55.0));
+        assert!(wb.sheets[0].is_declared_dynamic_formula(0, 2));
+        assert_eq!(wb.sheets[0].spill_shapes.get(&CellRef::new(0, 2)), Some(&(3, 1)));
+        assert_semantic_eq(&s_after_insert, &wb, &trace, "foreign_dynamic_del_col2:undo1");
+
+        // Undo InsertCols(col 0) restores S0!
+        assert_eq!(history.undo_workbook(&mut wb, allow_all).unwrap().skipped, 0);
+        recalc_all_force(&mut wb);
+        assert_eq!(wb.sheets[1].value(0, 0), Value::Number(55.0));
+        assert_semantic_eq(&s0, &wb, &trace, "foreign_dynamic_del_col2:S2==S0");
+
+        // Redo both returns `#REF!` and matches s1_ref!
+        for _ in 0..2 {
+            assert_eq!(history.redo_workbook(&mut wb, allow_all).unwrap().skipped, 0);
+            recalc_all_force(&mut wb);
+        }
+        assert_eq!(
+            wb.sheets[1].value(0, 0),
+            Value::Error(sheetcore::formula::ErrKind::Ref)
+        );
+        assert!(wb.sheets[0].spilled.is_empty() && wb.sheets[0].spill_shapes.is_empty());
+        assert_semantic_eq(&s1_ref, &wb, &trace, "foreign_dynamic_del_col2:S3==S1");
     }
 
     // 2. Writing blank onto already-spilled tail cell is strict no-op, while ClearAll (blank + style=0)

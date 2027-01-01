@@ -91,6 +91,27 @@ fn parse_u32_pair(s: &str) -> Option<(u32, u32)> {
     Some((a.trim().parse().ok()?, b.trim().parse().ok()?))
 }
 
+/// 解析 `SC_LEVEL` 大纲层级参数：仅接受显式 ASCII `'r'`（行）或 `'c'`（列）前缀后接 `>= 1` 的无符号整数。
+pub(crate) fn parse_outline_level_spec(spec: &str) -> Result<(bool, u8), String> {
+    let trimmed = spec.trim();
+    let (rows, rest) = if let Some(rest) = trimmed.strip_prefix('r') {
+        (true, rest)
+    } else if let Some(rest) = trimmed.strip_prefix('c') {
+        (false, rest)
+    } else {
+        return Err(format!(
+            "SC_LEVEL 参数无效（{spec:?}）：须以 ASCII 'r' 或 'c' 开头后接层级数字"
+        ));
+    };
+    let level = rest
+        .trim()
+        .parse::<u8>()
+        .ok()
+        .filter(|&k| k >= 1)
+        .ok_or_else(|| format!("SC_LEVEL 层级无效（{spec:?}）：须为 >= 1 的整数层级"))?;
+    Ok((rows, level))
+}
+
 /// 探针执行期借用的核心单文档投影视图。
 /// 保留 `wb` 与 `undo` 原始字段名，使既有裸写棘轮完整可观测。
 pub(crate) struct ProbeCore<'a> {
@@ -278,6 +299,7 @@ pub(crate) trait HeadlessProbeHost {
     fn open_macro_view(&mut self);
     fn structural(&mut self, op: sheetcore::structural::Structural);
     fn ribbon_action(&mut self, action: &str, ctx: &egui::Context);
+    fn clear_selection(&mut self);
     fn do_undo(&mut self, redo: bool);
     fn run_macro_via_excel(&mut self, name: &str);
     fn switch_tab(&mut self, idx: usize);
@@ -383,26 +405,58 @@ pub(crate) fn run_post_load_probes(host: &mut impl HeadlessProbeHost) {
             .filter_map(|x| x.trim().parse::<f32>().ok())
             .collect();
         if v.len() == 4 {
+            let (before_len, before_ids): (usize, BTreeSet<u32>) = {
+                let c = host.core_mut();
+                let tbs = &c.wb.sheet(*c.sheet_idx).textboxes;
+                (tbs.len(), tbs.iter().map(|tb| tb.id).collect())
+            };
             host.tb_create(v[0], v[1], v[2], v[3]);
-            let idx = host.canvas_focus().shape_primary().unwrap_or(0);
-            if let Ok(t) = std::env::var("SC_TB_TEXT") {
-                let mut tb = {
-                    let c = host.core_mut();
-                    c.wb.sheet(*c.sheet_idx).textboxes[idx].clone()
-                };
-                tb.text = t;
-                host.tb_commit(idx, tb);
+            let created_idx = {
+                let focus_idx = host.canvas_focus().shape_primary();
+                let c = host.core_mut();
+                let tbs = &c.wb.sheet(*c.sheet_idx).textboxes;
+                if tbs.len() <= before_len {
+                    None
+                } else if let Some(idx) = focus_idx
+                    && tbs.get(idx).is_some_and(|tb| !before_ids.contains(&tb.id))
+                {
+                    Some(idx)
+                } else {
+                    tbs.iter()
+                        .enumerate()
+                        .rev()
+                        .find_map(|(i, tb)| (!before_ids.contains(&tb.id)).then_some(i))
+                        .or_else(|| (tbs.len() > before_len).then_some(tbs.len() - 1))
+                }
+            };
+            if let Some(idx) = created_idx {
+                if let Ok(t) = std::env::var("SC_TB_TEXT") {
+                    let tb = {
+                        let c = host.core_mut();
+                        c.wb.sheet(*c.sheet_idx).textboxes.get(idx).cloned()
+                    };
+                    if let Some(mut tb) = tb {
+                        tb.text = t;
+                        host.tb_commit(idx, tb);
+                    }
+                }
+                let c = host.core_mut();
+                let sh = c.wb.sheet(*c.sheet_idx);
+                if let Some(tb) = sh.textboxes.get(idx) {
+                    eprintln!(
+                        "[tb] 新建 idx={idx} 共 {} 个，rect={:?}",
+                        sh.textboxes.len(),
+                        tb.rect_px(
+                            &sheetcore::layout::Axis::new(sheetcore::layout::DEFAULT_COL_W),
+                            &sheetcore::layout::Axis::new(sheetcore::layout::DEFAULT_ROW_H)
+                        )
+                    );
+                }
+            } else {
+                let c = host.core_mut();
+                let count = c.wb.sheet(*c.sheet_idx).textboxes.len();
+                eprintln!("[tb] 插入被拒绝或未生效（共 {count} 个）：{}", c.status);
             }
-            let c = host.core_mut();
-            let sh = c.wb.sheet(*c.sheet_idx);
-            eprintln!(
-                "[tb] 新建 idx={idx} 共 {} 个，rect={:?}",
-                sh.textboxes.len(),
-                sh.textboxes[idx].rect_px(
-                    &sheetcore::layout::Axis::new(sheetcore::layout::DEFAULT_COL_W),
-                    &sheetcore::layout::Axis::new(sheetcore::layout::DEFAULT_ROW_H)
-                )
-            );
         }
     }
 
@@ -854,17 +908,24 @@ pub(crate) fn run_post_load_probes(host: &mut impl HeadlessProbeHost) {
         }
         Ok("level") => {
             if let Ok(spec) = std::env::var("SC_LEVEL") {
-                let axis = spec.chars().next().unwrap_or('r');
-                let k: u8 = spec[1..].trim().parse().unwrap_or(1);
-                host.set_outline_level(axis != 'c', k);
-                let c = host.core_mut();
-                eprintln!("[level] {} -> {}", spec, c.status);
-                let sh = c.wb.sheet(*c.sheet_idx);
-                let mut v: Vec<u32> = sh.hidden_rows_user.iter().copied().collect();
-                v.sort();
-                let mut w: Vec<u32> = sh.hidden_cols.iter().copied().collect();
-                w.sort();
-                eprintln!("[level] hidden_rows={v:?} hidden_cols={w:?}");
+                match parse_outline_level_spec(&spec) {
+                    Ok((rows, k)) => {
+                        host.set_outline_level(rows, k);
+                        let c = host.core_mut();
+                        eprintln!("[level] {} -> {}", spec, c.status);
+                        let sh = c.wb.sheet(*c.sheet_idx);
+                        let mut v: Vec<u32> = sh.hidden_rows_user.iter().copied().collect();
+                        v.sort();
+                        let mut w: Vec<u32> = sh.hidden_cols.iter().copied().collect();
+                        w.sort();
+                        eprintln!("[level] hidden_rows={v:?} hidden_cols={w:?}");
+                    }
+                    Err(err) => {
+                        let c = host.core_mut();
+                        *c.status = err.clone();
+                        eprintln!("[level] 忽略无效参数 {spec:?} -> {err}");
+                    }
+                }
             }
         }
         Ok("outline_set") => {
@@ -1937,7 +1998,126 @@ pub(crate) fn ribbon_probe(host: &mut impl HeadlessProbeHost, ctx: &egui::Contex
     }
 }
 
-/// 无界面自检：编辑 → 撤销 → 重做 → 格式撤销
+/// `SC_UNDO_TEST` 单阶段单元格快照（显式区分显示值、`authored_input` 与样式，空格不 panic）。
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct UndoProbeCellSnap {
+    pub(crate) value: Value,
+    pub(crate) authored_input: Option<Cell>,
+    pub(crate) style: sheetcore::style::CellStyle,
+}
+
+/// `SC_UNDO_TEST` 全流程验证报告（编辑 → 撤销 → 重做 → 样式 → 撤销 → 真实清除 → 撤销 → 重做）。
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct UndoProbeReport {
+    pub(crate) initial: UndoProbeCellSnap,
+    pub(crate) after_edit: UndoProbeCellSnap,
+    pub(crate) after_edit_undo: UndoProbeCellSnap,
+    pub(crate) after_edit_redo: UndoProbeCellSnap,
+    pub(crate) after_style: UndoProbeCellSnap,
+    pub(crate) after_style_undo: UndoProbeCellSnap,
+    pub(crate) after_clear: UndoProbeCellSnap,
+    pub(crate) after_clear_undo: UndoProbeCellSnap,
+    pub(crate) after_clear_redo: UndoProbeCellSnap,
+    pub(crate) undo_depth: (usize, usize),
+    pub(crate) ok: bool,
+}
+
+fn capture_undo_probe_cell(
+    host: &mut impl HeadlessProbeHost,
+    r: u32,
+    col: u32,
+) -> UndoProbeCellSnap {
+    let c = host.core_mut();
+    let sh = c.wb.sheet(*c.sheet_idx);
+    let value = sh.value(r, col);
+    let authored_input = sh.authored_input(r, col).map(|cow| cow.into_owned());
+    let st_idx = sh.style_of(r, col);
+    let style = c.wb.styles.get(st_idx).clone();
+    UndoProbeCellSnap {
+        value,
+        authored_input,
+        style,
+    }
+}
+
+/// 执行无界面撤销/重做/格式/真实清除自检并返回各阶段快照。
+pub(crate) fn run_undo_probe_steps(host: &mut impl HeadlessProbeHost) -> UndoProbeReport {
+    let (r, col) = (1u32, 1u32);
+    let initial = capture_undo_probe_cell(host, r, col);
+    // 1) 编辑
+    {
+        let c = host.core_mut();
+        *c.sel = (r, col);
+        *c.sel_end = (r, col);
+    }
+    host.set_editing_buf("999".into());
+    host.commit_edit(None);
+    let after_edit = capture_undo_probe_cell(host, r, col);
+    // 2) 撤销编辑
+    host.do_undo(false);
+    let after_edit_undo = capture_undo_probe_cell(host, r, col);
+    // 3) 重做编辑
+    host.do_undo(true);
+    let after_edit_redo = capture_undo_probe_cell(host, r, col);
+    // 4) 格式：加粗后撤销
+    {
+        let c = host.core_mut();
+        *c.sel = (r, col);
+        *c.sel_end = (r, col);
+    }
+    host.apply_style_probe(&|st| st.bold = !st.bold);
+    let after_style = capture_undo_probe_cell(host, r, col);
+    host.do_undo(false);
+    let after_style_undo = capture_undo_probe_cell(host, r, col);
+    // 5) 走真实清除内容命令（`clear_selection`），生成真实事务与撤销记录，再验证撤销与重做
+    {
+        let c = host.core_mut();
+        *c.sel = (r, col);
+        *c.sel_end = (r, col);
+    }
+    host.clear_selection();
+    let after_clear = capture_undo_probe_cell(host, r, col);
+    host.do_undo(false);
+    let after_clear_undo = capture_undo_probe_cell(host, r, col);
+    host.do_undo(true);
+    let after_clear_redo = capture_undo_probe_cell(host, r, col);
+
+    let undo_depth = host.core_mut().undo.depth();
+    let expected_edit_input = Some(Cell {
+        value: Value::Number(999.0),
+        formula: None,
+    });
+    let ok = after_edit.value == Value::Number(999.0)
+        && after_edit.authored_input == expected_edit_input
+        && after_edit.style == initial.style
+        && after_edit_undo == initial
+        && after_edit_redo == after_edit
+        && after_style.style.bold == !initial.style.bold
+        && after_style.value == after_edit.value
+        && after_style.authored_input == after_edit.authored_input
+        && after_style_undo == after_edit
+        && after_clear.value == Value::Empty
+        && after_clear.authored_input.is_none()
+        && after_clear.style == initial.style
+        && after_clear_undo == after_edit
+        && after_clear_redo == after_clear;
+
+    UndoProbeReport {
+        initial,
+        after_edit,
+        after_edit_undo,
+        after_edit_redo,
+        after_style,
+        after_style_undo,
+        after_clear,
+        after_clear_undo,
+        after_clear_redo,
+        undo_depth,
+        ok,
+    }
+}
+
+/// 无界面自检：编辑 → 撤销 → 重做 → 格式撤销 → 真实清除 → 撤销 → 重做
 pub(crate) fn undo_probe(host: &mut impl HeadlessProbeHost) {
     if std::env::var("SC_UNDO_TEST").is_err()
         || host.core_mut().has_open_rx
@@ -1946,97 +2126,23 @@ pub(crate) fn undo_probe(host: &mut impl HeadlessProbeHost) {
         return;
     }
     host.probes_mut().probe_done = true;
-    let (r, col) = (1u32, 1u32);
-    let orig = {
-        let c = host.core_mut();
-        c.wb.sheet(*c.sheet_idx)
-            .get(r, col)
-            .map(|x| x.value.display())
-            .unwrap_or_default()
-    };
-    // 1) 编辑
-    *host.core_mut().sel = (r, col);
-    host.set_editing_buf("999".into());
-    host.commit_edit(None);
-    let after_edit = {
-        let c = host.core_mut();
-        c.wb.sheet(*c.sheet_idx).get(r, col).unwrap().value.display()
-    };
-    // 2) 撤销
-    host.do_undo(false);
-    let after_undo = {
-        let c = host.core_mut();
-        c.wb.sheet(*c.sheet_idx).get(r, col).unwrap().value.display()
-    };
-    // 3) 重做
-    host.do_undo(true);
-    let after_redo = {
-        let c = host.core_mut();
-        c.wb.sheet(*c.sheet_idx).get(r, col).unwrap().value.display()
-    };
-    // 4) 格式：加粗后撤销
-    *host.core_mut().sel = (r, col);
-    host.apply_style_probe(&|st| st.bold = !st.bold);
-    let bold_after = {
-        let c = host.core_mut();
-        let st_idx = c.wb.sheet(*c.sheet_idx).style_of(r, col);
-        c.wb.styles.get(st_idx).bold
-    };
-    host.do_undo(false);
-    let bold_undo = {
-        let c = host.core_mut();
-        let st_idx = c.wb.sheet(*c.sheet_idx).style_of(r, col);
-        c.wb.styles.get(st_idx).bold
-    };
-    // 5) 清除后撤销
-    {
-        let c = host.core_mut();
-        *c.sel = (r, col);
-        let si = *c.sheet_idx;
-        c.wb
-            .sheet_mut(si)
-            .set(
-            r,
-            col,
-            Cell {
-                value: Value::Empty,
-                formula: None,
-            },
-        );
-        c.undo.push(sheetcore::undo::Action {
-            label: "清除".into(),
-            merges: None,
-            snap_before: None,
-            snap_after: None,
-            by_site: 0,
-            pictures: None,
-            shapes: None,
-            deltas: vec![sheetcore::undo::CellDelta {
-                dynamic: None,
-                sheet: si,
-                row: r,
-                col,
-                before: Cell {
-                    value: Value::Number(7.0),
-                    formula: None,
-                },
-                after: Cell {
-                    value: Value::Empty,
-                    formula: None,
-                },
-                before_style: 0,
-                after_style: 0,
-            }],
-            focus: (si, r, col),
-            refresh_sizes: None,
-        });
+    let report = run_undo_probe_steps(host);
+    if !report.ok {
+        *host.core_mut().status = "SC_UNDO_TEST 校验失败：撤销/重做/清除状态与预期不符".into();
     }
-    host.do_undo(false);
-    let c = host.core_mut();
-    let clear_undo = c.wb.sheet(*c.sheet_idx).get(r, col).unwrap().value.display();
     eprintln!(
-        "[undo] 原值={orig} 编辑后={after_edit} 撤销后={after_undo} 重做后={after_redo} 加粗={bold_after} 撤销后={bold_undo} 清除撤销={clear_undo} 深度={:?}",
-        c.undo.depth()
+        "[undo] ok={} 原值={:?} 编辑后={:?} 撤销后={:?} 重做后={:?} 加粗={} 撤销后={} 清除后={:?} 清除撤销={:?} 清除重做={:?} 深度={:?}",
+        report.ok,
+        report.initial.value.display(),
+        report.after_edit.value.display(),
+        report.after_edit_undo.value.display(),
+        report.after_edit_redo.value.display(),
+        report.after_style.style.bold,
+        report.after_style_undo.style.bold,
+        report.after_clear.value.display(),
+        report.after_clear_undo.value.display(),
+        report.after_clear_redo.value.display(),
+        report.undo_depth
     );
 }
 
@@ -2390,6 +2496,7 @@ mod tests {
             self.struct_ops += 1;
         }
         fn ribbon_action(&mut self, _action: &str, _ctx: &egui::Context) {}
+        fn clear_selection(&mut self) {}
         fn do_undo(&mut self, _redo: bool) {}
         fn run_macro_via_excel(&mut self, _name: &str) {}
         fn switch_tab(&mut self, idx: usize) {

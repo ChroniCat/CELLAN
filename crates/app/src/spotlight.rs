@@ -202,8 +202,19 @@ impl AxisStrip {
         }
         let i0 = self.cells.partition_point(|c| c.idx < lo_idx);
         let i1 = self.cells.partition_point(|c| c.idx <= hi_idx);
+        let base_len = out.len();
         for cell in &self.cells[i0..i1] {
-            push_merged_span(out, cell.lo, cell.hi);
+            if cell.hi <= cell.lo + 0.25 {
+                continue;
+            }
+            if out.len() > base_len
+                && let Some(last) = out.last_mut()
+                && cell.lo <= last.1 + 0.5
+            {
+                last.1 = last.1.max(cell.hi);
+            } else {
+                out.push((cell.lo, cell.hi));
+            }
         }
     }
 }
@@ -225,7 +236,9 @@ fn push_merged_span(out: &mut Vec<(f32, f32)>, lo: f32, hi: f32) {
     }
     if let Some(last) = out.last_mut()
         && lo <= last.1 + 0.5
+        && hi >= last.0 - 0.5
     {
+        last.0 = last.0.min(lo);
         last.1 = last.1.max(hi);
         return;
     }

@@ -55,12 +55,20 @@ pub(super) struct Clip {
     pub(super) cut: bool,
 }
 
-/// Source areas of a multi-selection, ordered along its single varying axis.
+#[derive(Default)]
+enum CopyOutlineLayout {
+    #[default]
+    ByRow,
+    ByCol,
+    Grid2D(Box<(Vec<(u32, u32)>, Vec<(u32, u32)>)>),
+}
+
+/// Source areas of a multi-selection, ordered along its single varying axis or 2D Cartesian bands.
 #[derive(Default)]
 pub(crate) struct CopyOutline {
     axis: Option<Box<sheetcore::transfer::AxisCopy>>,
     areas: Vec<(u32, u32, u32, u32)>,
-    by_row: bool,
+    layout: CopyOutlineLayout,
     pub(super) source: Option<(u64, u64)>,
     pub(super) picture: Option<PictureLayout>,
     // Captured literal inputs have neither workbook-local formats nor formulas.
@@ -118,33 +126,63 @@ impl PictureLayout {
     }
 }
 
+fn coalesce_bands(bands: &[(u32, u32)]) -> Vec<(u32, u32)> {
+    let mut out: Vec<(u32, u32)> = Vec::with_capacity(bands.len());
+    for &(a, b) in bands {
+        if let Some(last) = out.last_mut()
+            && a <= last.1.saturating_add(1)
+        {
+            last.1 = last.1.max(b);
+            continue;
+        }
+        out.push((a, b));
+    }
+    out
+}
+
+fn visible_bands(bands: &[(u32, u32)], frozen: &[u32], body: &[u32]) -> Vec<(u32, u32)> {
+    let mut out = Vec::new();
+    for indices in [frozen, body] {
+        let (Some(&lo), Some(&hi)) = (indices.first(), indices.last()) else {
+            continue;
+        };
+        let start = bands.partition_point(|&(_, b)| b < lo);
+        let end = bands.partition_point(|&(a, _)| a <= hi);
+        out.extend_from_slice(&bands[start..end]);
+    }
+    out.sort_unstable();
+    out.dedup();
+    out
+}
+
 impl CopyOutline {
-    pub(super) fn from_areas(rects: &[(u32, u32, u32, u32)], by_row: bool) -> Self {
-        let mut outline = Self {
+    pub(super) fn from_grid_bands(row_bands: &[(u32, u32)], col_bands: &[(u32, u32)]) -> Self {
+        let row_bands = coalesce_bands(row_bands);
+        let col_bands = coalesce_bands(col_bands);
+        let mut areas = Vec::with_capacity(row_bands.len().saturating_mul(col_bands.len()));
+        for &(ra, rb) in &row_bands {
+            for &(ca, cb) in &col_bands {
+                areas.push((ra, ca, rb, cb));
+            }
+        }
+        let layout = if row_bands.len() > 1 && col_bands.len() > 1 {
+            CopyOutlineLayout::Grid2D(Box::new((row_bands, col_bands)))
+        } else if col_bands.len() == 1 {
+            CopyOutlineLayout::ByRow
+        } else {
+            CopyOutlineLayout::ByCol
+        };
+        Self {
             axis: None,
-            areas: Vec::new(),
-            by_row,
+            areas,
+            layout,
             source: None,
             picture: None,
             values_only: false,
             inputs_only: false,
             spills: None,
             native: None,
-        };
-        for &rect in rects {
-            if let Some(last) = outline.areas.last_mut() {
-                if by_row && rect.1 == last.1 && rect.3 == last.3 && rect.0 <= last.2 + 1 {
-                    last.2 = last.2.max(rect.2);
-                    continue;
-                }
-                if !by_row && rect.0 == last.0 && rect.2 == last.2 && rect.1 <= last.3 + 1 {
-                    last.3 = last.3.max(rect.3);
-                    continue;
-                }
-            }
-            outline.areas.push(rect);
         }
-        outline
     }
 
     pub(crate) fn set_source(&mut self, doc: u64, sheet: u64) {
@@ -167,7 +205,24 @@ impl CopyOutline {
         if self.areas.is_empty() {
             return vec![fallback];
         }
-        let (body, frozen) = if self.by_row {
+        let by_row = match &self.layout {
+            CopyOutlineLayout::Grid2D(bands) => {
+                let (row_bands, col_bands) = &**bands;
+                let vis_rows = visible_bands(row_bands, frozen_rows, body_rows);
+                let vis_cols = visible_bands(col_bands, frozen_cols, body_cols);
+                let mut visible =
+                    Vec::with_capacity(vis_rows.len().saturating_mul(vis_cols.len()));
+                for &(ra, rb) in &vis_rows {
+                    for &(ca, cb) in &vis_cols {
+                        visible.push((ra, ca, rb, cb));
+                    }
+                }
+                return visible;
+            }
+            CopyOutlineLayout::ByRow => true,
+            CopyOutlineLayout::ByCol => false,
+        };
+        let (body, frozen) = if by_row {
             (body_rows, frozen_rows)
         } else {
             (body_cols, frozen_cols)
@@ -179,10 +234,10 @@ impl CopyOutline {
             };
             let start = self
                 .areas
-                .partition_point(|r| (if self.by_row { r.2 } else { r.3 }) < lo);
+                .partition_point(|r| (if by_row { r.2 } else { r.3 }) < lo);
             let end = self
                 .areas
-                .partition_point(|r| (if self.by_row { r.0 } else { r.1 }) <= hi);
+                .partition_point(|r| (if by_row { r.0 } else { r.1 }) <= hi);
             visible.extend_from_slice(&self.areas[start..end]);
         }
         visible.sort_unstable();

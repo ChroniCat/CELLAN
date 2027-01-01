@@ -1,7 +1,9 @@
-//! Comprehensive multi-peer TCP room tests for Protocol Gen 5 Collaborative Canvas Objects:
+//! Comprehensive multi-peer TCP room tests for Collaborative Canvas Objects
+//! (introduced in Protocol Gen 5, active through current `PROTOCOL_GEN_CURRENT`):
 //! Shapes/TextBoxes, Regular Charts + `OoxmlChartSaveReceipt`, Floating Pictures,
 //! atomic Picture-to-Cell embed (`_xlfn.DISPIMG`), Undo/Redo, CAS/Lock/Protection arbitration,
-//! late-join & delta reconnect, failover takeover, Gen 8<->Gen 7 interop, and BIFF8 `.xls` safety.
+//! late-join & delta reconnect, clean reopen takeover, `PROTOCOL_GEN_CURRENT <-> PROTOCOL_GEN_MIN_SUPPORTED` interop,
+//! and BIFF8 `.xls` safety.
 
 use std::io::{BufRead, BufReader, Write};
 use std::sync::Arc;
@@ -20,12 +22,13 @@ use sheetcore::tx::CanvasObjectsPatch;
 
 use crate::{SheetApp, net, session_lock};
 
+// Valid 1x1 RGBA solid-red PNG (verified decodable by `image::load_from_memory`).
 const PNG_1X1: &[u8] = &[
     0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, 0x49, 0x48, 0x44, 0x52,
     0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x06, 0x00, 0x00, 0x00, 0x1F, 0x15, 0xC4,
-    0x89, 0x00, 0x00, 0x00, 0x0D, 0x49, 0x44, 0x41, 0x54, 0x78, 0x9C, 0x63, 0x60, 0x00, 0x00, 0x00,
-    0x02, 0x00, 0x01, 0xE2, 0x21, 0xBC, 0x33, 0x00, 0x00, 0x00, 0x00, 0x49, 0x45, 0x4E, 0x44, 0xAE,
-    0x42, 0x60, 0x82,
+    0x89, 0x00, 0x00, 0x00, 0x0D, 0x49, 0x44, 0x41, 0x54, 0x78, 0x9C, 0x63, 0xF8, 0xCF, 0xC0, 0xF0,
+    0x1F, 0x00, 0x05, 0x00, 0x01, 0xFF, 0x89, 0x99, 0x3D, 0x1D, 0x00, 0x00, 0x00, 0x00, 0x49, 0x45,
+    0x4E, 0x44, 0xAE, 0x42, 0x60, 0x82,
 ];
 
 fn cell_text(s: &str) -> Cell {
@@ -584,8 +587,10 @@ fn collab_canvas_charts_delegated_save_ooxml_receipt_post_save_delete_undo_and_f
     );
     assert_eq!(reopened.sheet(0).charts[0].title, "初始营收图");
 
-    // 5. Failover takeover: Host leaves cleanly, GuestA takes over hosting, edits surviving chart,
-    //    and saves `.xlsx` with zero duplicate charts!
+    // 5. Clean-leave reopen takeover: all peers leave cleanly, GuestA starts a fresh host session
+    //    with its local workbook, edits the surviving chart, and saves `.xlsx` with zero duplicates.
+    //    (True online `promote_to_host` failover without leaving/saving is covered in
+    //    `sheet_filter_room_tests::m5p3d2_693_online_promote_to_host_failover_preserves_unsaved_filter_chart_hidden_rows_and_subtotal`.)
     guest_b.leave_session();
     host.leave_session();
     guest_a.leave_session();
@@ -950,7 +955,7 @@ fn collab_canvas_gen5_gen4_interop_and_biff8_fail_closed_safety() {
     let env = crate::test_env::TestEnv::new("collab-canvas-gen5-gen4-biff8");
     env.sc("SC_HOST_ADDR", "127.0.0.1");
 
-    // --- Part A: Gen 8 <-> Gen 7 interop gate ---
+    // --- Part A: current (`PROTOCOL_GEN_CURRENT`) <-> N-1 (`PROTOCOL_GEN_MIN_SUPPORTED`) interop gate ---
     let xlsx_path = env.path("interop.xlsx");
     sheetcore::xlsx::save_atomic(&xlsx_path, &make_chart_workbook()).unwrap();
     let mut host = make_app_with_wb(sheetcore::xlsx::load(&xlsx_path).unwrap(), "Host");
@@ -999,8 +1004,9 @@ fn collab_canvas_gen5_gen4_interop_and_biff8_fail_closed_safety() {
         (stream, resp)
     };
 
-    // Retired generations are denied at handshake, even with full baseline flags.
-    for generation in [4, 5, 6] {
+    // Retired generations (below `PROTOCOL_GEN_MIN_SUPPORTED`, including `min_gen - 1`) are denied at handshake.
+    let min_gen = sheetcore::sync::PROTOCOL_GEN_MIN_SUPPORTED;
+    for generation in [4, 5, 6, min_gen - 1] {
         let jh = std::thread::spawn({
             let f = handshake_peer.clone();
             move || f(19, generation, true)
@@ -1014,17 +1020,17 @@ fn collab_canvas_gen5_gen4_interop_and_biff8_fail_closed_safety() {
         );
     }
 
-    // Missing table_filter_sync in Gen 7 gates SheetFilter without disabling CanvasObjects.
+    // Missing `table_filter_sync` on an N-1 peer gates SheetFilter without disabling CanvasObjects.
     let jh = std::thread::spawn({
         let f = handshake_peer.clone();
-        move || f(20, sheetcore::sync::PROTOCOL_GEN_MIN_SUPPORTED, false)
+        move || f(20, min_gen, false)
     });
-    poll_until(&mut [&mut host, &mut guest5], "wait limited Gen 7 handshake", |_| jh.is_finished());
+    poll_until(&mut [&mut host, &mut guest5], "wait limited N-1 handshake", |_| jh.is_finished());
     let (limited_stream, welcome) = jh.join().unwrap();
     assert_eq!(welcome["t"], "Welcome", "{welcome}");
     poll_until(
         &mut [&mut host, &mut guest5],
-        "host keeps canvas_object_tx enabled while gating sheet filter for limited Gen 7 peer",
+        "host keeps canvas_object_tx enabled while gating sheet filter for limited N-1 peer",
         |p| {
             p[0].net.as_ref().unwrap().supports_canvas_object_tx()
                 && !p[0].net.as_ref().unwrap().supports_sheet_filter_sync()
@@ -1043,17 +1049,17 @@ fn collab_canvas_gen5_gen4_interop_and_biff8_fail_closed_safety() {
         "插入形状",
     )
     .unwrap();
-    // CanvasObjects commits cleanly with limited Gen 7 peer online!
+    // CanvasObjects commits cleanly with limited N-1 peer online!
     host.submit_canvas_objects_in_room(tb_patch).unwrap();
     poll_until(
         &mut [&mut host, &mut guest5],
-        "canvas patch commits while limited Gen 7 peer is online",
+        "canvas patch commits while limited N-1 peer is online",
         |p| p.iter().all(|a| a.wb.sheet(0).textboxes.len() == 1),
     );
     drop(limited_stream);
     poll_until(
         &mut [&mut host, &mut guest5],
-        "host re-enables sheet_filter_sync after limited Gen 7 peer leaves",
+        "host re-enables sheet_filter_sync after limited N-1 peer leaves",
         |p| p[0].net.as_ref().unwrap().supports_sheet_filter_sync(),
     );
 
@@ -1237,8 +1243,9 @@ fn collab_canvas_stale_watermark_ooxml_chart_receipt_preserves_content_dirty_for
         "lockstep synced_structural_meta.charts must keep delegated save coverage intact"
     );
 
-    // 5. Verify both failover Save As from GuestA AND invite-code GuestB Save As persist `"并发新标题"`
-    //    with zero duplicate charts!
+    // 5. Direct save-copy verification on GuestA and invite-code GuestB models:
+    //    because `content_dirty` was preserved after stale-watermark `Msg::Saved`, writing out
+    //    either guest's workbook via `save_atomic` persists `"并发新标题"` with zero duplicates!
     let guest_a_copy = env.path("guest_a_failover_copy.xlsx");
     sheetcore::xlsx::save_atomic(&guest_a_copy, &guest_a.wb).unwrap();
     let reloaded_a = sheetcore::xlsx::load(&guest_a_copy).unwrap();
@@ -1649,17 +1656,18 @@ fn collab_chart_filter_capability_gate_blocks_mixed_version_and_late_legacy_join
             && p[1].net.as_ref().unwrap().supports_chart_filter_sync()
     });
 
-    let handshake_legacy_gen10 = {
+    let handshake_without_chart_filter = {
         let (addr, pw) = (info.host.clone(), info.secret.clone());
         move |site: u32| join_as_older_client(&addr, &pw, "chart_filter_gate.xlsx", site)
     };
 
-    // 1. Legacy Gen 10 peer joins an unfiltered room cleanly and drops room-wide chart_filter_sync.
+    // 1. Peer at current protocol gen omitting `chart_filter_version` joins an unfiltered room
+    //    cleanly and drops room-wide `chart_filter_sync`.
     let jh = std::thread::spawn({
-        let f = handshake_legacy_gen10.clone();
+        let f = handshake_without_chart_filter.clone();
         move || f(30)
     });
-    poll_until(&mut [&mut host, &mut guest], "wait legacy gen10 handshake", |_| jh.is_finished());
+    poll_until(&mut [&mut host, &mut guest], "wait peer without chart_filter_version", |_| jh.is_finished());
     let (legacy_stream, welcome) = jh.join().unwrap();
     assert_eq!(welcome["t"], "Welcome", "{welcome}");
     assert!(
@@ -1708,9 +1716,9 @@ fn collab_chart_filter_capability_gate_blocks_mixed_version_and_late_legacy_join
         p.iter().all(|a| a.wb.sheet(0).charts[0].hidden_categories == vec![0])
     });
 
-    // 6. Late-joining legacy peer is DENIED once chart filter has been used in the room!
+    // 6. Late-joining peer lacking `chart_filter_version` is DENIED once chart filter has been used!
     let jh_late = std::thread::spawn({
-        let f = handshake_legacy_gen10.clone();
+        let f = handshake_without_chart_filter.clone();
         move || f(31)
     });
     poll_until(&mut [&mut host, &mut guest], "wait late legacy denial", |_| jh_late.is_finished());

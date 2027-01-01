@@ -1231,6 +1231,10 @@ fn resolve_redirect_target(
     }
     let req_path = if loc.starts_with('/') {
         loc.to_string()
+    } else if loc.starts_with('?') {
+        let base_path = current.req_path.split('?').next().unwrap_or("/");
+        let base_path = if base_path.is_empty() { "/" } else { base_path };
+        format!("{base_path}{loc}")
     } else {
         let base_path = current.req_path.split('?').next().unwrap_or("/");
         let dir_prefix = match base_path.rfind('/') {
@@ -1948,6 +1952,15 @@ pub fn staging_file_path(version: &str, suffix: &str) -> std::io::Result<PathBuf
     )))
 }
 
+/// 为单次下载尝试生成带任务序号的 `.part` 与 `.verified.exe` 暂存路径。
+fn attempt_staging_paths(version: &str, attempt: u64) -> Result<(PathBuf, PathBuf), String> {
+    let part_path = staging_file_path(version, &format!("{attempt}.part"))
+        .map_err(|e| format!("创建缓存目录失败：{e}"))?;
+    let verified_path = staging_file_path(version, &format!("{attempt}.verified.exe"))
+        .map_err(|e| format!("创建验证文件路径失败：{e}"))?;
+    Ok((part_path, verified_path))
+}
+
 /// 从内网 HTTP 源或签名共享目录流式拉取新版，完成验签与完整性核验后返回已就绪文件路径
 pub fn download_and_verify(
     avail: &AvailableUpdate,
@@ -1977,10 +1990,7 @@ pub(crate) fn download_for_attempt(
     // A cancelled download may still be winding down when the next one starts.
     static ATTEMPT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
     let attempt = ATTEMPT.fetch_add(1, Ordering::Relaxed);
-    let part_path =
-        staging_file_path(&avail.manifest.version, &format!("{attempt}.part")).map_err(|e| format!("创建缓存目录失败：{e}"))?;
-    let verified_path = staging_file_path(&avail.manifest.version, &format!("{attempt}.verified.exe"))
-        .map_err(|e| format!("创建验证文件路径失败：{e}"))?;
+    let (part_path, verified_path) = attempt_staging_paths(&avail.manifest.version, attempt)?;
     let _ = std::fs::remove_file(&part_path);
     let _ = std::fs::remove_file(&verified_path);
 
@@ -2949,6 +2959,16 @@ pub(crate) fn make_test_signed_release(
     let mut full = raw_exe.to_vec();
     full.extend_from_slice(&build_trailer_bytes(&manifest));
     (manifest, full)
+}
+
+#[cfg(test)]
+pub(crate) fn resolve_redirect_target_for_test(
+    current_url: &str,
+    location: &str,
+) -> Result<(String, String), String> {
+    let current = parse_http_target(current_url)?;
+    let resolved = resolve_redirect_target(&current, location)?;
+    Ok((resolved.base.host_header, resolved.req_path))
 }
 
 #[cfg(test)]
@@ -3973,6 +3993,7 @@ mod tests {
         let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
         let base_url = format!("http://{}", listener.local_addr().unwrap());
         let full_bg = full.clone();
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
         let srv = std::thread::spawn(move || {
             let (mut s, _) = listener.accept().unwrap();
             let _ = read_test_request(&s);
@@ -3981,12 +4002,12 @@ mod tests {
                 "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
                 full_bg.len()
             );
-            for chunk in full_bg.chunks(4096) {
-                if s.write_all(chunk).is_err() {
-                    break;
-                }
+            let first_chunk = full_bg.len().min(4096);
+            if s.write_all(&full_bg[..first_chunk]).is_ok() {
                 let _ = s.flush();
-                std::thread::sleep(Duration::from_millis(15));
+                // Keep the connection paused in-flight until the test verifies the `.part` file
+                // on disk and triggers cooperative cancellation.
+                let _ = release_rx.recv_timeout(Duration::from_secs(5));
             }
         });
 
@@ -3994,17 +4015,204 @@ mod tests {
             manifest,
             source: UpdateSource::Http { base_url },
         };
+        let updates_dir = app_dir().join("updates");
+        let expected_prefix = format!("CELLAN-99.82-{}.", std::process::id());
         let cancelled = std::sync::atomic::AtomicBool::new(false);
+        let observed_paths: std::sync::Mutex<Option<(PathBuf, PathBuf)>> =
+            std::sync::Mutex::new(None);
         let res = download_and_verify(&avail, |done, _| {
             if done > 0 && !cancelled.swap(true, Ordering::AcqRel) {
+                let matching_parts: Vec<PathBuf> = std::fs::read_dir(&updates_dir)
+                    .expect("updates staging dir must exist during in-flight download")
+                    .filter_map(Result::ok)
+                    .map(|e| e.path())
+                    .filter(|p| {
+                        p.file_name()
+                            .and_then(|n| n.to_str())
+                            .is_some_and(|name| {
+                                name.starts_with(&expected_prefix) && name.ends_with(".part")
+                            })
+                    })
+                    .collect();
+                assert_eq!(
+                    matching_parts.len(),
+                    1,
+                    "expected exactly one in-flight task-numbered .part file under {:?}, found {:?}",
+                    updates_dir,
+                    matching_parts
+                );
+                let in_flight_part = matching_parts[0].clone();
+                let fname = in_flight_part.file_name().unwrap().to_str().unwrap();
+                let attempt_str = fname
+                    .strip_prefix(&expected_prefix)
+                    .and_then(|s| s.strip_suffix(".part"))
+                    .expect("in-flight .part must carry numeric task attempt suffix");
+                let attempt: u64 = attempt_str
+                    .parse()
+                    .expect("task attempt suffix must be a valid u64");
+                let (expected_part, expected_verified) =
+                    attempt_staging_paths("99.82", attempt).unwrap();
+                assert_eq!(
+                    in_flight_part, expected_part,
+                    "in-flight .part path must match attempt_staging_paths helper"
+                );
+                assert!(
+                    expected_part.is_file(),
+                    "task-numbered .part file must exist on disk while download is paused in-flight"
+                );
+                let written_len = std::fs::metadata(&expected_part)
+                    .expect("stat in-flight .part")
+                    .len();
+                assert!(
+                    written_len >= done,
+                    "in-flight .part ({written_len} bytes) must reflect received progress ({done} bytes)"
+                );
+                *observed_paths.lock().unwrap() = Some((expected_part, expected_verified));
+
                 request_cancel_http_download();
+                let _ = release_tx.send(());
             }
         });
+        // Ensure server thread always unblocks even if download failed before progress fired.
+        let _ = release_tx.send(());
         let err = res.expect_err("cancelled HTTP download must abort");
         assert!(err.contains("已取消"), "unexpected error: {err}");
-        let part = staging_file_path("99.82", "part").unwrap();
-        assert!(!part.exists(), "cancelled HTTP download must remove .part");
-        let _ = srv.join();
+
+        let (part_path, verified_path) = observed_paths
+            .into_inner()
+            .unwrap()
+            .expect("progress callback must have observed the in-flight task-numbered .part file");
+        assert!(
+            !part_path.exists(),
+            "cancelled HTTP download must remove exact task-numbered .part ({})",
+            part_path.display()
+        );
+        assert!(
+            !verified_path.exists(),
+            "cancelled HTTP download must not leave task-numbered .verified.exe ({})",
+            verified_path.display()
+        );
+        let leftovers: Vec<PathBuf> = std::fs::read_dir(&updates_dir)
+            .into_iter()
+            .flatten()
+            .filter_map(Result::ok)
+            .map(|e| e.path())
+            .filter(|p| {
+                p.file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|name| name.starts_with(&expected_prefix))
+            })
+            .collect();
+        assert!(
+            leftovers.is_empty(),
+            "no task-numbered .part or .verified staging files may remain after cancel: {:?}",
+            leftovers
+        );
+        srv.join().expect("mock HTTP server thread must exit cleanly");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn m5p3d1_1663_query_only_redirects_preserve_manifest_and_installer_paths_end_to_end() {
+        let env = crate::test_env::TestEnv::new("update-1663-query-redirect-e2e");
+        let kp = cng::TestKeyPair::generate();
+        env.sc("SC_UPDATE_PUBKEY", &kp.pubkey_hex);
+
+        let payload: Vec<u8> = (0..64_000u32).map(|i| ((i * 13) % 251) as u8).collect();
+        let (manifest, full) = make_test_signed_release(&kp, "99.91", &payload, "query redirect");
+        let man_bytes = manifest.to_manifest_text().into_bytes();
+
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let addr = listener.local_addr().unwrap();
+        let base_url = format!("http://{addr}/r");
+        let full_bg = full.clone();
+        let srv = std::thread::spawn(move || {
+            let mut seen_paths = Vec::new();
+            for step in 0..5 {
+                let (mut s, _) = listener.accept().unwrap();
+                let mut reader = BufReader::new(s.try_clone().unwrap());
+                let mut req_line = String::new();
+                reader.read_line(&mut req_line).unwrap();
+                loop {
+                    let mut h = String::new();
+                    if reader.read_line(&mut h).unwrap() == 0 || h == "\r\n" || h == "\n" {
+                        break;
+                    }
+                }
+                let path = req_line
+                    .split_whitespace()
+                    .nth(1)
+                    .unwrap_or("")
+                    .to_string();
+                seen_paths.push(path.clone());
+                match step {
+                    0 => {
+                        assert_eq!(path, "/r/manifest.txt");
+                        let _ = s.write_all(
+                            b"HTTP/1.1 302 Found\r\nLocation: ?v=219\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                        );
+                    }
+                    1 => {
+                        assert_eq!(path, "/r/manifest.txt?v=219");
+                        let _ = write!(
+                            s,
+                            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            man_bytes.len()
+                        );
+                        let _ = s.write_all(&man_bytes);
+                    }
+                    2 => {
+                        assert_eq!(path, "/r/CELLAN.exe");
+                        let _ = s.write_all(
+                            b"HTTP/1.1 307 Temporary Redirect\r\nLocation: ?old=1\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                        );
+                    }
+                    3 => {
+                        assert_eq!(path, "/r/CELLAN.exe?old=1");
+                        let _ = s.write_all(
+                            b"HTTP/1.1 302 Found\r\nLocation: ?v=219#frag\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                        );
+                    }
+                    _ => {
+                        assert_eq!(path, "/r/CELLAN.exe?v=219");
+                        let _ = write!(
+                            s,
+                            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            full_bg.len()
+                        );
+                        let _ = s.write_all(&full_bg);
+                    }
+                }
+                let _ = s.flush();
+            }
+            seen_paths
+        });
+
+        let avail = check_http(&base_url)
+            .expect("query-only redirect on manifest.txt must succeed")
+            .expect("newer release");
+        assert_eq!(avail.manifest.version, "99.91");
+        assert!(
+            matches!(&avail.source, UpdateSource::Http { base_url: u } if u == &base_url),
+            "clean_url must preserve /r prefix after query-only redirect, got {:?}",
+            avail.source
+        );
+        let downloaded = download_and_verify(&avail, |_, _| {})
+            .expect("chained query-only redirects on CELLAN.exe must preserve filename");
+        assert_eq!(std::fs::read(&downloaded).unwrap(), full);
+
+        let seen = srv.join().unwrap();
+        let seen_refs: Vec<&str> = seen.iter().map(String::as_str).collect();
+        assert_eq!(
+            seen_refs,
+            vec![
+                "/r/manifest.txt",
+                "/r/manifest.txt?v=219",
+                "/r/CELLAN.exe",
+                "/r/CELLAN.exe?old=1",
+                "/r/CELLAN.exe?v=219",
+            ]
+        );
     }
 }
 

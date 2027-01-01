@@ -343,6 +343,15 @@ pub(crate) fn validate_image_attachments(images: &[ImageAttachment]) -> Result<(
     Ok(())
 }
 
+/// Borrows the trailing subslice of `items` whose multimodal images are active for
+/// the outgoing wire request, avoiding any deep copy of historical image payloads.
+pub(crate) fn active_image_items(items: &[AgentItem]) -> &[AgentItem] {
+    match super::context::live_images_start(items) {
+        Some(start) => &items[start..],
+        None => items,
+    }
+}
+
 fn validate_request_images(items: &[AgentItem]) -> Result<(), ProviderError> {
     let mut total_images = 0usize;
     let mut total_b64 = 0usize;
@@ -4315,15 +4324,9 @@ impl HttpModelProvider {
         if cancel.is_cancelled() {
             return Err(ProviderError::Cancelled);
         }
-        let stripped_wire_items;
-        let active_items: &[AgentItem] = if super::context::has_historical_turn_images(&req.items) {
-            let mut cloned = req.items.as_ref().clone();
-            super::context::strip_historical_turn_images(&mut cloned);
-            stripped_wire_items = cloned;
-            &stripped_wire_items
-        } else {
-            &req.items
-        };
+        let active_items = active_image_items(&req.items);
+        #[cfg(test)]
+        active_image_validation_hook::observe(&req.items, active_items);
         validate_request_images(active_items)?;
 
         let requested_wire = req.wire_api;
@@ -6783,17 +6786,29 @@ mod tests {
 
         // When no reasoning/thinking parameter was sent (`reasoning_effort: None`), a 400
         // mentioning `reasoning_effort` or `thinking` must NOT trigger a redundant retry.
+        // Keep the mock server listening across the ENTIRE provider call lifecycle so any
+        // delayed retry is observed and counted rather than failing on a closed socket.
+        struct StopOnDrop(std::sync::Arc<std::sync::atomic::AtomicBool>);
+        impl Drop for StopOnDrop {
+            fn drop(&mut self) {
+                self.0.store(true, std::sync::atomic::Ordering::Release);
+            }
+        }
+
         let listener_no_retry = TcpListener::bind("127.0.0.1:0").unwrap();
         let port_no_retry = listener_no_retry.local_addr().unwrap().port();
         let request_count = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let count_srv = std::sync::Arc::clone(&request_count);
+        let stop_server = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let stop_srv = std::sync::Arc::clone(&stop_server);
+        let _stop_guard = StopOnDrop(std::sync::Arc::clone(&stop_server));
         let server_no_retry = thread::spawn(move || {
+            let err_body = r#"{"error":{"message":"Unsupported parameter: reasoning_effort"}}"#;
             let mut r1 = accept_http_request(&listener_no_retry);
             count_srv.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             let sent1: JsonValue = serde_json::from_slice(&r1.body).unwrap();
             assert!(sent1.get("reasoning_effort").is_none());
             assert!(sent1.get("thinking").is_none());
-            let err_body = r#"{"error":{"message":"Unsupported parameter: reasoning_effort"}}"#;
             write!(
                 r1.stream,
                 "HTTP/1.1 400 Bad Request\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
@@ -6801,8 +6816,33 @@ mod tests {
                 err_body
             )
             .unwrap();
+            let _ = r1.stream.flush();
+            drop(r1);
+
             listener_no_retry.set_nonblocking(true).unwrap();
-            thread::sleep(Duration::from_millis(80));
+            let started = Instant::now();
+            while !stop_srv.load(std::sync::atomic::Ordering::Acquire) {
+                match listener_no_retry.accept() {
+                    Ok((mut extra_stream, _)) => {
+                        count_srv.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                        let _ = extra_stream.set_nonblocking(false);
+                        let _ = write!(
+                            extra_stream,
+                            "HTTP/1.1 400 Bad Request\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            err_body.len(),
+                            err_body
+                        );
+                        let _ = extra_stream.flush();
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        if started.elapsed() >= TEST_DEADLINE {
+                            break;
+                        }
+                        thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(_) => break,
+                }
+            }
             if listener_no_retry.accept().is_ok() {
                 count_srv.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             }
@@ -6827,9 +6867,25 @@ mod tests {
             previous_response_id: None,
             prompt_cache_key: None,
         };
-        let res = HttpModelProvider::new().stream_round(req_default, CancelToken::new(), &mut |_| {});
+        let mut events_no_retry = Vec::new();
+        let res = HttpModelProvider::new().stream_round_typed(
+            req_default,
+            CancelToken::new(),
+            &mut |ev| events_no_retry.push(ev),
+        );
+        stop_server.store(true, std::sync::atomic::Ordering::Release);
         server_no_retry.join().unwrap();
-        assert!(res.is_err());
+        match res {
+            Err(ProviderError::Protocol(msg)) => {
+                assert!(
+                    msg.contains("HTTP 400")
+                        && msg.contains("Unsupported parameter: reasoning_effort"),
+                    "expected HTTP 400 protocol classification, got: {msg}"
+                );
+            }
+            other => panic!("expected ProviderError::Protocol for HTTP 400, got: {other:?}"),
+        }
+        assert!(events_no_retry.is_empty());
         assert_eq!(
             request_count.load(std::sync::atomic::Ordering::SeqCst),
             1,
@@ -7357,3 +7413,151 @@ mod m5p2a_r;
 
 #[cfg(test)]
 mod m5p2d_id;
+
+#[cfg(test)]
+mod active_image_validation_hook {
+    use super::*;
+    use std::cell::Cell;
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub(super) struct Observation {
+        pub(super) borrowed_from_req: bool,
+        pub(super) active_len: usize,
+        pub(super) active_ptr: usize,
+    }
+
+    thread_local! {
+        static LAST: Cell<Option<Observation>> = const { Cell::new(None) };
+    }
+
+    pub(super) fn reset() {
+        LAST.with(|c| c.set(None));
+    }
+
+    pub(super) fn take() -> Option<Observation> {
+        LAST.with(|c| c.replace(None))
+    }
+
+    pub(super) fn observe(all_items: &[AgentItem], active_items: &[AgentItem]) {
+        let range = all_items.as_ptr_range();
+        let active_range = active_items.as_ptr_range();
+        let borrowed_from_req =
+            active_range.start >= range.start && active_range.end <= range.end;
+        LAST.with(|c| {
+            c.set(Some(Observation {
+                borrowed_from_req,
+                active_len: active_items.len(),
+                active_ptr: active_items.as_ptr() as usize,
+            }));
+        });
+    }
+}
+
+#[cfg(test)]
+mod m5p3b_tests {
+    use super::*;
+    use std::sync::Arc;
+
+    fn sample_image(tag: &str, payload_len: usize) -> ImageAttachment {
+        ImageAttachment {
+            mime_type: "image/png".to_owned(),
+            base64_data: "A".repeat(payload_len),
+            label: format!("{tag}.png"),
+        }
+    }
+
+    #[test]
+    fn m5p3b_929_active_image_validation_borrows_without_cloning_history() {
+        let user = |id: u64, text: &str, images: Vec<ImageAttachment>| AgentItem::UserMessage {
+            id,
+            text: text.to_owned(),
+            attachments: Vec::new(),
+            steered: false,
+            images,
+        };
+        let assistant = |id: u64, text: &str| AgentItem::AssistantMessage {
+            id,
+            text: text.to_owned(),
+            phase: None,
+        };
+        let provider = HttpModelProvider::new();
+        let ep =
+            parse_provider_endpoint("https://api.openai.com/v1", WireApi::ChatCompletions).unwrap();
+
+        for historical_turns in [0usize, 1, 3] {
+            let mut items = Vec::new();
+            let mut next_id = 1u64;
+            for h in 0..historical_turns {
+                items.push(user(
+                    next_id,
+                    &format!("old-{h}"),
+                    vec![sample_image(&format!("old_{h}"), 160_000)],
+                ));
+                next_id += 1;
+                items.push(assistant(next_id, "done"));
+                next_id += 1;
+            }
+            let current_idx = items.len();
+            items.push(user(
+                next_id,
+                "current",
+                vec![sample_image("current", 1_024)],
+            ));
+            let items: Arc<Vec<AgentItem>> = items.into();
+
+            // Direct borrowed-slice check: active_image_items returns exact subslice pointer
+            // with zero cloning of historical or active base64 strings.
+            let active = active_image_items(&items);
+            assert_eq!(active.len(), 1);
+            assert!(
+                std::ptr::eq(active.as_ptr(), items[current_idx..].as_ptr()),
+                "active_image_items must borrow directly from items[{current_idx}..]"
+            );
+            let orig_ptr = match &items[current_idx] {
+                AgentItem::UserMessage { images, .. } => images[0].base64_data.as_ptr(),
+                _ => unreachable!(),
+            };
+            let borrowed_ptr = match &active[0] {
+                AgentItem::UserMessage { images, .. } => images[0].base64_data.as_ptr(),
+                _ => unreachable!(),
+            };
+            assert!(std::ptr::eq(orig_ptr, borrowed_ptr));
+
+            // End-to-end stream_round_typed check (stops at empty model after image validation).
+            let req = ProviderRequest {
+                config: ModelProviderConfig {
+                    base_url: "https://api.openai.com/v1".to_owned(),
+                    api_key: "sk-test".to_owned(),
+                    model: String::new(),
+                    wire_api: WireApi::Responses,
+                    ..ModelProviderConfig::default()
+                },
+                wire_api: WireApi::Responses,
+                system_prompt: "offline".to_owned(),
+                items: Arc::clone(&items),
+                tools: Default::default(),
+                parallel_tool_calls: false,
+                previous_response_id: None,
+                prompt_cache_key: None,
+            };
+
+            let resp_body = build_responses_request_body(&req).to_string();
+            let chat_body = build_chat_completions_request_body(&ep, &req, true).to_string();
+            assert_eq!(resp_body.matches("data:image/png").count(), 1);
+            assert_eq!(chat_body.matches("data:image/png").count(), 1);
+
+            active_image_validation_hook::reset();
+            let err = provider
+                .stream_round_typed(req, CancelToken::new(), &mut |_| {})
+                .expect_err("empty model must stop before network");
+            assert!(matches!(err, ProviderError::Protocol(ref m) if m.contains("模型名称")));
+            let obs = active_image_validation_hook::take().expect("hook observed");
+            assert!(
+                obs.borrowed_from_req,
+                "historical_turns={historical_turns}: validation must borrow req.items without cloning"
+            );
+            assert_eq!(obs.active_len, 1);
+            assert_eq!(obs.active_ptr, items[current_idx..].as_ptr() as usize);
+        }
+    }
+}

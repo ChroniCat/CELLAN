@@ -684,7 +684,7 @@ fn apply_make_table_on_draft(
         sh.bump_display_style_revision();
     }
     if paint_cells {
-        paint_table_theme_cells(draft, sheet, (r1, c1, r2, c2), effective_style)?;
+        paint_table_theme_cells(draft, sheet, (r1, c1, r2, c2), effective_style, true, false)?;
     }
     Ok((name, (r1, c1, r2, c2)))
 }
@@ -694,6 +694,8 @@ fn paint_table_theme_cells(
     sheet: usize,
     range: (u32, u32, u32, u32),
     style_name: &str,
+    header_row: bool,
+    totals_row: bool,
 ) -> Result<(), TablePatchError> {
     let (r1, c1, r2, c2) = range;
     let total_cells = u64::from(r2 - r1 + 1).saturating_mul(u64::from(c2 - c1 + 1));
@@ -716,21 +718,45 @@ fn paint_table_theme_cells(
         style: 1,
         color: border_col,
     };
+    let total_top = Border {
+        style: 1,
+        color: hdr_fill,
+    };
+    let total_bottom = Border {
+        style: 4,
+        color: hdr_fill,
+    };
     for r in r1..=r2 {
+        let is_header = header_row && r == r1;
+        let is_total = totals_row && r == r2 && !is_header;
         for c in c1..=c2 {
             let cur_sid = draft.sheets[sheet].style_of(r, c);
             let quote = draft.styles.quote_of(cur_sid);
             let mut s = draft.styles.get(cur_sid).clone();
-            s.border[BorderSide::Top.idx()] = b;
-            s.border[BorderSide::Bottom.idx()] = b;
-            if r == r1 {
+            if is_header {
+                s.border[BorderSide::Top.idx()] = b;
+                s.border[BorderSide::Bottom.idx()] = b;
                 s.bold = true;
                 s.fill = Some(hdr_fill);
                 s.color = hdr_fg;
+            } else if is_total {
+                s.border[BorderSide::Top.idx()] = total_top;
+                s.border[BorderSide::Bottom.idx()] = total_bottom;
+                s.bold = true;
+                s.fill = None;
+                s.color = [0, 0, 0];
             } else {
+                s.border[BorderSide::Top.idx()] = b;
+                s.border[BorderSide::Bottom.idx()] = b;
                 s.bold = false;
                 s.color = [0, 0, 0];
-                s.fill = if (r - r1) % 2 == 1 {
+                s.fill = if header_row {
+                    if (r - r1) % 2 == 1 {
+                        stripe_odd
+                    } else {
+                        stripe_even
+                    }
+                } else if (r - r1) % 2 == 0 {
                     stripe_odd
                 } else {
                     stripe_even
@@ -1100,7 +1126,14 @@ impl TablePatch {
                     }
                     draft.sheets[*sheet].tables_dirty = true;
                     draft.sheets[*sheet].bump_display_style_revision();
-                    paint_table_theme_cells(&mut draft, *sheet, t.range, style_name)?;
+                    paint_table_theme_cells(
+                        &mut draft,
+                        *sheet,
+                        t.range,
+                        style_name,
+                        t.header_row,
+                        t.totals_row,
+                    )?;
                     (TablePatchOp::ApplyTheme, *sheet, actual_name, t.range)
                 } else {
                     let (name, rect) = apply_make_table_on_draft(

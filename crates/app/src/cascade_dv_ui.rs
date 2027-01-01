@@ -310,6 +310,21 @@ fn sheet_picker(
     changed
 }
 
+fn parse_col_label_0based(raw: &str) -> Option<u32> {
+    let trimmed = raw.trim().trim_start_matches('$');
+    if trimmed.is_empty() || trimmed.len() > 3 || !trimmed.bytes().all(|b| b.is_ascii_alphabetic())
+    {
+        return None;
+    }
+    let mut acc: u32 = 0;
+    for b in trimmed.bytes() {
+        let d = u32::from(b.to_ascii_uppercase() - b'A') + 1;
+        acc = acc.checked_mul(26)?.checked_add(d)?;
+    }
+    let col = acc.checked_sub(1)?;
+    (col < sheetcore::sync::MAX_COLS).then_some(col)
+}
+
 fn col_offset_picker(
     ui: &mut egui::Ui,
     id_salt: impl std::hash::Hash,
@@ -336,18 +351,136 @@ fn col_offset_picker(
         format!("第 {} 列 ({col_name})", off + 1)
     };
     let cur_label = label_for(clamped);
-    ui_kit::combo_box_custom(ui, id_salt, &cur_label, width, |ui, close| {
-        for off in 0..span.min(64) {
-            let lbl = label_for(off);
-            if ui_kit::combo_option_row(ui, &lbl, *offset == off, width).clicked() {
-                if *offset != off {
-                    *offset = off;
-                    changed = true;
+    let popup_id = ui.make_persistent_id(&id_salt);
+    let search_buf_id = popup_id.with("col_search_buf");
+    let search_edit_id = popup_id.with("col_search_edit");
+    let list_scroll_id = popup_id.with("col_rows");
+    let tr = crate::i18n::pick;
+    let pal = theme::palette();
+
+    if !ui.memory(|m| m.is_popup_open(popup_id)) {
+        ui.ctx()
+            .data_mut(|d| d.remove_temp::<String>(search_buf_id));
+    }
+
+    ui_kit::combo_box_custom_popup(
+        ui,
+        id_salt,
+        &cur_label,
+        width,
+        width.max(210.0),
+        |ui, max_pop_h, close| {
+            let mut query = ui
+                .ctx()
+                .data(|d| d.get_temp::<String>(search_buf_id))
+                .unwrap_or_default();
+            let search_resp = ui_kit::compact_text_input(
+                ui,
+                Some(search_edit_id),
+                &mut query,
+                tr("筛选列标(如 BM)或标题…", "Filter col (e.g. BM) or header…"),
+            );
+            let enter_submit = ui_kit::text_edit_enter_submitted(ui, &search_resp);
+            ui.add_space(4.0);
+
+            let row_w = ui.available_width().max(width);
+            let list_h = (max_pop_h - 34.0).max(96.0);
+            let trimmed = query.trim();
+
+            if trimmed.is_empty() {
+                egui::ScrollArea::vertical()
+                    .id_salt(list_scroll_id)
+                    .max_height(list_h)
+                    .auto_shrink([false, false])
+                    .show_rows(ui, 26.0, span, |ui, row_range| {
+                        for off in row_range {
+                            let lbl = label_for(off);
+                            if ui_kit::combo_option_row(ui, &lbl, *offset == off, row_w).clicked()
+                            {
+                                if *offset != off {
+                                    *offset = off;
+                                    changed = true;
+                                }
+                                *close = true;
+                            }
+                        }
+                    });
+            } else {
+                let q_upper = trimmed.to_ascii_uppercase();
+                let q_lower = trimmed.to_lowercase();
+                let exact_off = parse_col_label_0based(trimmed)
+                    .filter(|&c| c >= src_rect.1 && c <= src_rect.3)
+                    .map(|c| (c - src_rect.1) as usize);
+                let sh_opt = wb.sheets.get(sheet);
+
+                let mut matches: Vec<usize> = Vec::new();
+                if let Some(eo) = exact_off {
+                    matches.push(eo);
                 }
-                *close = true;
+                for off in 0..span {
+                    if Some(off) == exact_off {
+                        continue;
+                    }
+                    let abs_col = src_rect.1 + off as u32;
+                    let col_name = col_label(abs_col);
+                    let col_hit = col_name.contains(&q_upper);
+                    let hdr_hit = !col_hit
+                        && has_header
+                        && sh_opt.is_some_and(|sh| sh.get(src_rect.0, abs_col).is_some())
+                        && wb
+                            .display_cell(sheet, src_rect.0, abs_col)
+                            .to_lowercase()
+                            .contains(&q_lower);
+                    if col_hit || hdr_hit {
+                        matches.push(off);
+                    }
+                }
+
+                if enter_submit && let Some(&first_off) = matches.first() {
+                    if *offset != first_off {
+                        *offset = first_off;
+                        changed = true;
+                    }
+                    *close = true;
+                }
+
+                if matches.is_empty() {
+                    ui.label(
+                        egui::RichText::new(tr("无匹配列", "No matching columns"))
+                            .size(11.0)
+                            .color(pal.text_weak),
+                    );
+                } else {
+                    egui::ScrollArea::vertical()
+                        .id_salt(list_scroll_id)
+                        .max_height(list_h)
+                        .auto_shrink([false, false])
+                        .show_rows(ui, 26.0, matches.len(), |ui, row_range| {
+                            for idx in row_range {
+                                let off = matches[idx];
+                                let lbl = label_for(off);
+                                if ui_kit::combo_option_row(ui, &lbl, *offset == off, row_w)
+                                    .clicked()
+                                {
+                                    if *offset != off {
+                                        *offset = off;
+                                        changed = true;
+                                    }
+                                    *close = true;
+                                }
+                            }
+                        });
+                }
             }
-        }
-    });
+
+            if *close {
+                ui.ctx()
+                    .data_mut(|d| d.remove_temp::<String>(search_buf_id));
+            } else {
+                ui.ctx().data_mut(|d| d.insert_temp(search_buf_id, query));
+            }
+        },
+    );
     changed
 }
 

@@ -130,44 +130,75 @@ impl OutputJobs {
         scope: PdfScope,
         pack: Option<PdfFontPack>,
     ) -> Result<(), String> {
+        self.start_pdf_with_protected(uid, wb, target, scope, pack, Vec::new())
+    }
+
+    pub(crate) fn start_pdf_with_protected(
+        &mut self,
+        uid: u64,
+        wb: Workbook,
+        target: SaveTarget,
+        scope: PdfScope,
+        pack: Option<PdfFontPack>,
+        mut protected: Vec<PathBuf>,
+    ) -> Result<(), String> {
+        let in_use = crate::i18n::pick(
+            "目标文件正在工作簿中使用，不能覆盖已打开的工作簿，请选择其他路径",
+            "The destination matches an open workbook. Choose a different path.",
+        );
+        if let Some(wb_path) = wb.path.as_ref() {
+            protected.push(wb_path.clone());
+        }
+        if protected
+            .iter()
+            .any(|p| crate::single_instance::same_path_text(p, target.path()))
+        {
+            return Err(in_use.to_owned());
+        }
         let (tx, rx) = mpsc::channel();
         self.register_pdf(uid, &wb, target.path().to_owned(), rx)?;
         let tx_err = tx.clone();
+        let in_use_owned = in_use.to_owned();
         if let Err(err) = crate::recalc_sched::save_worker_pool().submit(move || {
-            let result = match pack.map_or_else(crate::print_studio::build_pdf_font_pack, Ok) {
-                Ok(pack) => target
-                    .write_export(|stage| match scope {
-                        PdfScope::Sheet(index, pages) => {
-                            sheetcore::print::export_pdf_sheet_with_pack(
+            let probe = crate::single_instance::PathComparison::new(target.path());
+            let result = if protected.iter().any(|p| probe.matches(p)) {
+                Err(in_use_owned)
+            } else {
+                match pack.map_or_else(crate::print_studio::build_pdf_font_pack, Ok) {
+                    Ok(pack) => target
+                        .write_export(|stage| match scope {
+                            PdfScope::Sheet(index, pages) => {
+                                sheetcore::print::export_pdf_sheet_with_pack(
+                                    &wb,
+                                    index,
+                                    stage,
+                                    pack,
+                                    wb.path.as_deref(),
+                                    pages.as_deref(),
+                                )
+                            }
+                            PdfScope::Selection(index, pages, regions) => {
+                                sheetcore::print::export_pdf_areas_with_pack(
+                                    &wb,
+                                    index,
+                                    stage,
+                                    pack,
+                                    wb.path.as_deref(),
+                                    pages.as_deref(),
+                                    &regions,
+                                )
+                            }
+                            PdfScope::Workbook => sheetcore::print::export_workbook_pdf_with_pack(
                                 &wb,
-                                index,
                                 stage,
                                 pack,
                                 wb.path.as_deref(),
-                                pages.as_deref(),
-                            )
-                        }
-                        PdfScope::Selection(index, pages, regions) => {
-                            sheetcore::print::export_pdf_areas_with_pack(
-                                &wb,
-                                index,
-                                stage,
-                                pack,
-                                wb.path.as_deref(),
-                                pages.as_deref(),
-                                &regions,
-                            )
-                        }
-                        PdfScope::Workbook => sheetcore::print::export_workbook_pdf_with_pack(
-                            &wb,
-                            stage,
-                            pack,
-                            wb.path.as_deref(),
-                        ),
-                    })
-                    .map(|n| (target.path().to_owned(), n))
-                    .map_err(|e| format!("{e:#}")),
-                Err(e) => Err(format!("内嵌字体解析失败 {e:#}")),
+                            ),
+                        })
+                        .map(|n| (target.path().to_owned(), n))
+                        .map_err(|e| format!("{e:#}")),
+                    Err(e) => Err(format!("内嵌字体解析失败 {e:#}")),
+                }
             };
             crate::recalc_sched::drop_large_workbook_and_collect(wb);
             let _ = tx.send(result);

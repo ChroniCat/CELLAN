@@ -1439,6 +1439,7 @@ impl SheetApp {
                 && ed.opened_text.as_deref() == Some(ed.buf.as_str())
             {
                 self.release_lock();
+                self.clear_editing_session_status();
                 if let Some((dr, dc)) = advance { self.advance_active(dr, dc); }
                 return true;
             }
@@ -1462,6 +1463,7 @@ impl SheetApp {
                     return false;
                 }
                 self.release_lock();
+                self.clear_editing_session_status();
                 return true;
             }
             if !self.write_preflight_on(self.sheet_idx, &[(r, c)], "编辑单元格") {
@@ -1984,6 +1986,7 @@ impl SheetApp {
             {
                 self.editor.edit_picked_books.clear();
                 self.release_lock();
+                self.clear_editing_session_status();
                 if let Some((dr, dc)) = advance { self.advance_active(dr, dc); }
                 return true;
             }
@@ -1999,6 +2002,7 @@ impl SheetApp {
             {
                 self.editor.edit_picked_books.clear();
                 self.release_lock();
+                self.clear_editing_session_status();
                 if let Some((dr, dc)) = advance { self.advance_active(dr, dc); }
                 return true;
             }
@@ -2042,6 +2046,7 @@ impl SheetApp {
                             self.set_repeat_action(RepeatAction::CommitText(ed.buf.clone()));
                             self.editor.edit_picked_books.clear();
                             self.release_lock();
+                            self.clear_editing_session_status();
                             if let Some((dr, dc)) = advance {
                                 self.advance_active(dr, dc);
                             }
@@ -2133,6 +2138,7 @@ impl SheetApp {
                         self.tasks.last_edit = Some(std::time::Instant::now());
                         self.editor.edit_picked_books.clear();
                         self.release_lock();
+                        self.clear_editing_session_status();
                         if let Some((dr, dc)) = advance {
                             self.advance_active(dr, dc);
                         }
@@ -2340,6 +2346,7 @@ impl SheetApp {
                     has_ext_formula,
                     advance,
                 );
+                self.clear_editing_session_status();
                 return true;
             }
             if let Some(original) = room_original {
@@ -2352,6 +2359,7 @@ impl SheetApp {
                     return false;
                 }
                 self.release_lock();
+                self.clear_editing_session_status();
                 if let Some((dr,dc)) = advance { self.advance_active(dr, dc); }
                 return true;
             }
@@ -2550,6 +2558,7 @@ impl SheetApp {
             let _ = self.sync_edited_cells_for_wrap(&[(wr, wc)], None, undo_id);
         }
         if wrote {
+            self.clear_editing_session_status();
             if let Some((dr, dc)) = advance {
                 self.advance_active(dr as i32, dc as i32);
             }
@@ -3464,6 +3473,7 @@ impl SheetApp {
                 return false;
             }
             self.release_lock();
+            self.clear_editing_session_status();
             return true;
         }
         let _ = &mut base_formula;
@@ -3505,6 +3515,12 @@ impl SheetApp {
         true
     }
 
+    fn clear_editing_session_status(&mut self) {
+        if is_editing_session_status(&self.status) {
+            self.status.clear();
+        }
+    }
+
     pub(crate) fn cancel_edit(&mut self) {
         self.return_to_edit_origin();
         self.editing = None;
@@ -3513,6 +3529,7 @@ impl SheetApp {
         self.editor.edit_picked_books.clear();
         self.clear_formula_pick_state();
         self.release_lock();
+        self.clear_editing_session_status();
     }
 
     /// UI-11.6：把视图切回编辑会话所属的工作簿、工作表与原格（跨工作簿/跨表取引用后提交/取消时用）。
@@ -3584,6 +3601,12 @@ impl SheetApp {
         self.doc.calc.bg_recalc_first_dirty = None;
         self.doc.calc.deps_pending = false;
     }
+}
+
+/// 判断状态栏文案是否为当前编辑会话产生的临时「正在编辑 <单元格>」提示
+/// （不包含协同占用提示「<用户名> 正在编辑 <单元格>，请稍后」或真实错误/结果消息）。
+pub(crate) fn is_editing_session_status(status: &str) -> bool {
+    status.starts_with("正在编辑 ")
 }
 
 /// 判断有序单元格列表 `keys` 与矩形 `(r1, c1, r2, c2)` 是否存在交集（先包围盒 O(1) 排除，再二分行段扫描）。
@@ -4790,42 +4813,137 @@ mod f09_calculated_column_tests {
 
         let _env = crate::test_env::TestEnv::new("m3-rejected-ext-formula-links");
         let ctx = egui::Context::default();
-        let mut app = SheetApp::new_with_context(&ctx, None);
 
         // (a) commit_edit rejected because room_lost blocks rich-text-clearing submit_via_room:
         //     `wb.links` must remain completely untouched!
         {
-            let sh = app.wb.sheet_mut(0);
-            sh.set(0, 0, Cell { value: Value::Text("OldRich".into()), formula: None });
-            sh.rich.insert((0, 0), vec![RichRun { bold: true, ..RichRun::plain("OldRich") }]);
+            let mut app = SheetApp::new_with_context(&ctx, None);
+            {
+                let sh = app.wb.sheet_mut(0);
+                sh.set(0, 0, Cell { value: Value::Text("OldRich".into()), formula: None });
+                sh.rich.insert((0, 0), vec![RichRun { bold: true, ..RichRun::plain("OldRich") }]);
+            }
+            app.doc.collab.room_lost = true;
+            app.sel = (0, 0);
+            app.sel_end = (0, 0);
+            app.begin_edit(Some("=[NeverRegisteredA.xlsx]Sheet1!A1".into()));
+            assert_eq!(
+                app.editing.as_ref().map(|e| e.buf.as_str()),
+                Some("=[NeverRegisteredA.xlsx]Sheet1!A1")
+            );
+            assert!(!app.commit_edit(None), "room_lost must reject rich-clearing commit_edit");
+            assert_eq!(
+                app.editing.as_ref().map(|e| e.buf.as_str()),
+                Some("=[NeverRegisteredA.xlsx]Sheet1!A1"),
+                "rejected commit_edit must preserve draft buffer"
+            );
+            assert!(
+                app.status.contains("协作"),
+                "case (a) must reject at disconnected-room stage, got: {}",
+                app.status
+            );
+            assert!(
+                app.wb.links.is_empty(),
+                "rejected commit_edit must NOT pollute wb.links: {:?}",
+                app.wb.links
+            );
         }
-        app.doc.collab.room_lost = true;
-        app.sel = (0, 0);
-        app.sel_end = (0, 0);
-        app.begin_edit(Some("=[NeverRegisteredA.xlsx]Sheet1!A1".into()));
-        assert!(!app.commit_edit(None), "room_lost must reject rich-clearing commit_edit");
-        assert!(
-            app.wb.links.is_empty(),
-            "rejected commit_edit must NOT pollute wb.links: {:?}",
-            app.wb.links
-        );
 
-        // (b) commit_edit_fill_selection rejected on `.xls` bounds guard inside prepare_cell_batch_tx:
-        //     `wb.links` must remain completely untouched!
-        app.doc.collab.room_lost = false;
-        app.wb.path = Some(std::path::PathBuf::from("legacy.xls"));
-        app.sel = (65_536, 0); // past BIFF8 65,536-row limit
-        app.sel_end = (65_537, 0);
-        app.begin_edit(Some("=[NeverRegisteredB.xlsx]Sheet1!A1".into()));
-        assert!(
-            !app.commit_edit_fill_selection(),
-            "BIFF8 bounds guard must reject commit_edit_fill_selection"
-        );
-        assert!(
-            app.wb.links.is_empty(),
-            "rejected commit_edit_fill_selection must NOT pollute wb.links: {:?}",
-            app.wb.links
-        );
+        // (b1) Pre-edit `.xls` OOB start (`A65537`): `begin_edit` itself aborts before buffering.
+        {
+            let mut app = SheetApp::new_with_context(&ctx, None);
+            app.wb.path = Some(std::path::PathBuf::from("legacy.xls"));
+            app.sel = (65_536, 0);
+            app.sel_end = (65_537, 0);
+            app.begin_edit(Some("=[NeverRegisteredOobStart.xlsx]Sheet1!A1".into()));
+            assert!(
+                app.editing.is_none(),
+                "out-of-bounds `.xls` start cell must abort in begin_edit without opening an edit buffer"
+            );
+            assert!(
+                app.status.contains(".xls") && app.status.contains("65536"),
+                "case (b1) must report `.xls` bounds rejection at begin_edit, got: {}",
+                app.status
+            );
+            assert!(app.wb.links.is_empty());
+        }
+
+        // (b2) Valid `.xls` start (`A65536`, row 65_535) with OOB end (`A65537`, row 65_536):
+        //      `begin_edit` genuinely buffers `NeverRegisteredB`, then `commit_edit_fill_selection`
+        //      rejects at the `.xls` rect bounds check without polluting `wb.links`.
+        {
+            let mut app = SheetApp::new_with_context(&ctx, None);
+            app.wb.path = Some(std::path::PathBuf::from("legacy.xls"));
+            app.sel = (65_535, 0);
+            app.sel_end = (65_536, 0);
+            app.begin_edit(Some("=[NeverRegisteredB.xlsx]Sheet1!A1".into()));
+            assert_eq!(
+                app.editing.as_ref().map(|e| e.buf.as_str()),
+                Some("=[NeverRegisteredB.xlsx]Sheet1!A1"),
+                "valid `.xls` anchor must buffer NeverRegisteredB"
+            );
+            assert!(
+                !app.commit_edit_fill_selection(),
+                "BIFF8 rect bounds guard must reject commit_edit_fill_selection"
+            );
+            assert_eq!(
+                app.editing.as_ref().map(|e| e.buf.as_str()),
+                Some("=[NeverRegisteredB.xlsx]Sheet1!A1"),
+                "rejected fill must preserve NeverRegisteredB draft"
+            );
+            assert!(
+                app.status.contains(".xls") && app.status.contains("65536"),
+                "case (b2) must report `.xls` rect bounds rejection, got: {}",
+                app.status
+            );
+            assert!(
+                app.wb.links.is_empty(),
+                "rejected commit_edit_fill_selection must NOT pollute wb.links: {:?}",
+                app.wb.links
+            );
+        }
+
+        // (c) Rejection genuinely inside transaction preparation (`prepare_cell_batch_tx` ->
+        //     `preflight_clear_covered_arrays_in_room`), AFTER `begin_edit`, `check_rect_target`,
+        //     and `preflight_access` all pass: `wb.links` must remain untouched!
+        {
+            let mut app = SheetApp::new_with_context(&ctx, None);
+            {
+                let sh = app.wb.sheet_mut(0);
+                sh.set(0, 0, Cell { value: Value::Number(1.0), formula: Some("=1".into()) });
+                sh.set(1, 0, Cell { value: Value::Number(1.0), formula: Some("=1".into()) });
+                sh.arrays.push((sheetcore::CellRef::new(0, 0), (0, 0, 1, 0)));
+            }
+            app.doc.collab.room_lost = true;
+            app.sel = (0, 0);
+            app.sel_end = (1, 0); // Full coverage of the 2-cell array passes preflight_access
+            app.begin_edit(Some("=[NeverRegisteredC.xlsx]Sheet1!A1".into()));
+            assert_eq!(
+                app.editing.as_ref().map(|e| e.buf.as_str()),
+                Some("=[NeverRegisteredC.xlsx]Sheet1!A1")
+            );
+            assert!(
+                !app.commit_edit_fill_selection(),
+                "prepare_cell_batch_tx must reject clearing covered CSE array in lost room"
+            );
+            assert_eq!(
+                app.editing.as_ref().map(|e| e.buf.as_str()),
+                Some("=[NeverRegisteredC.xlsx]Sheet1!A1"),
+                "prepare_cell_batch_tx rejection must preserve NeverRegisteredC draft"
+            );
+            assert!(
+                app.status.contains("同步清除数组公式"),
+                "case (c) must reject inside prepare_cell_batch_tx array-clear admission, got: {}",
+                app.status
+            );
+            assert!(
+                app.wb.links.is_empty(),
+                "prepare_cell_batch_tx rejection must NOT pollute wb.links: {:?}",
+                app.wb.links
+            );
+            assert_eq!(app.wb.sheet(0).formula_of(0, 0), Some("=1"));
+            assert_eq!(app.wb.sheet(0).formula_of(1, 0), Some("=1"));
+        }
     }
 
     #[test]

@@ -88,13 +88,22 @@ impl SelectionPlan {
         let mut formats = std::collections::HashMap::new();
         let mut seen = std::collections::HashSet::new();
         let mut writes = Vec::new();
+        let mut chunk = 0usize;
         for &rect in rects {
             if rect.2 >= sheetcore::sync::MAX_ROWS || rect.3 >= sheetcore::sync::MAX_COLS {
                 return Err(TxError::InvalidCellCoord.into());
             }
-            for (n, (pos, cell)) in sh.iter_rect(rect).enumerate() {
-                if n % 4_096 == 4_095 {
-                    ctl.advance(4_096);
+            if ctl.is_cancelled() {
+                if chunk > 0 {
+                    ctl.advance(chunk);
+                }
+                return Ok(None);
+            }
+            for (pos, cell) in sh.iter_rect(rect) {
+                chunk += 1;
+                if chunk >= 4_096 {
+                    ctl.advance(chunk);
+                    chunk = 0;
                     if ctl.is_cancelled() {
                         return Ok(None);
                     }
@@ -125,6 +134,9 @@ impl SelectionPlan {
                 };
                 writes.extend(write);
             }
+        }
+        if chunk > 0 {
+            ctl.advance(chunk);
         }
         Ok((!ctl.is_cancelled()).then_some(PlannedEdit { writes, rich_updates, styles }))
     }

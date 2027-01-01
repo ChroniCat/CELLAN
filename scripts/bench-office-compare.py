@@ -273,23 +273,84 @@ PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
 PROCESS_VM_READ = 0x0010
 
 
-def get_win32_mem_mb(pid: int) -> dict:
-    """Return WorkingSet, PrivateBytes, and Task-Manager Private Working Set in MiB."""
-    ws_mb = 0.0
-    priv_commit_mb = 0.0
+def parse_positive_bytes_mb(raw_bytes: int | float | str | None) -> float | None:
+    """Convert a positive byte counter to MiB (1 decimal), or None when unavailable."""
+    if raw_bytes is None or isinstance(raw_bytes, bool):
+        return None
+    if isinstance(raw_bytes, str):
+        s = raw_bytes.strip()
+        if not s.isdigit():
+            return None
+        val = int(s)
+    elif isinstance(raw_bytes, (int, float)):
+        val = raw_bytes
+    else:
+        return None
+    if val <= 0:
+        return None
+    return round(val / (1024 * 1024), 1)
+
+
+def build_mem_sample(
+    private_ws_bytes: int | float | str | None,
+    total_ws_bytes: int | float | str | None,
+    private_commit_bytes: int | float | str | None,
+) -> dict[str, float | None]:
+    """Build a memory sample without substituting total working set or 0 for missing counters."""
+    return {
+        "private_working_set_mb": parse_positive_bytes_mb(private_ws_bytes),
+        "total_working_set_mb": parse_positive_bytes_mb(total_ws_bytes),
+        "private_commit_mb": parse_positive_bytes_mb(private_commit_bytes),
+    }
+
+
+def _positive_mb_or_none(val: object) -> float | None:
+    if val is None or isinstance(val, bool):
+        return None
+    if isinstance(val, (int, float)) and val > 0:
+        return round(float(val), 1)
+    return None
+
+
+def normalize_mem_sample(raw_mem: dict | None) -> dict[str, float | None]:
+    """Normalize a trial memory dict so unavailable counters remain None (never 0 or substituted)."""
+    if not isinstance(raw_mem, dict):
+        return {
+            "private_working_set_mb": None,
+            "total_working_set_mb": None,
+            "private_commit_mb": None,
+        }
+    total_ws = raw_mem.get("total_working_set_mb")
+    if total_ws is None and "working_set_mb" in raw_mem:
+        total_ws = raw_mem.get("working_set_mb")
+    return {
+        "private_working_set_mb": _positive_mb_or_none(raw_mem.get("private_working_set_mb")),
+        "total_working_set_mb": _positive_mb_or_none(total_ws),
+        "private_commit_mb": _positive_mb_or_none(raw_mem.get("private_commit_mb")),
+    }
+
+
+def format_mb(val: float | None) -> str:
+    return f"{val} MiB" if val is not None else "N/A"
+
+
+def _query_win32_process_memory(pid: int) -> tuple[int | None, int | None]:
+    ws_bytes: int | None = None
+    priv_commit_bytes: int | None = None
     h = kernel32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_VM_READ, False, pid)
     if h:
         try:
             pmc = PROCESS_MEMORY_COUNTERS_EX()
             pmc.cb = ctypes.sizeof(PROCESS_MEMORY_COUNTERS_EX)
             if psapi.GetProcessMemoryInfo(h, ctypes.byref(pmc), pmc.cb):
-                ws_mb = pmc.WorkingSetSize / (1024 * 1024)
-                priv_commit_mb = pmc.PrivateUsage / (1024 * 1024)
+                ws_bytes = int(pmc.WorkingSetSize)
+                priv_commit_bytes = int(pmc.PrivateUsage)
         finally:
             kernel32.CloseHandle(h)
+    return ws_bytes, priv_commit_bytes
 
-    # Exact Windows Task Manager "Memory" column = WorkingSetPrivate via CIM perf counter
-    priv_ws_mb = None
+
+def _query_cim_private_working_set(pid: int) -> int | None:
     try:
         ps_cmd = (
             f"(Get-CimInstance Win32_PerfRawData_PerfProc_Process "
@@ -301,15 +362,29 @@ def get_win32_mem_mb(pid: int) -> dict:
             timeout=10,
         ).strip()
         if out.isdigit():
-            priv_ws_mb = int(out) / (1024 * 1024)
+            val = int(out)
+            return val if val > 0 else None
     except Exception:
         pass
+    return None
 
-    return {
-        "private_working_set_mb": round(priv_ws_mb, 1) if priv_ws_mb is not None else round(ws_mb, 1),
-        "working_set_mb": round(ws_mb, 1),
-        "private_commit_mb": round(priv_commit_mb, 1),
-    }
+
+def get_win32_mem_mb(
+    pid: int,
+    *,
+    query_process_mem=None,
+    query_private_ws=None,
+) -> dict[str, float | None]:
+    """Return Private Working Set, Total Working Set, and Private Commit Bytes in MiB.
+
+    When the Private Working Set counter is unavailable, `private_working_set_mb` is None
+    rather than falling back to Total Working Set or 0.
+    """
+    mem_fn = query_process_mem or _query_win32_process_memory
+    priv_fn = query_private_ws or _query_cim_private_working_set
+    ws_bytes, priv_commit_bytes = mem_fn(pid)
+    priv_ws_bytes = priv_fn(pid)
+    return build_mem_sample(priv_ws_bytes, ws_bytes, priv_commit_bytes)
 
 
 def free_tcp_port() -> int:
@@ -544,10 +619,10 @@ try {
     $proc = $session.Process
     $proc.Refresh()
     if ($proc.HasExited) { throw 'Private Excel exited during sampling.' }
-    $wsMb = if ($proc) { [math]::Round($proc.WorkingSet64 / 1MB, 1) } else { 0 }
-    $privCommitMb = if ($proc) { [math]::Round($proc.PrivateMemorySize64 / 1MB, 1) } else { 0 }
+    $wsMb = if ($proc -and $proc.WorkingSet64 -gt 0) { [math]::Round($proc.WorkingSet64 / 1MB, 1) } else { $null }
+    $privCommitMb = if ($proc -and $proc.PrivateMemorySize64 -gt 0) { [math]::Round($proc.PrivateMemorySize64 / 1MB, 1) } else { $null }
     $rawPrivWs = (Get-CimInstance Win32_PerfRawData_PerfProc_Process -Filter "IDProcess = $excelPid" -ErrorAction SilentlyContinue).WorkingSetPrivate
-    $privWsMb = if ($rawPrivWs) { [math]::Round($rawPrivWs / 1MB, 1) } else { $wsMb }
+    $privWsMb = if ($null -ne $rawPrivWs -and [int64]$rawPrivWs -gt 0) { [math]::Round([int64]$rawPrivWs / 1MB, 1) } else { $null }
 
     if ($proc.HasExited) { throw 'Private Excel exited during sampling.' }
     $ver = $excel.Version
@@ -570,7 +645,7 @@ try {
     launch_and_open_ms = [math]::Round($totalMs, 1)
     mem = @{
         private_working_set_mb = $privWsMb
-        working_set_mb = $wsMb
+        total_working_set_mb = $wsMb
         private_commit_mb = $privCommitMb
     }
 } | ConvertTo-Json -Compress
@@ -601,7 +676,9 @@ try {
         for line in reversed(raw.splitlines()):
             line = line.strip()
             if line.startswith("{") and line.endswith("}"):
-                return json.loads(line)
+                parsed = json.loads(line)
+                parsed["mem"] = normalize_mem_sample(parsed.get("mem"))
+                return parsed
         raise RuntimeError(f"Unexpected Excel output: {raw}")
     finally:
         ps_file.unlink(missing_ok=True)
@@ -679,10 +756,10 @@ try {
     if ($proc.HasExited -or $current.Id -ne $targetPid -or $current.StartTime -ne $owned.StartTime) {
         throw 'Calc process changed during sampling.'
     }
-    $wsMb = [math]::Round($proc.WorkingSet64 / 1MB, 1)
-    $privCommitMb = [math]::Round($proc.PrivateMemorySize64 / 1MB, 1)
+    $wsMb = if ($proc.WorkingSet64 -gt 0) { [math]::Round($proc.WorkingSet64 / 1MB, 1) } else { $null }
+    $privCommitMb = if ($proc.PrivateMemorySize64 -gt 0) { [math]::Round($proc.PrivateMemorySize64 / 1MB, 1) } else { $null }
     $rawPrivWs = (Get-CimInstance Win32_PerfRawData_PerfProc_Process -Filter "IDProcess = $targetPid" -ErrorAction SilentlyContinue).WorkingSetPrivate
-    $privWsMb = if ($rawPrivWs) { [math]::Round($rawPrivWs / 1MB, 1) } else { $wsMb }
+    $privWsMb = if ($null -ne $rawPrivWs -and [int64]$rawPrivWs -gt 0) { [math]::Round([int64]$rawPrivWs / 1MB, 1) } else { $null }
     if ($proc.HasExited) { throw 'Calc exited during sampling.' }
 } finally {
     $last = Find-CalcWindow
@@ -694,7 +771,7 @@ try {
     launch_and_open_ms = [math]::Round($openMs, 1)
     mem = @{
         private_working_set_mb = $privWsMb
-        working_set_mb = $wsMb
+        total_working_set_mb = $wsMb
         private_commit_mb = $privCommitMb
     }
 } | ConvertTo-Json -Compress
@@ -727,15 +804,46 @@ try {
         for line in reversed(raw.splitlines()):
             line = line.strip()
             if line.startswith("{") and line.endswith("}"):
-                return json.loads(line)
+                parsed = json.loads(line)
+                parsed["mem"] = normalize_mem_sample(parsed.get("mem"))
+                return parsed
         raise RuntimeError(f"Unexpected LibreOffice output: {raw}")
     finally:
         ps_file.unlink(missing_ok=True)
 
 
-def median_or_none(vals: list[float]) -> float | None:
+def median_or_none(vals: list[float | None]) -> float | None:
     clean = [v for v in vals if v is not None and v >= 0]
     return round(statistics.median(clean), 1) if clean else None
+
+
+def summarize_samples(vals: list[float | None]) -> tuple[float | None, int, int]:
+    """Return (median, valid_count, total_count), excluding None and negative entries."""
+    clean = [v for v in vals if v is not None and v >= 0]
+    med = round(statistics.median(clean), 1) if clean else None
+    return med, len(clean), len(vals)
+
+
+def summarize_mem_trials(trials: list[dict]) -> dict[str, object]:
+    """Summarize private working set, total working set, and private commit across trials.
+
+    Missing (`None`) counters are excluded from medians rather than replaced by fallback values,
+    and valid/total sample counts are reported alongside each metric.
+    """
+    mems = [normalize_mem_sample(t.get("mem")) for t in trials]
+    pws_med, pws_valid, pws_total = summarize_samples([m["private_working_set_mb"] for m in mems])
+    tws_med, tws_valid, tws_total = summarize_samples([m["total_working_set_mb"] for m in mems])
+    pc_med, pc_valid, pc_total = summarize_samples([m["private_commit_mb"] for m in mems])
+    return {
+        "private_working_set_mb_median": pws_med,
+        "private_working_set_mb_samples": f"{pws_valid}/{pws_total}",
+        "private_working_set_mb_valid_count": pws_valid,
+        "private_working_set_mb_total_count": pws_total,
+        "total_working_set_mb_median": tws_med,
+        "total_working_set_mb_samples": f"{tws_valid}/{tws_total}",
+        "private_commit_mb_median": pc_med,
+        "private_commit_mb_samples": f"{pc_valid}/{pc_total}",
+    }
 
 
 def main() -> int:
@@ -786,12 +894,15 @@ def main() -> int:
         for i in range(args.runs):
             r = run_cellan_trial(cellan_exe, None, work_dir / f"cellan_blank_{i}", settle_secs=2.0)
             blank_runs.append(r)
-            print(f"      CELLAN blank #{i+1}: first_frame={r['first_frame_ms']} ms, priv_ws={r['mem']['private_working_set_mb']} MiB")
+            print(
+                f"      CELLAN blank #{i+1}: first_frame={r['first_frame_ms']} ms, "
+                f"priv_ws={format_mb(r['mem']['private_working_set_mb'])}, "
+                f"total_ws={format_mb(r['mem']['total_working_set_mb'])}"
+            )
 
         results["cellan_blank"] = {
             "first_frame_ms_median": median_or_none([r["first_frame_ms"] for r in blank_runs]),
-            "private_working_set_mb_median": median_or_none([r["mem"]["private_working_set_mb"] for r in blank_runs]),
-            "private_commit_mb_median": median_or_none([r["mem"]["private_commit_mb"] for r in blank_runs]),
+            **summarize_mem_trials(blank_runs),
             "trials": blank_runs,
         }
 
@@ -801,16 +912,14 @@ def main() -> int:
             open_runs.append(r)
             print(
                 f"      CELLAN {args.rows:,}r #{i+1}: launch+open={r['open_editable_ms']} ms "
-                f"(first_frame={r['first_frame_ms']} ms), priv_ws={r['mem']['private_working_set_mb']} MiB, "
-                f"commit={r['mem']['private_commit_mb']} MiB"
+                f"(first_frame={r['first_frame_ms']} ms), priv_ws={format_mb(r['mem']['private_working_set_mb'])}, "
+                f"total_ws={format_mb(r['mem']['total_working_set_mb'])}, commit={format_mb(r['mem']['private_commit_mb'])}"
             )
 
         results["cellan_100k"] = {
             "launch_and_open_ms_median": median_or_none([r["open_editable_ms"] for r in open_runs]),
             "first_frame_ms_median": median_or_none([r["first_frame_ms"] for r in open_runs]),
-            "private_working_set_mb_median": median_or_none([r["mem"]["private_working_set_mb"] for r in open_runs]),
-            "working_set_mb_median": median_or_none([r["mem"]["working_set_mb"] for r in open_runs]),
-            "private_commit_mb_median": median_or_none([r["mem"]["private_commit_mb"] for r in open_runs]),
+            **summarize_mem_trials(open_runs),
             "trials": open_runs,
         }
 
@@ -822,6 +931,7 @@ def main() -> int:
             blanks = [run_excel_trial(None, settle_secs=2.0) for _ in range(args.runs)]
             results["excel_blank"] = {
                 "ready_ms_median": median_or_none([r["launch_and_open_ms"] for r in blanks]),
+                **summarize_mem_trials(blanks),
                 "runs": blanks,
             }
             excel_runs = []
@@ -830,16 +940,14 @@ def main() -> int:
                 excel_runs.append(r)
                 print(
                     f"      Excel {args.rows:,}r #{i+1}: launch+open={r['launch_and_open_ms']} ms "
-                    f"(open_only={r['open_only_ms']} ms), priv_ws={r['mem']['private_working_set_mb']} MiB, "
-                    f"commit={r['mem']['private_commit_mb']} MiB"
+                    f"(open_only={r['open_only_ms']} ms), priv_ws={format_mb(r['mem']['private_working_set_mb'])}, "
+                    f"total_ws={format_mb(r['mem']['total_working_set_mb'])}, commit={format_mb(r['mem']['private_commit_mb'])}"
                 )
             results["excel_100k"] = {
                 "version": excel_runs[0].get("version"),
                 "launch_and_open_ms_median": median_or_none([r["launch_and_open_ms"] for r in excel_runs]),
                 "open_only_ms_median": median_or_none([r["open_only_ms"] for r in excel_runs]),
-                "private_working_set_mb_median": median_or_none([r["mem"]["private_working_set_mb"] for r in excel_runs]),
-                "working_set_mb_median": median_or_none([r["mem"]["working_set_mb"] for r in excel_runs]),
-                "private_commit_mb_median": median_or_none([r["mem"]["private_commit_mb"] for r in excel_runs]),
+                **summarize_mem_trials(excel_runs),
                 "trials": excel_runs,
             }
         else:
@@ -856,13 +964,12 @@ def main() -> int:
                 lo_runs.append(r)
                 print(
                     f"      LibreOffice {args.rows:,}r #{i+1}: launch+open={r['launch_and_open_ms']} ms, "
-                    f"priv_ws={r['mem']['private_working_set_mb']} MiB"
+                    f"priv_ws={format_mb(r['mem']['private_working_set_mb'])}, "
+                    f"total_ws={format_mb(r['mem']['total_working_set_mb'])}"
                 )
             results["libreoffice_100k"] = {
                 "launch_and_open_ms_median": median_or_none([r["launch_and_open_ms"] for r in lo_runs]),
-                "private_working_set_mb_median": median_or_none([r["mem"]["private_working_set_mb"] for r in lo_runs]),
-                "working_set_mb_median": median_or_none([r["mem"]["working_set_mb"] for r in lo_runs]),
-                "private_commit_mb_median": median_or_none([r["mem"]["private_commit_mb"] for r in lo_runs]),
+                **summarize_mem_trials(lo_runs),
                 "trials": lo_runs,
             }
         else:

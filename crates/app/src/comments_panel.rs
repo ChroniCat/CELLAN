@@ -670,6 +670,18 @@ pub(crate) struct CommentDeleteTarget {
     coords: Vec<(usize, u32, u32)>,
 }
 
+/// 自定义常用语数量上限。
+pub(crate) const MAX_CUSTOM_COMMENT_PHRASES: usize = 40;
+
+/// 添加自定义常用语的结果分类，便于界面保留草稿并展示准确提示。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum AddPhraseOutcome {
+    Added,
+    Empty,
+    Duplicate,
+    LimitReached,
+}
+
 /// 批注侧边栏与常用语模板状态
 pub(crate) struct CommentsPanelState {
     pub(crate) scope_all_sheets: bool,
@@ -682,6 +694,7 @@ pub(crate) struct CommentsPanelState {
     pub(crate) phrases_loaded: bool,
     pub(crate) phrases_manage_open: bool,
     pub(crate) new_phrase_buf: String,
+    pub(crate) phrase_notice: Option<AddPhraseOutcome>,
     pub(crate) expanded_cards: std::collections::HashSet<(usize, u32, u32)>,
     cache: CommentsPanelCache,
 }
@@ -699,6 +712,7 @@ impl Default for CommentsPanelState {
             phrases_loaded: false,
             phrases_manage_open: false,
             new_phrase_buf: String::new(),
+            phrase_notice: None,
             expanded_cards: std::collections::HashSet::new(),
             cache: CommentsPanelCache::default(),
         }
@@ -856,7 +870,7 @@ impl CommentsPanelState {
                 .into_iter()
                 .map(|s| s.trim().to_string())
                 .filter(|s| !s.is_empty())
-                .take(40)
+                .take(MAX_CUSTOM_COMMENT_PHRASES)
                 .collect();
         }
     }
@@ -873,23 +887,28 @@ impl CommentsPanelState {
         }
     }
 
-    pub(crate) fn add_custom_phrase(&mut self, phrase: &str) -> bool {
+    pub(crate) fn try_add_custom_phrase(&mut self, phrase: &str) -> AddPhraseOutcome {
         self.ensure_phrases_loaded();
         let clean = phrase.trim();
         if clean.is_empty() {
-            return false;
+            return AddPhraseOutcome::Empty;
         }
         if BUILTIN_COMMENT_PHRASES.contains(&clean)
             || self.custom_phrases.iter().any(|p| p == clean)
         {
-            return false;
+            return AddPhraseOutcome::Duplicate;
+        }
+        if self.custom_phrases.len() >= MAX_CUSTOM_COMMENT_PHRASES {
+            return AddPhraseOutcome::LimitReached;
         }
         self.custom_phrases.push(clean.to_string());
-        if self.custom_phrases.len() > 40 {
-            self.custom_phrases.truncate(40);
-        }
+        self.phrase_notice = None;
         self.save_custom_phrases();
-        true
+        AddPhraseOutcome::Added
+    }
+
+    pub(crate) fn add_custom_phrase(&mut self, phrase: &str) -> bool {
+        self.try_add_custom_phrase(phrase) == AddPhraseOutcome::Added
     }
 
     pub(crate) fn remove_custom_phrase(&mut self, idx: usize) -> bool {
@@ -898,6 +917,7 @@ impl CommentsPanelState {
             return false;
         }
         self.custom_phrases.remove(idx);
+        self.phrase_notice = None;
         self.save_custom_phrases();
         true
     }
@@ -3706,6 +3726,30 @@ mod ux_safety_onboarding_tests {
 
     #[test]
     fn h10_edit_objects_blocks_local_comment_thread_and_paste_comment_ops() {
+        #[repr(u8)]
+        #[derive(Clone, Copy, Debug)]
+        enum PasteSpecial {
+            AllExceptBorders = 4,
+            Comments = 8,
+        }
+        impl PasteSpecial {
+            fn kind(self) -> u8 {
+                let code = self as u8;
+                let expected = match self {
+                    Self::AllExceptBorders => {
+                        sheetcore::transfer::TransferOpKind::PasteAllExceptBorders
+                    }
+                    Self::Comments => sheetcore::transfer::TransferOpKind::PasteComments,
+                };
+                assert_eq!(
+                    sheetcore::transfer::TransferOpKind::from_paste_special_kind(code),
+                    Some(expected),
+                    "PasteSpecial::{self:?} must resolve to TransferOpKind::{expected:?}"
+                );
+                code
+            }
+        }
+
         let _env = crate::test_env::TestEnv::new("h10-edit-objects-comments");
         let ctx = egui::Context::default();
         let mut app = SheetApp::new_with_context(&ctx, None);
@@ -3714,16 +3758,29 @@ mod ux_safety_onboarding_tests {
             locked: false,
             ..Default::default()
         });
+        let mut bordered_unlocked = sheetcore::style::CellStyle {
+            locked: false,
+            ..Default::default()
+        };
+        bordered_unlocked.border[sheetcore::style::BorderSide::Bottom.idx()] =
+            sheetcore::style::Border {
+                style: 1,
+                color: [10, 20, 30],
+            };
+        let bordered_unlocked_sid = app.wb.styles.intern(bordered_unlocked);
         let k0 = CellRef::new(0, 0);
         let k1 = CellRef::new(0, 1);
         let k2 = CellRef::new(0, 2);
+        let k3 = CellRef::new(0, 3);
         {
             let sh = app.wb.sheet_mut(0);
             sh.set(0, 0, Cell { value: Value::Text("src".into()), formula: None });
             sh.set(0, 2, Cell { value: Value::Text("plain".into()), formula: None });
+            sh.set(0, 3, Cell { value: Value::Text("keep-val".into()), formula: None });
             sh.set_style(0, 0, unlocked_sid);
             sh.set_style(0, 1, unlocked_sid);
             sh.set_style(0, 2, unlocked_sid);
+            sh.set_style(0, 3, bordered_unlocked_sid);
             let tc = ThreadedComment {
                 r: 0,
                 c: 0,
@@ -3788,15 +3845,36 @@ mod ux_safety_onboarding_tests {
         );
         assert_eq!(app.wb.sheet(0).threads.get(&k0).unwrap().entries.len(), 1);
 
-        // 3) PasteComments onto unlocked B1 blocked when EditObjects == false.
+        // 3a) PasteSpecial::Comments (mode 8) onto unlocked B1 & bordered D1 blocked when EditObjects == false.
         app.sel = (0, 0);
         app.sel_end = (0, 0);
         app.clip_copy(false, &ctx);
         app.sel = (0, 1);
         app.sel_end = (0, 1);
-        app.dialogs.cell_sheet.ps_kind = 4; // Comments only
+        app.dialogs.cell_sheet.ps_kind = PasteSpecial::Comments.kind();
         app.paste_special_apply(&ctx);
         assert!(!app.wb.sheet(0).notes.contains_key(&k1));
+        assert!(!app.wb.sheet(0).threads.contains_key(&k1));
+        assert!(!app.wb.dirty);
+
+        app.sel = (0, 3);
+        app.sel_end = (0, 3);
+        app.dialogs.cell_sheet.ps_kind = PasteSpecial::Comments.kind();
+        app.paste_special_apply(&ctx);
+        assert!(!app.wb.sheet(0).notes.contains_key(&k3));
+        assert!(!app.wb.sheet(0).threads.contains_key(&k3));
+        assert_eq!(app.wb.sheet(0).value(0, 3), Value::Text("keep-val".into()));
+        assert_eq!(app.wb.sheet(0).style_of(0, 3), bordered_unlocked_sid);
+        assert!(!app.wb.dirty);
+
+        // 3b) Control: PasteSpecial::AllExceptBorders (mode 4) carrying A1's comment is ALSO blocked when EditObjects == false.
+        app.sel = (0, 1);
+        app.sel_end = (0, 1);
+        app.dialogs.cell_sheet.ps_kind = PasteSpecial::AllExceptBorders.kind();
+        app.paste_special_apply(&ctx);
+        assert!(!app.wb.sheet(0).notes.contains_key(&k1));
+        assert!(!app.wb.sheet(0).threads.contains_key(&k1));
+        assert_eq!(app.wb.sheet(0).value(0, 1), Value::Empty);
         assert!(!app.wb.dirty);
 
         // 4) Plain value paste without comments (C1 -> B1) STILL succeeds when EditObjects == false.
@@ -3809,10 +3887,51 @@ mod ux_safety_onboarding_tests {
         assert_eq!(app.wb.sheet(0).value(0, 1), Value::Text("plain".into()));
         assert!(!app.wb.sheet(0).notes.contains_key(&k2));
 
-        // 5) Enabling EditObjects == true allows comment edits on unlocked cells!
+        // 5) Enabling EditObjects == true allows both direct comment edits AND PasteSpecial::Comments
+        //    (notes/threads copied, destination value & borders preserved, undo restores cleanly).
         app.wb.sheet_mut(0).protection.as_mut().unwrap().perms.edit_objects = true;
         assert!(app.set_comment_cell(0, 0, 1, "allowed note", None, false).unwrap());
         assert_eq!(app.wb.sheet(0).notes.get(&k1).unwrap().text, "allowed note");
+
+        app.sel = (0, 0);
+        app.sel_end = (0, 0);
+        app.clip_copy(false, &ctx);
+        app.sel = (0, 3);
+        app.sel_end = (0, 3);
+        let undo_before_paste = app.undo.depth().0;
+        app.dialogs.cell_sheet.ps_kind = PasteSpecial::Comments.kind();
+        app.paste_special_apply(&ctx);
+        assert!(
+            app.wb.sheet(0).notes.contains_key(&k3),
+            "EditObjects=true 时 PasteSpecial::Comments 必须贴入批注"
+        );
+        assert_eq!(
+            app.wb
+                .sheet(0)
+                .threads
+                .get(&k3)
+                .and_then(|t| t.entries.first())
+                .map(|e| e.text.as_str()),
+            Some("orig-comment"),
+            "PasteSpecial::Comments 必须贴入会话批注内容"
+        );
+        assert_eq!(
+            app.wb.sheet(0).value(0, 3),
+            Value::Text("keep-val".into()),
+            "PasteSpecial::Comments 不得覆盖目标格的值"
+        );
+        assert_eq!(
+            app.wb.sheet(0).style_of(0, 3),
+            bordered_unlocked_sid,
+            "PasteSpecial::Comments 不得破坏目标格的边框样式"
+        );
+        assert_eq!(app.undo.depth().0, undo_before_paste + 1);
+
+        assert!(app.apply_undo(false), "PasteSpecial::Comments 必须支持一步撤销");
+        assert!(!app.wb.sheet(0).notes.contains_key(&k3), "撤销必须移除贴入的批注");
+        assert!(!app.wb.sheet(0).threads.contains_key(&k3), "撤销必须移除贴入的会话");
+        assert_eq!(app.wb.sheet(0).value(0, 3), Value::Text("keep-val".into()));
+        assert_eq!(app.wb.sheet(0).style_of(0, 3), bordered_unlocked_sid);
     }
 
     #[test]

@@ -7141,6 +7141,120 @@ mod ux_safety_collab_tests {
     }
 
     #[test]
+    fn m5p3d2_734_real_multi_row_styled_sort_syncs_values_and_styles_across_host_guest_and_reopen() {
+        let env = crate::test_env::TestEnv::new("m5p3d2-734-real-styled-sort");
+        let ctx = egui::Context::default();
+        let (path, mut host, mut guest) =
+            open_shared_pair_for_sync_tests(&env, &ctx, "room/styled_sort_real.xlsx", false);
+
+        // Distinct row styles on A2:B5 (rows 1..=4), initially ordered [4, 3, 2, 1]:
+        //   row 1 (4.0, "row-1"): bold,            fill=[255, 220, 220]
+        //   row 2 (3.0, "row-2"): italic,          fill=[220, 255, 220]
+        //   row 3 (2.0, "row-3"): underline,       fill=[220, 220, 255]
+        //   row 4 (1.0, "row-4"): bold + italic,   fill=[255, 245, 200]
+        let row_specs: [(u32, bool, bool, bool, [u8; 3]); 4] = [
+            (1, true, false, false, [255, 220, 220]),
+            (2, false, true, false, [220, 255, 220]),
+            (3, false, false, true, [220, 220, 255]),
+            (4, true, true, false, [255, 245, 200]),
+        ];
+        for (r, bold, italic, underline, rgb) in row_specs {
+            host.sel = (r, 0);
+            host.sel_end = (r, 1);
+            assert!(host.apply_style_xy(|st, _, _| {
+                st.bold = bold;
+                st.italic = italic;
+                st.underline = underline;
+                st.fill = Some(rgb);
+            }));
+        }
+        pump_pair_until(&mut host, &mut guest, "pre-sort row styles converge on guest", |_, g| {
+            let s0 = g.wb.sheet(0);
+            let st1 = g.wb.styles.get(s0.style_of(1, 0));
+            let st2 = g.wb.styles.get(s0.style_of(2, 0));
+            let st3 = g.wb.styles.get(s0.style_of(3, 0));
+            let st4 = g.wb.styles.get(s0.style_of(4, 1));
+            st1.bold
+                && !st1.italic
+                && st1.fill == Some([255, 220, 220])
+                && st2.italic
+                && st2.fill == Some([220, 255, 220])
+                && st3.underline
+                && st3.fill == Some([220, 220, 255])
+                && st4.bold
+                && st4.italic
+                && st4.fill == Some([255, 245, 200])
+        });
+
+        // Run the REAL production multi-row sort path on host (ascending by column A over A2:B5).
+        host.sort_region_data_only((1, 0, 4, 1), 0, true);
+        pump_pair_until(
+            &mut host,
+            &mut guest,
+            "real multi-row styled sort converges on host and guest",
+            |h, g| {
+                h.net.as_ref().is_some_and(|n| n.pending_sort_ranges().is_empty())
+                    && h.wb.sheet(0).value(1, 0) == Value::Number(1.0)
+                    && g.wb.sheet(0).value(1, 0) == Value::Number(1.0)
+                    && g.wb.sheet(0).value(4, 0) == Value::Number(4.0)
+                    && g.wb.styles.get(g.wb.sheet(0).style_of(1, 0)).italic
+                    && g.wb.styles.get(g.wb.sheet(0).style_of(4, 0)).fill == Some([255, 220, 220])
+            },
+        );
+        assert!(
+            guest.host_receipt_covers_workbook(),
+            "guest receiving real styled sort must remain covered for delegated save"
+        );
+
+        // Save via real delegated save from guest -> host writes disk & clears dirty on both peers.
+        assert!(guest.wb.dirty, "guest should be dirty after remote styled sort before save");
+        guest.save(false);
+        assert!(
+            guest.doc.collab.delegated_save_pending.is_some(),
+            "delegated save should be initiated on guest, status={}",
+            guest.status
+        );
+        pump_pair_until(
+            &mut host,
+            &mut guest,
+            "delegated save writes sorted styled workbook to disk and clears dirty",
+            |h, g| {
+                !h.wb.dirty
+                    && h.tasks.saving.is_none()
+                    && !g.wb.dirty
+                    && g.doc.collab.delegated_save_pending.is_none()
+            },
+        );
+
+        let reopened = sheetcore::xlsx::load(&path).expect("reopen saved styled-sort workbook");
+        let expected_rows: [(u32, f64, &str, bool, bool, bool, [u8; 3]); 4] = [
+            (1, 1.0, "row-4", true, true, false, [255, 245, 200]),
+            (2, 2.0, "row-3", false, false, true, [220, 220, 255]),
+            (3, 3.0, "row-2", false, true, false, [220, 255, 220]),
+            (4, 4.0, "row-1", true, false, false, [255, 220, 220]),
+        ];
+        for (label, wb) in [("host", &host.wb), ("guest", &guest.wb), ("reopened", &reopened)] {
+            let sh = wb.sheet(0);
+            assert_eq!(sh.value(0, 0), Value::Text("Header".into()), "{label}: header A1");
+            for &(r, num, txt, bold, italic, underline, rgb) in &expected_rows {
+                assert_eq!(sh.value(r, 0), Value::Number(num), "{label}: row {r} col 0 value");
+                assert_eq!(sh.value(r, 1), Value::Text(txt.into()), "{label}: row {r} col 1 value");
+                for c in 0..=1u32 {
+                    let st = wb.styles.get(sh.style_of(r, c));
+                    assert_eq!(
+                        (st.bold, st.italic, st.underline, st.fill),
+                        (bold, italic, underline, Some(rgb)),
+                        "{label}: row {r} col {c} style mismatch after styled sort"
+                    );
+                }
+            }
+        }
+
+        guest.leave_session();
+        host.leave_session();
+    }
+
+    #[test]
     fn guest_local_delegated_style_axis_merge_painter_and_mixed_batch_clear_dirty_after_host_save_while_local_only_stays_dirty() {
         use sheetcore::tx::{CellBatchIntent, CellWrite};
 

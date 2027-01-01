@@ -1731,11 +1731,22 @@ fn receipt_to_tool_result(receipt: PatchCommitReceipt) -> ToolExecutionResult {
 struct RunPythonTool;
 
 impl RunPythonTool {
+    fn reject_legacy_repeat(obj: &serde_json::Map<String, JsonValue>) -> Result<(), String> {
+        if obj.contains_key("repeat") {
+            return Err(
+                "run_python 不支持参数 `repeat`；声明式分批执行请改用 `slice` 参数（例如 {\"total\": 1000, \"batch_size\": 100, \"mode\": \"workbook\"}）"
+                    .to_owned(),
+            );
+        }
+        Ok(())
+    }
+
     fn parse_request(
         args: &JsonValue,
         ctx: &ToolExecutionContext<'_>,
     ) -> Result<CodeExecRequest, String> {
         let obj = expect_object(args)?;
+        Self::reject_legacy_repeat(obj)?;
         let code = req_non_empty_str(obj, "code")?;
         let summary = req_non_empty_str(obj, "summary")?;
 
@@ -1974,6 +1985,7 @@ impl ToolRuntime for RunPythonTool {
 
     fn validate_arguments(&self, args: &JsonValue) -> Result<(), String> {
         let obj = expect_object(args)?;
+        Self::reject_legacy_repeat(obj)?;
         let _ = req_non_empty_str(obj, "code")?;
         let _ = req_non_empty_str(obj, "summary")?;
         if let Some(backend) = opt_non_empty_str(obj, "backend")?

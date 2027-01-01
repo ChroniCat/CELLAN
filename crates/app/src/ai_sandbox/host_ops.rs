@@ -1867,6 +1867,13 @@ impl WorkbookBridge {
             .unwrap_or(&[])
     }
 
+    pub fn unverified_exported_files(&self) -> &[CreatedOutputFile] {
+        self.output_dir
+            .as_ref()
+            .map(CreateOnlyOutputDir::unverified_files)
+            .unwrap_or(&[])
+    }
+
     /// Recompute EMU `off` for all staged `fit="contain"` pictures on `si`
     /// (optionally filtered to a specific row or column) against `working_wb`.
     fn refresh_contain_pictures(&mut self, si: usize, row_filter: Option<u32>, col_filter: Option<u32>) {

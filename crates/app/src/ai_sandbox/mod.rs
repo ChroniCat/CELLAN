@@ -653,7 +653,7 @@ impl SandboxSession {
         let kill_reason = Arc::new(AtomicU8::new(KILL_NONE));
         let startup_progress = Arc::new(SandboxProgress::new());
         let startup_cancel = cancel.cloned().unwrap_or_default();
-        let watchdog_handle = spawn_watchdog(
+        let watchdog_handle = match spawn_watchdog(
             Arc::clone(&guard),
             startup_cancel.clone(),
             started,
@@ -662,7 +662,28 @@ impl SandboxSession {
             startup_progress,
             Arc::clone(&done_flag),
             Arc::clone(&kill_reason),
-        );
+        ) {
+            Ok(handle) => handle,
+            Err(err) => {
+                drop(child_stdin);
+                drop(reader);
+                guard.terminate();
+                let peak_mem = guard.peak_memory_bytes();
+                let _ = reap_child_immediate(&mut child, &guard);
+                let _ = stderr_handle.and_then(|h| h.join().ok());
+                drop(guard);
+                return Err(SandboxError::WorkerFailed {
+                    message: format!("failed to start sandbox startup watchdog thread: {err}"),
+                    stdout: String::new(),
+                    stats: SandboxStats {
+                        elapsed_ms: started.elapsed().as_millis() as u64,
+                        worker_pid: Some(child_pid),
+                        peak_process_memory_bytes: peak_mem,
+                        ..SandboxStats::default()
+                    },
+                });
+            }
+        };
 
         let handshake: Result<u32, io::Error> = (|| {
             write_frame(&mut child_stdin, &ParentMsg::StartSession)?;
@@ -855,6 +876,8 @@ impl SandboxSession {
         }
 
         let started = Instant::now();
+        #[cfg(test)]
+        let is_preflight = preflight.is_some();
         let wall_timeout = Duration::from_millis(config.limits.wall_timeout_ms.max(50));
         let idle_timeout_ms = if config.limits.idle_timeout_ms == 0 {
             None
@@ -899,7 +922,7 @@ impl SandboxSession {
         // idle warm worker sitting between AI turns is NEVER killed by watchdog).
         let done_flag = Arc::new(AtomicBool::new(false));
         let kill_reason = Arc::new(AtomicU8::new(KILL_NONE));
-        let watchdog_handle = spawn_watchdog(
+        let watchdog_handle = match spawn_watchdog(
             Arc::clone(&guard),
             cancel.clone(),
             started,
@@ -908,7 +931,25 @@ impl SandboxSession {
             Arc::clone(&progress),
             Arc::clone(&done_flag),
             Arc::clone(&kill_reason),
-        );
+        ) {
+            Ok(handle) => handle,
+            Err(err) => {
+                drop(guard);
+                self.checkpoint_vault.clear();
+                let (_, peak_mem, _) = self.process.teardown(true);
+                return Err(SandboxError::WorkerFailed {
+                    message: format!("failed to start sandbox exec watchdog thread: {err}"),
+                    stdout: String::new(),
+                    stats: SandboxStats {
+                        elapsed_ms: started.elapsed().as_millis() as u64,
+                        worker_pid: Some(self.worker_pid),
+                        peak_process_memory_bytes: peak_mem,
+                        session_reset: true,
+                        ..SandboxStats::default()
+                    },
+                });
+            }
+        };
 
         let exec_req = build_exec_request(config, host, capture_checkpoint);
         if preflight.is_none() && !capture_checkpoint {
@@ -1133,6 +1174,19 @@ impl SandboxSession {
                             error,
                             mut stats,
                         } => {
+                            // Arbitrate completion against the watchdog immediately upon receiving
+                            // `Finished` so a healthy warm worker is not terminated while we
+                            // sanitize outputs and return from the IPC loop.
+                            done_flag.store(true, Ordering::SeqCst);
+                            guard.wake_watchdog();
+                            #[cfg(test)]
+                            if !is_preflight {
+                                watchdog_test_hooks::on_finished_before_stop(
+                                    &done_flag,
+                                    &kill_reason,
+                                    &guard,
+                                );
+                            }
                             progress.touch_activity();
                             stats.worker_pid = Some(worker_pid);
                             stats.elapsed_ms = started.elapsed().as_millis() as u64;
@@ -1198,12 +1252,13 @@ impl SandboxSession {
         let reason = kill_reason.load(Ordering::SeqCst);
 
         match ipc_outcome {
-            Ok(Ok(res)) => {
+            Ok(Ok(mut res)) => {
                 if oom_violated || reason == KILL_OOM {
                     self.checkpoint_vault.clear();
                     let (_, peak_mem, _) = self.process.teardown(true);
                     let mut stats = res.stats;
                     stats.peak_process_memory_bytes = peak_mem.or(stats.peak_process_memory_bytes);
+                    stats.session_reset = true;
                     return Err(make_oom_error(effective_proc_mem_limit, res.stdout, stats));
                 }
                 if reason == KILL_CANCELLED {
@@ -1215,10 +1270,11 @@ impl SandboxSession {
                     // Watchdog fired right as `Finished` landed; worker was already terminated.
                     self.checkpoint_vault.clear();
                     let _ = self.process.teardown(true);
+                    res.stats.session_reset = true;
                 }
                 Ok(res)
             }
-            Ok(Err(err)) => {
+            Ok(Err(mut err)) => {
                 // Keep session alive ONLY on recoverable `ScriptError` when watchdog did not kill worker.
                 let keep_alive = matches!(err, SandboxError::ScriptError { .. })
                     && reason == KILL_NONE
@@ -1233,6 +1289,7 @@ impl SandboxSession {
                             elapsed_ms: started.elapsed().as_millis() as u64,
                             worker_pid: Some(worker_pid),
                             peak_process_memory_bytes: peak_mem,
+                            session_reset: true,
                             ..SandboxStats::default()
                         };
                         return Err(make_oom_error(
@@ -1240,6 +1297,9 @@ impl SandboxSession {
                             err.stdout().to_owned(),
                             stats,
                         ));
+                    }
+                    if let SandboxError::ScriptError { stats, .. } = &mut err {
+                        stats.session_reset = true;
                     }
                 }
                 Err(err)
@@ -2091,7 +2151,11 @@ fn spawn_watchdog(
     progress: Arc<SandboxProgress>,
     done_flag: Arc<AtomicBool>,
     kill_reason: Arc<AtomicU8>,
-) -> Option<thread::JoinHandle<()>> {
+) -> io::Result<thread::JoinHandle<()>> {
+    #[cfg(test)]
+    if let Some(err) = watchdog_test_hooks::take_spawn_failure() {
+        return Err(err);
+    }
     thread::Builder::new()
         .name("ai-sandbox-watchdog".into())
         .spawn(move || {
@@ -2136,19 +2200,16 @@ fn spawn_watchdog(
                 }
             }
         })
-        .ok()
 }
 
 fn stop_watchdog(
     done_flag: &AtomicBool,
     guard: &ProcessGuard,
-    handle: Option<thread::JoinHandle<()>>,
+    handle: thread::JoinHandle<()>,
 ) {
     done_flag.store(true, Ordering::SeqCst);
     guard.wake_watchdog();
-    if let Some(h) = handle {
-        let _ = h.join();
-    }
+    let _ = handle.join();
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -3675,3 +3736,220 @@ total
 
 #[cfg(test)]
 mod m5p2b_jobs;
+
+#[cfg(test)]
+pub(crate) mod watchdog_test_hooks {
+    use super::*;
+    use std::cell::Cell;
+
+    thread_local! {
+        static FAIL_SPAWN_ONCE: Cell<bool> = const { Cell::new(false) };
+        static INJECT_FINISHED_KILL: Cell<u8> = const { Cell::new(KILL_NONE) };
+        static LAST_FINISHED_DONE_FLAG: Cell<Option<bool>> = const { Cell::new(None) };
+    }
+
+    pub(crate) struct WatchdogHookGuard;
+
+    impl Drop for WatchdogHookGuard {
+        fn drop(&mut self) {
+            FAIL_SPAWN_ONCE.with(|c| c.set(false));
+            INJECT_FINISHED_KILL.with(|c| c.set(KILL_NONE));
+            LAST_FINISHED_DONE_FLAG.with(|c| c.set(None));
+        }
+    }
+
+    pub(crate) fn inject_spawn_failure() -> WatchdogHookGuard {
+        FAIL_SPAWN_ONCE.with(|c| c.set(true));
+        WatchdogHookGuard
+    }
+
+    pub(crate) fn inject_finished_wall_timeout_race() -> WatchdogHookGuard {
+        LAST_FINISHED_DONE_FLAG.with(|c| c.set(None));
+        INJECT_FINISHED_KILL.with(|c| c.set(KILL_WALL_TIMEOUT));
+        WatchdogHookGuard
+    }
+
+    pub(crate) fn inject_finished_idle_timeout_race() -> WatchdogHookGuard {
+        LAST_FINISHED_DONE_FLAG.with(|c| c.set(None));
+        INJECT_FINISHED_KILL.with(|c| c.set(KILL_IDLE_TIMEOUT));
+        WatchdogHookGuard
+    }
+
+    pub(crate) fn observe_finished_done_flag() -> WatchdogHookGuard {
+        LAST_FINISHED_DONE_FLAG.with(|c| c.set(None));
+        INJECT_FINISHED_KILL.with(|c| c.set(KILL_NONE));
+        WatchdogHookGuard
+    }
+
+    pub(crate) fn last_finished_done_flag() -> Option<bool> {
+        LAST_FINISHED_DONE_FLAG.with(Cell::get)
+    }
+
+    pub(super) fn take_spawn_failure() -> Option<io::Error> {
+        if FAIL_SPAWN_ONCE.with(|c| c.replace(false)) {
+            Some(io::Error::new(
+                io::ErrorKind::WouldBlock,
+                "injected watchdog spawn failure",
+            ))
+        } else {
+            None
+        }
+    }
+
+    pub(super) fn on_finished_before_stop(
+        done_flag: &AtomicBool,
+        kill_reason: &AtomicU8,
+        guard: &ProcessGuard,
+    ) {
+        LAST_FINISHED_DONE_FLAG.with(|c| c.set(Some(done_flag.load(Ordering::SeqCst))));
+        let injected = INJECT_FINISHED_KILL.with(|c| c.replace(KILL_NONE));
+        if injected != KILL_NONE {
+            record_kill_reason(kill_reason, injected);
+            guard.terminate();
+        }
+    }
+}
+
+#[cfg(test)]
+mod m5p3b_tests {
+    use super::*;
+    use crate::test_env::TestEnv;
+    use serde_json::json;
+
+    struct NoopHost;
+
+    impl SandboxHost for NoopHost {
+        fn handle_call(&mut self, _req: HostRequest) -> HostResponse {
+            HostResponse::ok_none()
+        }
+    }
+
+    #[test]
+    fn m5p3b_854_finished_timeout_race_tears_down_session_and_marks_reset() {
+        let _env = TestEnv::new("m5p3b-854-session-race");
+        let mut host = NoopHost;
+        let cancel = SandboxCancel::new();
+
+        // 1. Clean completion signals `done_flag` immediately on `Finished` and preserves warm state.
+        let mut sess = SandboxSession::spawn(Vec::new(), 192 * 1024 * 1024).unwrap();
+        {
+            let _obs = watchdog_test_hooks::observe_finished_done_flag();
+            let res = sess
+                .exec(&SandboxConfig::new("x = 41\nx + 1"), &mut host, &cancel)
+                .expect("normal warm exec succeeds");
+            assert_eq!(res.value, json!(42));
+            assert!(!res.stats.session_reset);
+            assert!(sess.is_alive());
+            assert_eq!(
+                watchdog_test_hooks::last_finished_done_flag(),
+                Some(true),
+                "done_flag must be signaled immediately upon receiving Finished"
+            );
+        }
+
+        // 2. Watchdog wall timeout racing with `Finished` tears down worker AND reports session_reset.
+        {
+            let _race = watchdog_test_hooks::inject_finished_wall_timeout_race();
+            let res = sess
+                .exec(&SandboxConfig::new("x + 10"), &mut host, &cancel)
+                .expect("Finished payload still returns Ok");
+            assert_eq!(res.value, json!(51));
+            assert!(
+                res.stats.session_reset,
+                "success result must report that warm session was destroyed during timeout race"
+            );
+            assert!(!sess.is_alive(), "destroyed session must no longer report alive");
+        }
+
+        // 3. ScriptError racing with idle timeout also tears down worker AND marks session_reset.
+        let mut sess2 = SandboxSession::spawn(Vec::new(), 192 * 1024 * 1024).unwrap();
+        {
+            let _race = watchdog_test_hooks::inject_finished_idle_timeout_race();
+            let err = sess2
+                .exec(&SandboxConfig::new("1 / 0"), &mut host, &cancel)
+                .expect_err("division by zero returns ScriptError");
+            match err {
+                SandboxError::ScriptError { stats, .. } => {
+                    assert!(
+                        stats.session_reset,
+                        "ScriptError torn down by timeout race must report session_reset"
+                    );
+                }
+                other => panic!("expected ScriptError, got {other:?}"),
+            }
+            assert!(!sess2.is_alive());
+        }
+    }
+
+    #[test]
+    fn m5p3b_874_watchdog_spawn_failure_aborts_startup_and_exec_without_blocking() {
+        let _env = TestEnv::new("m5p3b-874-watchdog-spawn");
+        let mut host = NoopHost;
+        let cancel = SandboxCancel::new();
+
+        // 1. Startup watchdog spawn failure aborts immediately without blocking on Ready.
+        let t0 = Instant::now();
+        {
+            let _fail = watchdog_test_hooks::inject_spawn_failure();
+            let err = SandboxSession::spawn(Vec::new(), 192 * 1024 * 1024)
+                .err()
+                .expect("startup must fail when watchdog thread fails to spawn");
+            match err {
+                SandboxError::WorkerFailed { message, .. } => {
+                    assert!(
+                        message.contains("watchdog"),
+                        "unexpected startup error: {message}"
+                    );
+                }
+                other => panic!("expected WorkerFailed, got {other:?}"),
+            }
+        }
+        assert!(
+            t0.elapsed() < Duration::from_secs(5),
+            "startup watchdog failure must abort promptly, took {:?}",
+            t0.elapsed()
+        );
+
+        // 2. Exec watchdog spawn failure on a live warm session tears down the worker
+        //    without sending an infinite-loop script or blocking on IPC.
+        let mut sess = SandboxSession::spawn(Vec::new(), 192 * 1024 * 1024).unwrap();
+        assert!(sess.is_alive());
+        let t1 = Instant::now();
+        {
+            let _fail = watchdog_test_hooks::inject_spawn_failure();
+            let mut cfg = SandboxConfig::new("while True:\n    pass\n");
+            cfg.limits.max_feed_duration_ms = 60_000;
+            cfg.limits.wall_timeout_ms = 60_000;
+            let err = sess
+                .exec(&cfg, &mut host, &cancel)
+                .expect_err("exec must fail when watchdog thread fails to spawn");
+            match err {
+                SandboxError::WorkerFailed { message, stats, .. } => {
+                    assert!(
+                        message.contains("watchdog"),
+                        "unexpected exec error: {message}"
+                    );
+                    assert!(stats.session_reset);
+                }
+                other => panic!("expected WorkerFailed, got {other:?}"),
+            }
+        }
+        assert!(
+            t1.elapsed() < Duration::from_secs(5),
+            "exec watchdog failure must not wait for script timeout, took {:?}",
+            t1.elapsed()
+        );
+        assert!(
+            !sess.is_alive(),
+            "worker must be reaped after exec watchdog spawn failure"
+        );
+
+        // 3. Normal control path still spawns and executes cleanly.
+        let mut healthy = SandboxSession::spawn(Vec::new(), 192 * 1024 * 1024).unwrap();
+        let res = healthy
+            .exec(&SandboxConfig::new("2 + 3"), &mut host, &cancel)
+            .expect("normal exec after recovery must succeed");
+        assert_eq!(res.value, json!(5));
+        assert!(healthy.is_alive());
+    }
+}

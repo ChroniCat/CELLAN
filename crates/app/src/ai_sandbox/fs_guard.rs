@@ -1897,6 +1897,7 @@ pub struct CreateOnlyOutputDir {
     max_files: usize,
     total_bytes_written: usize,
     created: Vec<CreatedOutputFile>,
+    unverified_created: Vec<CreatedOutputFile>,
     // Consumed at the start of the next XLSX export, including failed attempts.
     pub(super) report_check: Option<SandboxCancel>,
 }
@@ -1965,6 +1966,7 @@ impl CreateOnlyOutputDir {
             max_files: spec.max_files.max(1),
             total_bytes_written: 0,
             created: Vec::new(),
+            unverified_created: Vec::new(),
             report_check: None,
         })
     }
@@ -1972,6 +1974,14 @@ impl CreateOnlyOutputDir {
     #[must_use]
     pub fn created_files(&self) -> &[CreatedOutputFile] {
         &self.created
+    }
+
+    /// Files that were written to disk before post-write final-path verification failed
+    /// (for example on virtual/DLP/WebDAV filesystems where `canonicalize` is unsupported).
+    /// Callers must surface these receipts and avoid blindly retrying the same destination.
+    #[must_use]
+    pub fn unverified_files(&self) -> &[CreatedOutputFile] {
+        &self.unverified_created
     }
 
     /// Clean host-side directory path suitable for UI links and Explorer reveal (non-verbatim).
@@ -2116,7 +2126,7 @@ impl CreateOnlyOutputDir {
     ) -> Result<CreatedOutputFile, GuardError> {
         let norm_rel = self.validate_new_path(rel_path)?;
         let vpath = format!("/output/{norm_rel}");
-        if self.created.len() >= self.max_files {
+        if self.created.len().saturating_add(self.unverified_created.len()) >= self.max_files {
             return Err(GuardError::new(
                 HostExcType::PermissionError,
                 format!(
@@ -2226,7 +2236,8 @@ impl CreateOnlyOutputDir {
                 ),
             ));
         }
-        let copied_bytes = self.publish_new(&target, &canonical_root, &vpath, |dst_file| {
+        let max_file_bytes = self.max_file_bytes;
+        self.publish_new(&target, &canonical_root, norm_rel, vpath, |dst_file| {
             let mut buf = [0u8; 64 * 1024];
             let mut copied = 0u64;
             loop {
@@ -2235,7 +2246,7 @@ impl CreateOnlyOutputDir {
                     break;
                 }
                 copied = copied.saturating_add(n as u64);
-                if copied > self.max_file_bytes as u64 {
+                if copied > max_file_bytes as u64 {
                     return Err(io::Error::other("output file grew past per-file limit"));
                 }
                 dst_file.write_all(&buf[..n])?;
@@ -2244,27 +2255,23 @@ impl CreateOnlyOutputDir {
             }
             dst_file.flush()?;
             Ok(usize::try_from(copied).unwrap_or(byte_len))
-        })?;
-
-        self.total_bytes_written = self.total_bytes_written.saturating_add(copied_bytes);
-        let record = CreatedOutputFile {
-            virtual_path: vpath,
-            relative_path: norm_rel,
-            bytes_written: copied_bytes,
-        };
-        self.created.push(record.clone());
-        Ok(record)
+        })
     }
 
     /// Create `target` only once its content is complete.
-    fn publish_new<T>(
-        &self,
+    ///
+    /// Distinguishes pre-write failures (nothing published on disk) from post-write
+    /// final-path verification failures (file already written on disk; recorded in
+    /// `self.unverified_created` so callers never lose its receipt or blindly retry).
+    fn publish_new(
+        &mut self,
         target: &Path,
         canonical_root: &Path,
-        vpath: &str,
-        write: impl FnOnce(&mut File) -> io::Result<T>,
-    ) -> Result<T, GuardError> {
-        let written = sheetcore::xlsx::write_new_file(target, write).map_err(|err| match err.kind() {
+        norm_rel: String,
+        vpath: String,
+        write: impl FnOnce(&mut File) -> io::Result<usize>,
+    ) -> Result<CreatedOutputFile, GuardError> {
+        let bytes_written = sheetcore::xlsx::write_new_file(target, write).map_err(|err| match err.kind() {
             ErrorKind::AlreadyExists => GuardError::new(
                 HostExcType::FileExistsError,
                 format!(
@@ -2283,20 +2290,42 @@ impl CreateOnlyOutputDir {
                 ),
             ),
         })?;
-        // The parent was checked before writing. Leave the file alone if it moved since then.
-        let canon_target = fs::canonicalize(target).map_err(|_| {
-            GuardError::new(
+        // The parent was checked before writing. If post-write canonicalization is unsupported
+        // or fails, leave the file alone AND record it as unverified rather than losing its receipt.
+        let verify_err = match canonicalize_created_target(target) {
+            Ok(canon_target) if path_is_within(&canon_target, canonical_root) => None,
+            Ok(_) => Some(GuardError::new(
                 HostExcType::PermissionError,
-                format!("cannot verify created output file: '{vpath}'"),
-            )
-        })?;
-        if !path_is_within(&canon_target, canonical_root) {
-            return Err(GuardError::new(
+                format!(
+                    "output file '{vpath}' was written to disk but escaped authorized directory during post-write verification; check the output folder before retrying"
+                ),
+            )),
+            Err(err) if is_unsupported_canonicalize_error(&err) => Some(GuardError::new(
                 HostExcType::PermissionError,
-                format!("created output file escaped authorized directory: '{vpath}'"),
-            ));
+                format!(
+                    "output file '{vpath}' was written to disk, but the filesystem does not support final-path verification; check the output folder before retrying"
+                ),
+            )),
+            Err(_) => Some(GuardError::new(
+                HostExcType::PermissionError,
+                format!(
+                    "output file '{vpath}' was written to disk, but final-path verification failed; check the output folder before retrying"
+                ),
+            )),
+        };
+
+        self.total_bytes_written = self.total_bytes_written.saturating_add(bytes_written);
+        let record = CreatedOutputFile {
+            virtual_path: vpath,
+            relative_path: norm_rel,
+            bytes_written,
+        };
+        if let Some(err) = verify_err {
+            self.unverified_created.push(record);
+            return Err(err);
         }
-        Ok(written)
+        self.created.push(record.clone());
+        Ok(record)
     }
 
     // Only read back a file created by this request, on its original handle.
@@ -2317,7 +2346,7 @@ impl CreateOnlyOutputDir {
         let norm_rel = self.validate_new_path(rel_path)?;
         let vpath = format!("/output/{norm_rel}");
 
-        if self.created.len() >= self.max_files {
+        if self.created.len().saturating_add(self.unverified_created.len()) >= self.max_files {
             return Err(GuardError::new(
                 HostExcType::PermissionError,
                 format!(
@@ -2414,7 +2443,7 @@ impl CreateOnlyOutputDir {
             ));
         }
 
-        self.publish_new(&target, &canonical_root, &vpath, |file| {
+        self.publish_new(&target, &canonical_root, norm_rel, vpath, |file| {
             file.write_all(bytes)?;
             file.flush()?;
             #[cfg(test)]
@@ -2433,18 +2462,17 @@ impl CreateOnlyOutputDir {
                     return Err(io::Error::other("report length mismatch"));
                 }
             }
-            Ok(())
-        })?;
-
-        self.total_bytes_written = next_total;
-        let record = CreatedOutputFile {
-            virtual_path: vpath,
-            relative_path: norm_rel,
-            bytes_written: bytes.len(),
-        };
-        self.created.push(record.clone());
-        Ok(record)
+            Ok(bytes.len())
+        })
     }
+}
+
+fn canonicalize_created_target(target: &Path) -> io::Result<PathBuf> {
+    #[cfg(test)]
+    if let Some(res) = post_write_verify_test_hook::canonicalize(target) {
+        return res;
+    }
+    fs::canonicalize(target)
 }
 
 fn normalize_host_dir(host_path: &Path, vpath: &str) -> Result<PathBuf, GuardError> {
@@ -3289,3 +3317,140 @@ mod export_visibility {
 
 #[cfg(test)]
 mod m5p2b_jobs;
+
+#[cfg(test)]
+pub(crate) mod post_write_verify_test_hook {
+    use super::*;
+    use std::cell::Cell;
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub(crate) enum Mode {
+        Normal,
+        Unsupported,
+        Escaped,
+    }
+
+    thread_local! {
+        static MODE: Cell<Mode> = const { Cell::new(Mode::Normal) };
+    }
+
+    pub(crate) struct HookGuard;
+
+    impl Drop for HookGuard {
+        fn drop(&mut self) {
+            MODE.with(|m| m.set(Mode::Normal));
+        }
+    }
+
+    pub(crate) fn set_mode(mode: Mode) -> HookGuard {
+        MODE.with(|m| m.set(mode));
+        HookGuard
+    }
+
+    pub(super) fn canonicalize(_target: &Path) -> Option<io::Result<PathBuf>> {
+        match MODE.with(Cell::get) {
+            Mode::Normal => None,
+            Mode::Unsupported => Some(Err(io::Error::new(
+                ErrorKind::Unsupported,
+                "injected unsupported final-path canonicalize",
+            ))),
+            Mode::Escaped => Some(Ok(PathBuf::from("Z:\\__m5p3b_escaped__\\file.csv"))),
+        }
+    }
+}
+
+#[cfg(test)]
+mod m5p3b_tests {
+    use super::*;
+    use crate::test_env::TestEnv;
+
+    #[test]
+    fn m5p3b_892_post_write_canonicalize_unsupported_records_unverified_receipt() {
+        let env = TestEnv::new("m5p3b-892-unverified");
+        let payload = b"col1,col2\n10,20\n";
+        let src_path = env.path("staged.csv");
+        fs::write(&src_path, payload).unwrap();
+
+        for mode in ["bytes", "stream", "verified"] {
+            let root = env.path(&format!("out-{mode}"));
+            fs::create_dir_all(&root).unwrap();
+            let mut spec = OutputDirSpec::new(root.clone());
+            spec.max_files = 3;
+            let mut dir = CreateOnlyOutputDir::new(spec).unwrap();
+
+            // 1. Normal path records in created_files() and leaves unverified_files() empty.
+            let ok = match mode {
+                "stream" => dir.write_new_file_from_path("ok.csv", &src_path),
+                "verified" => dir.write_verified_file("ok.csv", payload),
+                _ => dir.write_new_file("ok.csv", payload),
+            }
+            .expect("normal write must succeed");
+            assert_eq!(ok.virtual_path, "/output/ok.csv");
+            assert_eq!(dir.created_files().len(), 1);
+            assert!(dir.unverified_files().is_empty());
+
+            // 2. Pre-write failure (duplicate target) adds to neither created nor unverified.
+            let pre_err = match mode {
+                "stream" => dir.write_new_file_from_path("ok.csv", &src_path),
+                "verified" => dir.write_verified_file("ok.csv", payload),
+                _ => dir.write_new_file("ok.csv", payload),
+            }
+            .expect_err("duplicate must fail pre-write");
+            assert_eq!(pre_err.exc_type, HostExcType::FileExistsError);
+            assert_eq!(dir.created_files().len(), 1);
+            assert!(dir.unverified_files().is_empty());
+
+            // 3. Post-write Unsupported canonicalize: file landed on disk, error warns against
+            //    blind retry, and receipt is recorded in unverified_files() (plus quota accounted).
+            {
+                let _hook = post_write_verify_test_hook::set_mode(
+                    post_write_verify_test_hook::Mode::Unsupported,
+                );
+                let post_err = match mode {
+                    "stream" => dir.write_new_file_from_path("unverified.csv", &src_path),
+                    "verified" => dir.write_verified_file("unverified.csv", payload),
+                    _ => dir.write_new_file("unverified.csv", payload),
+                }
+                .expect_err("unsupported post-write canonicalize must return error");
+                assert_eq!(post_err.exc_type, HostExcType::PermissionError);
+                assert!(
+                    post_err.message.contains("written to disk")
+                        && post_err.message.contains("before retrying"),
+                    "{mode}: unexpected error message: {}",
+                    post_err.message
+                );
+            }
+            assert!(root.join("unverified.csv").is_file());
+            assert_eq!(fs::read(root.join("unverified.csv")).unwrap(), payload);
+            assert_eq!(dir.created_files().len(), 1);
+            assert_eq!(dir.unverified_files().len(), 1);
+            assert_eq!(dir.unverified_files()[0].virtual_path, "/output/unverified.csv");
+            assert_eq!(dir.unverified_files()[0].bytes_written, payload.len());
+            assert_eq!(dir.total_bytes_written(), payload.len() * 2);
+
+            // 4. Post-write confinement escape also records unverified receipt and warns.
+            {
+                let _hook = post_write_verify_test_hook::set_mode(
+                    post_write_verify_test_hook::Mode::Escaped,
+                );
+                let esc_err = match mode {
+                    "stream" => dir.write_new_file_from_path("escaped.csv", &src_path),
+                    "verified" => dir.write_verified_file("escaped.csv", payload),
+                    _ => dir.write_new_file("escaped.csv", payload),
+                }
+                .expect_err("escaped post-write path must return error");
+                assert_eq!(esc_err.exc_type, HostExcType::PermissionError);
+                assert!(esc_err.message.contains("written to disk"));
+            }
+            assert_eq!(dir.created_files().len(), 1);
+            assert_eq!(dir.unverified_files().len(), 2);
+            assert_eq!(dir.unverified_files()[1].virtual_path, "/output/escaped.csv");
+
+            // Quota (max_files = 3) counts created + unverified so a 4th file is blocked.
+            let cap_err = dir
+                .write_new_file("fourth.csv", b"x")
+                .expect_err("created + unverified must count toward max_files");
+            assert_eq!(cap_err.exc_type, HostExcType::PermissionError);
+        }
+    }
+}

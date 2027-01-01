@@ -155,6 +155,12 @@ pub const MAX_CLIPBOARD_HTML_EXPORT_BYTES: usize = 4 * 1024 * 1024;
 const CF_HTML_WRAPPER_ALLOWANCE: usize = 1024 * 1024;
 /// 从 CF_HTML `<head>` 中保留给 CSS 类解析的 `<style>` 字节上限
 const MAX_CF_HTML_HEAD_STYLE_BYTES: usize = 512 * 1024;
+/// 解析 `<style>` 样式表的总量上限，防止组合选择器（`.c0, .c1, ... { ... }`）放大内存占用。
+const MAX_CSS_RULE_BYTES: usize = 2 * 1024 * 1024;
+const MAX_CSS_CLASSES: usize = 16_384;
+const MAX_CSS_RULE_REFS: usize = 65_536;
+/// 单个单元格合并 class + inline 样式文本的字节上限，避免大量单元格重复拼接超大样式串。
+const MAX_CELL_STYLE_BYTES: usize = 64 * 1024;
 
 #[cfg(windows)]
 pub(crate) const CLIPBOARD_OPEN_ATTEMPTS: u32 = 8;
@@ -608,6 +614,7 @@ pub fn has_rich_table_format() -> bool {
 pub enum HtmlLimitKind {
     InputBytes { actual: usize, limit: usize },
     CellCount { limit: usize },
+    StyleBudget { actual: usize, limit: usize },
 }
 
 impl HtmlLimitKind {
@@ -621,6 +628,9 @@ impl HtmlLimitKind {
             Self::CellCount { limit } => format!(
                 "剪贴板 HTML 单元格数量超过上限（最多 {} 格），已中止粘贴以避免静默截断；请分批复制或改用「粘贴数值」(Ctrl+Shift+V)",
                 limit
+            ),
+            Self::StyleBudget { actual, limit } => format!(
+                "剪贴板 HTML 样式规则展开超过上限（{actual}，上限 {limit}），已中止粘贴以避免过度内存占用；请分批复制或改用「粘贴数值」(Ctrl+Shift+V)",
             ),
         }
     }
@@ -1044,7 +1054,96 @@ fn extract_selector_classes(part: &str, out: &mut Vec<String>) {
     }
 }
 
-fn parse_css_rules_into(css: &str, map: &mut HashMap<String, String>) {
+/// 共享规则对象的 CSS 类样式表：每条规则正文只保存一份，组合选择器里的多个类名按索引共享，
+/// 并在登记前统一校验规则字节、类总数与类-规则引用总数上限。
+#[derive(Default)]
+struct CssClassStyles {
+    rules: Vec<std::sync::Arc<str>>,
+    classes: HashMap<String, Vec<usize>>,
+    rule_bytes: usize,
+    rule_refs: usize,
+}
+
+impl CssClassStyles {
+    fn add_rule(&mut self, decls: &str, class_names: &[String]) -> Result<(), HtmlLimitKind> {
+        if decls.is_empty() || class_names.is_empty() {
+            return Ok(());
+        }
+        let mut seen_in_rule: std::collections::HashSet<&str> =
+            std::collections::HashSet::with_capacity(class_names.len());
+        let mut unique_names: Vec<&str> = Vec::with_capacity(class_names.len());
+        for name in class_names {
+            if seen_in_rule.insert(name.as_str()) {
+                unique_names.push(name.as_str());
+            }
+        }
+        if unique_names.is_empty() {
+            return Ok(());
+        }
+        let next_rule_bytes = self.rule_bytes.saturating_add(decls.len());
+        if next_rule_bytes > MAX_CSS_RULE_BYTES {
+            return Err(HtmlLimitKind::StyleBudget {
+                actual: next_rule_bytes,
+                limit: MAX_CSS_RULE_BYTES,
+            });
+        }
+        let added_classes = unique_names
+            .iter()
+            .filter(|&&name| !self.classes.contains_key(name))
+            .count();
+        let next_classes = self.classes.len().saturating_add(added_classes);
+        if next_classes > MAX_CSS_CLASSES {
+            return Err(HtmlLimitKind::StyleBudget {
+                actual: next_classes,
+                limit: MAX_CSS_CLASSES,
+            });
+        }
+        let next_refs = self.rule_refs.saturating_add(unique_names.len());
+        if next_refs > MAX_CSS_RULE_REFS {
+            return Err(HtmlLimitKind::StyleBudget {
+                actual: next_refs,
+                limit: MAX_CSS_RULE_REFS,
+            });
+        }
+        let rule_idx = self.rules.len();
+        self.rules.push(std::sync::Arc::from(decls));
+        self.rule_bytes = next_rule_bytes;
+        self.rule_refs = next_refs;
+        for name in unique_names {
+            self.classes
+                .entry(name.to_owned())
+                .or_default()
+                .push(rule_idx);
+        }
+        Ok(())
+    }
+
+    fn append_class_styles(&self, class_attr: &str, out: &mut String) {
+        for name in class_attr.split_whitespace() {
+            let Some(indices) = self.classes.get(&name.to_ascii_lowercase()) else {
+                continue;
+            };
+            for &idx in indices {
+                if let Some(decls) = self.rules.get(idx) {
+                    if out.len().saturating_add(decls.len()).saturating_add(1)
+                        > MAX_CELL_STYLE_BYTES
+                    {
+                        return;
+                    }
+                    out.push(';');
+                    out.push_str(decls);
+                }
+            }
+        }
+    }
+
+    #[cfg(test)]
+    fn stored_decl_bytes(&self) -> usize {
+        self.rule_bytes
+    }
+}
+
+fn parse_css_rules_into(css: &str, map: &mut CssClassStyles) -> Result<(), HtmlLimitKind> {
     let b = css.as_bytes();
     let mut i = 0usize;
     let mut selector = String::new();
@@ -1106,14 +1205,7 @@ fn parse_css_rules_into(css: &str, map: &mut HashMap<String, String>) {
                 for part in sel.split(',') {
                     extract_selector_classes(part, &mut classes);
                 }
-                for name in classes.drain(..) {
-                    map.entry(name)
-                        .and_modify(|existing| {
-                            existing.push(';');
-                            existing.push_str(decls);
-                        })
-                        .or_insert_with(|| decls.to_string());
-                }
+                map.add_rule(decls, &classes)?;
             }
             selector.clear();
             i = close + 1;
@@ -1134,10 +1226,11 @@ fn parse_css_rules_into(css: &str, map: &mut HashMap<String, String>) {
             selector.push_str(chunk);
         }
     }
+    Ok(())
 }
 
-/// 解析 `<style>...</style>` 中的顶层 `selector { declarations }` 规则并合并到类映射表。
-fn parse_style_classes_into(html: &str, map: &mut HashMap<String, String>) {
+/// 解析 `<style>...</style>` 中的顶层 `selector { declarations }` 规则并合并到共享类映射表。
+fn parse_style_classes_into(html: &str, map: &mut CssClassStyles) -> Result<(), HtmlLimitKind> {
     let bytes = html.as_bytes();
     let mut pos = 0usize;
     while pos < bytes.len() {
@@ -1164,17 +1257,18 @@ fn parse_style_classes_into(html: &str, map: &mut HashMap<String, String>) {
         };
         let body_end = body_start + rel_end;
         if let Some(css) = html.get(body_start..body_end) {
-            parse_css_rules_into(css, map);
+            parse_css_rules_into(css, map)?;
         }
         pos = find_html_tag_close(bytes, body_end + b"</style".len())
             .map_or(bytes.len(), |gt| gt + 1);
     }
+    Ok(())
 }
 
-fn parse_style_classes(html: &str) -> HashMap<String, String> {
-    let mut map = HashMap::new();
-    parse_style_classes_into(html, &mut map);
-    map
+fn parse_style_classes(html: &str) -> Result<CssClassStyles, HtmlLimitKind> {
+    let mut map = CssClassStyles::default();
+    parse_style_classes_into(html, &mut map)?;
+    Ok(map)
 }
 
 /// CSS 声明里的原始值：`mso-number-format:"yyyy\\-mm\\-dd"` → `yyyy-mm-dd`
@@ -1315,11 +1409,11 @@ fn parse_html_checked_with_head_styles(
     }
     let mut block = OfficeBlock::default();
     let mut classes = if head_styles.is_empty() {
-        HashMap::new()
+        CssClassStyles::default()
     } else {
-        parse_style_classes(head_styles)
+        parse_style_classes(head_styles)?
     };
-    parse_style_classes_into(html, &mut classes);
+    parse_style_classes_into(html, &mut classes)?;
     let mut row: Vec<OfficeCell> = Vec::new();
     let mut total_cells = 0usize;
     // 以已有 TD 行数定位连续的空 TR。整行被 rowspan 占满时，TR 仍然推进一行。
@@ -1463,7 +1557,7 @@ fn parse_css_color_token(v: &str) -> Option<[u8; 3]> {
     }
 }
 
-fn parse_cell(attrs: &str, inner: &str, classes: &HashMap<String, String>) -> OfficeCell {
+fn parse_cell(attrs: &str, inner: &str, classes: &CssClassStyles) -> OfficeCell {
     let mut cell = OfficeCell { colspan: 1, rowspan: 1, ..Default::default() };
     if let Some(v) = attr_value(attrs, b"colspan").and_then(|s| s.parse::<u32>().ok()) {
         cell.colspan = v.max(1);
@@ -1474,12 +1568,7 @@ fn parse_cell(attrs: &str, inner: &str, classes: &HashMap<String, String>) -> Of
     let inline = attr_value(attrs, b"style").unwrap_or_default();
     let mut style = String::new();
     if let Some(class) = attr_value(attrs, b"class") {
-        for name in class.split_whitespace() {
-            if let Some(css) = classes.get(&name.to_ascii_lowercase()) {
-                style.push(';');
-                style.push_str(css);
-            }
-        }
+        classes.append_class_styles(&class, &mut style);
     }
     style.push(';');
     style.push_str(&inline);
@@ -3255,5 +3344,68 @@ mod audit_regression_tests {
             t1.elapsed()
         );
         assert!(filt_xml.len() < 4_096);
+    }
+}
+
+#[cfg(test)]
+mod m5p3b_tests {
+    use super::*;
+
+    #[test]
+    fn m5p3b_494_grouped_css_selectors_share_rules_without_amplification() {
+        let _env = crate::test_env::TestEnv::new("m5p3b-494-css-shared");
+        let decl = "font-weight:700;color:#FF0000;background-color:#FFFF00;text-align:right;vertical-align:middle;white-space:normal;";
+        let selectors = (0..64)
+            .map(|i| format!(".c{i}"))
+            .collect::<Vec<_>>()
+            .join(",");
+        let override_decl = "color:#008000;";
+        let html = format!(
+            "<html><head><style>{selectors}{{{decl}}}.c1{{{override_decl}}}</style></head><body><table><tr><td class=\"c0\">A</td><td class=\"c1\">B</td><td class=\"c0 c1\" style=\"color:#0000FF\">C</td></tr></table></body></html>"
+        );
+
+        let block = parse_html_checked(&html).expect("valid grouped CSS table must parse");
+        assert_eq!(block.rows.len(), 1);
+        assert_eq!(block.rows[0].len(), 3);
+        assert!(block.rows[0][0].bold);
+        assert_eq!(block.rows[0][0].color, Some([255, 0, 0]));
+        assert_eq!(block.rows[0][0].fill, Some([255, 255, 0]));
+        assert!(block.rows[0][1].bold);
+        assert_eq!(block.rows[0][1].color, Some([0, 128, 0]), "later class override must win");
+        assert_eq!(block.rows[0][1].fill, Some([255, 255, 0]));
+        assert!(block.rows[0][2].bold);
+        assert_eq!(block.rows[0][2].color, Some([0, 0, 255]), "inline style must override class");
+
+        let classes = parse_style_classes(&html).expect("valid grouped CSS must fit budget");
+        let stored_decl_bytes = classes.stored_decl_bytes();
+        assert!(
+            stored_decl_bytes <= (decl.len() + override_decl.len()) * 2,
+            "grouped selector must share rule declarations instead of duplicating per class: stored={stored_decl_bytes}, rule_total={}",
+            decl.len() + override_decl.len()
+        );
+    }
+
+    #[test]
+    fn m5p3b_494_css_style_budget_rejects_excessive_selector_expansion() {
+        let _env = crate::test_env::TestEnv::new("m5p3b-494-css-budget");
+        let selectors = (0..400)
+            .map(|i| format!(".k{i}"))
+            .collect::<Vec<_>>()
+            .join(",");
+        let rule = format!("{selectors}{{font-weight:700;color:#FF0000;background:#FFFF00;}}\n");
+        let mut html = String::with_capacity(rule.len() * 200 + 128);
+        html.push_str("<html><head><style>");
+        for _ in 0..200 {
+            html.push_str(&rule);
+        }
+        html.push_str("</style></head><body><table><tr><td class=\"k0\">1</td></tr></table></body></html>");
+        assert!(html.len() < MAX_HTML_INPUT_BYTES, "test input must sit below raw HTML byte cap");
+
+        let res = parse_html_checked(&html);
+        assert!(
+            res.is_err(),
+            "excessive CSS selector expansion ({} raw bytes, 80,000 class-rule bindings) must be rejected by CSS budget",
+            html.len()
+        );
     }
 }

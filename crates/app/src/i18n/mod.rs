@@ -220,10 +220,12 @@ fn en_text_map() -> &'static HashMap<&'static str, &'static str> {
 fn ribbon_id_label_map() -> &'static HashMap<&'static str, &'static str> {
     static MAP: OnceLock<HashMap<&'static str, &'static str>> = OnceLock::new();
     MAP.get_or_init(|| {
-        let mut m = HashMap::with_capacity(ribbon_dict::RIBBON_ID_LABEL_EN.len());
+        let mut m = HashMap::with_capacity(ribbon_dict::RIBBON_ID_LABEL_EN.len() + 1);
         for &(k, v) in ribbon_dict::RIBBON_ID_LABEL_EN {
             m.insert(k, v);
         }
+        // Cell style "输入" ("Input") must not inherit status bar "输入" ("Enter") from UI_TEXT_EN.
+        m.insert("StyleInput", "Input");
         m
     })
 }

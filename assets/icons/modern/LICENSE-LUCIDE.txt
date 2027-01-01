@@ -1,11 +1,11 @@
 CELLAN Modern Icon Set Attribution
 ===================================
 
-1. Lucide Icons v1.82.0 (90 icons)
+1. Lucide Icons v1.82.0 (91 icons)
    Source: https://lucide.dev / npm package `lucide-static@1.82.0`
    License: ISC License (with Feather-derived icons under MIT License), reproduced verbatim below.
 
-2. Custom CELLAN Spreadsheet Icons (75 icons)
+2. Custom CELLAN Spreadsheet Icons (76 icons)
    Authored in matching 24x24 optical stroke style for CELLAN (MIT License).
    CJK glyphs in ZhS / ZhT are derived from Noto Sans SC Bold (SIL Open Font License 1.1).
 

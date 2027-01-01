@@ -5590,14 +5590,45 @@ struct CursorSendState {
 
 const CURSOR_WORKER_IDLE_TTL: Duration = Duration::from_secs(10);
 
+#[cfg(test)]
+type CursorWorkerSpawner = Arc<
+    dyn Fn(
+            &str,
+            Box<dyn FnOnce() + Send + 'static>,
+        ) -> std::io::Result<std::thread::JoinHandle<()>>
+        + Send
+        + Sync,
+>;
+
 #[derive(Clone, Default)]
 struct CursorSendThrottle {
     inner: Arc<(Mutex<CursorSendState>, std::sync::Condvar)>,
     #[cfg(test)]
     spawns: Arc<std::sync::atomic::AtomicUsize>,
+    #[cfg(test)]
+    spawner: Option<CursorWorkerSpawner>,
 }
 
 impl CursorSendThrottle {
+    #[cfg(test)]
+    fn with_spawner_for_test(spawner: CursorWorkerSpawner) -> Self {
+        Self {
+            spawner: Some(spawner),
+            ..Self::default()
+        }
+    }
+
+    fn spawn_worker<F>(&self, name: &str, f: F) -> std::io::Result<std::thread::JoinHandle<()>>
+    where
+        F: FnOnce() + Send + 'static,
+    {
+        #[cfg(test)]
+        if let Some(spawner) = &self.spawner {
+            return spawner(name, Box::new(f));
+        }
+        spawn_named_collecting_thread(name, f)
+    }
+
     fn send_throttled(&self, cur: Cursor, cmd: &Sender<Cmd>, alive: &Arc<AtomicBool>) {
         let cmd = cmd.clone();
         self.send_throttled_with(cur, alive, move |latest| {
@@ -5632,15 +5663,18 @@ impl CursorSendThrottle {
             return;
         }
         g.worker_armed = true;
+        drop(g);
         #[cfg(test)]
         self.spawns.fetch_add(1, Ordering::Relaxed);
         let runner = self.inner.clone();
-        let alive = alive.clone();
-        let _ = spawn_named_collecting_thread("cellan-cursor-throttle", move || {
+        let alive_for_worker = alive.clone();
+        let emit_shared = Arc::new(Mutex::new(emit));
+        let emit_for_worker = Arc::clone(&emit_shared);
+        let spawn_res = self.spawn_worker("cellan-cursor-throttle", move || {
             let (lock, cvar) = &*runner;
             let mut g = lock.lock().unwrap_or_else(|e| e.into_inner());
             loop {
-                if g.stopped || !alive.load(Ordering::Acquire) {
+                if g.stopped || !alive_for_worker.load(Ordering::Acquire) {
                     g.pending = None;
                     g.worker_armed = false;
                     return;
@@ -5650,7 +5684,7 @@ impl CursorSendThrottle {
                         .wait_timeout(g, CURSOR_WORKER_IDLE_TTL)
                         .unwrap_or_else(|e| e.into_inner());
                     g = g2;
-                    if g.stopped || !alive.load(Ordering::Acquire) {
+                    if g.stopped || !alive_for_worker.load(Ordering::Acquire) {
                         g.pending = None;
                         g.worker_armed = false;
                         return;
@@ -5680,7 +5714,8 @@ impl CursorSendThrottle {
                 };
                 g.last_sent = Some(std::time::Instant::now());
                 drop(g);
-                if !emit(latest) {
+                let ok = (emit_for_worker.lock().unwrap_or_else(|e| e.into_inner()))(latest);
+                if !ok {
                     let mut g_err = lock.lock().unwrap_or_else(|e| e.into_inner());
                     g_err.pending = None;
                     g_err.worker_armed = false;
@@ -5689,6 +5724,27 @@ impl CursorSendThrottle {
                 g = lock.lock().unwrap_or_else(|e| e.into_inner());
             }
         });
+        if spawn_res.is_err() {
+            // 尾发线程创建失败时清除 `worker_armed` 并兜底发送最新光标，
+            // 避免 `worker_armed` 与 `pending` 卡死导致本次会话后续所有光标被丢弃。
+            let fallback = {
+                let mut g = lock.lock().unwrap_or_else(|e| e.into_inner());
+                g.worker_armed = false;
+                if g.stopped || !alive.load(Ordering::Acquire) {
+                    g.pending = None;
+                    None
+                } else {
+                    let latest = g.pending.take();
+                    if latest.is_some() {
+                        g.last_sent = Some(std::time::Instant::now());
+                    }
+                    latest
+                }
+            };
+            if let Some(latest) = fallback {
+                let _ = (emit_shared.lock().unwrap_or_else(|e| e.into_inner()))(latest);
+            }
+        }
     }
 
     fn rename_pending(&self, canonical: &str) {
@@ -10081,7 +10137,7 @@ impl Net {
     }
 
     pub fn is_live(&self) -> bool {
-        self.hosting || self.connected.load(Ordering::SeqCst)
+        self.alive.load(Ordering::SeqCst) && (self.hosting || self.connected.load(Ordering::SeqCst))
     }
 
     /// 供 `CollabOutbox` 绑定分片的会话级唯一标识：宿主绑定 `(handle_id, session_id)`，
@@ -10694,6 +10750,11 @@ impl Net {
     ) {
         *self.seed_styles.lock().unwrap_or_else(|e| e.into_inner()) = Some(base_styles.clone());
         self.fast_snapshot_handoff.store(true, Ordering::Release);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn is_fast_snapshot_handoff_enabled(&self) -> bool {
+        self.fast_snapshot_handoff.load(Ordering::Acquire)
     }
 
     #[cfg(test)]
@@ -14000,6 +14061,7 @@ impl Net {
         if !self.alive.swap(false, Ordering::SeqCst) {
             return;
         }
+        self.connected.store(false, Ordering::SeqCst);
         signal_stop(&self.stop_signal);
         if let Ok(mut guard) = self.wake_ctx.lock() {
             guard.ctx = None;
@@ -18914,6 +18976,17 @@ fn host_initialized(
     Ok(net)
 }
 
+/// 首次加入及重连时的快照交接模式（必须在启动网络接收线程之前传入，杜绝与 `Msg::Welcome` 竞态）。
+#[derive(Clone, Default)]
+pub enum SnapshotHandoff {
+    /// 流式逐块发送快照事件（`NetEvent::Ops` + `NetEvent::SnapshotDone`）。
+    #[default]
+    Stream,
+    /// 在网络线程预处理组装列式工作簿快照并随 `NetEvent::PreparedSnapshotDone` 原子移交；
+    /// 可传入既有工作簿样式表作为种子以保留 OOXML 扩展样式。
+    Prepared(Option<sheetcore::style::StyleTable>),
+}
+
 /// 加入宿主：断开后自动重连（指数退避，最长 10 秒）
 pub fn join(
     site: u32,
@@ -18922,7 +18995,41 @@ pub fn join(
     addr: &str,
     password: String,
 ) -> std::io::Result<Net> {
-    join_session(site, name, doc, addr, password, false, String::new(), None, None)
+    join_session(
+        site,
+        name,
+        doc,
+        addr,
+        password,
+        false,
+        String::new(),
+        None,
+        None,
+        SnapshotHandoff::Stream,
+    )
+}
+
+#[allow(dead_code)]
+pub fn join_with_handoff(
+    site: u32,
+    name: String,
+    doc: String,
+    addr: &str,
+    password: String,
+    handoff: SnapshotHandoff,
+) -> std::io::Result<Net> {
+    join_session(
+        site,
+        name,
+        doc,
+        addr,
+        password,
+        false,
+        String::new(),
+        None,
+        None,
+        handoff,
+    )
 }
 
 pub fn join_with_base(
@@ -18933,7 +19040,41 @@ pub fn join_with_base(
     password: String,
     base_hash: String,
 ) -> std::io::Result<Net> {
-    join_session(site, name, doc, addr, password, false, base_hash, None, None)
+    join_session(
+        site,
+        name,
+        doc,
+        addr,
+        password,
+        false,
+        base_hash,
+        None,
+        None,
+        SnapshotHandoff::Stream,
+    )
+}
+
+pub fn join_with_base_and_handoff(
+    site: u32,
+    name: String,
+    doc: String,
+    addr: &str,
+    password: String,
+    base_hash: String,
+    handoff: SnapshotHandoff,
+) -> std::io::Result<Net> {
+    join_session(
+        site,
+        name,
+        doc,
+        addr,
+        password,
+        false,
+        base_hash,
+        None,
+        None,
+        handoff,
+    )
 }
 
 /// Discovery cards can outlive their room, and the port may have been reused.
@@ -18944,7 +19085,18 @@ pub fn join_discovered(
     addr: &str,
     password: String,
 ) -> std::io::Result<Net> {
-    join_session(site, name, doc, addr, password, true, String::new(), None, None)
+    join_session(
+        site,
+        name,
+        doc,
+        addr,
+        password,
+        true,
+        String::new(),
+        None,
+        None,
+        SnapshotHandoff::Stream,
+    )
 }
 
 pub fn join_discovered_with_base(
@@ -18955,12 +19107,24 @@ pub fn join_discovered_with_base(
     password: String,
     base_hash: String,
 ) -> std::io::Result<Net> {
-    join_session(site, name, doc, addr, password, true, base_hash, None, None)
+    join_session(
+        site,
+        name,
+        doc,
+        addr,
+        password,
+        true,
+        base_hash,
+        None,
+        None,
+        SnapshotHandoff::Stream,
+    )
 }
 
 /// 校验文档名与宿主会话号（首次握手及断线重连）：
 /// 防止旧占用卡或断线重连时端口被另一份文档复用而覆盖当前工作簿；
 /// 正常房主接任时可通过同一共享文件旁的新鲜占用卡确认新宿主会话号。
+#[allow(clippy::too_many_arguments)]
 pub fn join_discovered_with_session(
     site: u32,
     name: String,
@@ -18981,55 +19145,38 @@ pub fn join_discovered_with_session(
         base_hash,
         expected_session,
         lock_path,
+        SnapshotHandoff::Stream,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn join_discovered_with_session_and_handoff(
+    site: u32,
+    name: String,
+    doc: String,
+    addr: &str,
+    password: String,
+    base_hash: String,
+    expected_session: Option<String>,
+    lock_path: Option<std::path::PathBuf>,
+    handoff: SnapshotHandoff,
+) -> std::io::Result<Net> {
+    join_session(
+        site,
+        name,
+        doc,
+        addr,
+        password,
+        true,
+        base_hash,
+        expected_session,
+        lock_path,
+        handoff,
     )
 }
 
 fn parse_join_targets(raw: &str) -> std::io::Result<(String, u16, Vec<String>)> {
-    let mut targets = Vec::new();
-    let mut first_port = DEFAULT_PORT;
-    for part in raw.split(',').map(|s| s.trim()).filter(|s| !s.is_empty()) {
-        let normalized = if let Ok(sa) = part.parse::<std::net::SocketAddr>() {
-            if targets.is_empty() {
-                first_port = sa.port();
-            }
-            sa.to_string()
-        } else if let Some((host, p)) = part.rsplit_once(':') {
-            let host = host.trim();
-            let port: u16 = p.trim().parse().map_err(|_| {
-                std::io::Error::new(
-                    std::io::ErrorKind::InvalidInput,
-                    format!("地址端口格式不对：{part}"),
-                )
-            })?;
-            if host.is_empty() || port == 0 {
-                return Err(std::io::Error::new(
-                    std::io::ErrorKind::InvalidInput,
-                    format!("地址格式不对：{part}"),
-                ));
-            }
-            if targets.is_empty() {
-                first_port = port;
-            }
-            format!("{host}:{port}")
-        } else {
-            // 用户只输入了 IP 或机器名而未带端口时，自动补上默认协作端口 7878
-            if targets.is_empty() {
-                first_port = DEFAULT_PORT;
-            }
-            format!("{part}:{DEFAULT_PORT}")
-        };
-        if !targets.contains(&normalized) {
-            targets.push(normalized);
-        }
-    }
-    if targets.is_empty() {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::InvalidInput,
-            "请填写协作地址",
-        ));
-    }
-    let display_addr = targets[0].clone();
-    Ok((display_addr, first_port, targets))
+    crate::session_lock::normalize_join_targets(raw, DEFAULT_PORT, false)
 }
 
 fn connect_any_target(targets: &[String], timeout: Duration) -> std::io::Result<TcpStream> {
@@ -19458,6 +19605,7 @@ fn confirm_guest_style(pending: &PendingGuestFlush, acked: &AtomicU64, styles: &
     finish_guest_flush(pending, acked, styles);
 }
 
+#[allow(clippy::too_many_arguments)]
 fn join_session(
     site: u32,
     name: String,
@@ -19468,6 +19616,7 @@ fn join_session(
     initial_base_hash: String,
     expected_session: Option<String>,
     lock_path: Option<std::path::PathBuf>,
+    handoff: SnapshotHandoff,
 ) -> std::io::Result<Net> {
     join_session_with_preauth_timeout(
         site,
@@ -19480,6 +19629,7 @@ fn join_session(
         expected_session,
         lock_path,
         PREAUTH_TIMEOUT,
+        handoff,
         #[cfg(test)]
         sheetcore::sync::STYLE_WIRE_VERSION,
     )
@@ -19490,7 +19640,18 @@ pub(crate) fn join_style_v1_for_test(
     site: u32, name: String, doc: String, addr: &str, password: String,
 ) -> std::io::Result<Net> {
     join_session_with_preauth_timeout(
-        site, name, doc, addr, password, false, String::new(), None, None, PREAUTH_TIMEOUT, 1,
+        site,
+        name,
+        doc,
+        addr,
+        password,
+        false,
+        String::new(),
+        None,
+        None,
+        PREAUTH_TIMEOUT,
+        SnapshotHandoff::Stream,
+        1,
     )
 }
 
@@ -19506,6 +19667,7 @@ fn join_session_with_preauth_timeout(
     expected_session: Option<String>,
     lock_path: Option<std::path::PathBuf>,
     preauth_timeout: Duration,
+    handoff: SnapshotHandoff,
     #[cfg(test)] style_wire_offer: u16,
 ) -> std::io::Result<Net> {
     #[cfg(not(test))]
@@ -19609,9 +19771,14 @@ fn join_session_with_preauth_timeout(
     ));
     let guest_low_prio_for_writer = guest_low_prio_update.clone();
     let guest_low_prio_for_reader = guest_low_prio_update.clone();
-    let fast_snapshot_handoff = Arc::new(AtomicBool::new(false));
+    let (initial_fast_handoff, initial_seed_styles) = match handoff {
+        SnapshotHandoff::Stream => (false, None),
+        SnapshotHandoff::Prepared(styles) => (true, styles),
+    };
+    let fast_snapshot_handoff = Arc::new(AtomicBool::new(initial_fast_handoff));
     let fast_handoff_for_reader = fast_snapshot_handoff.clone();
-    let seed_styles: Arc<Mutex<Option<sheetcore::style::StyleTable>>> = Arc::new(Mutex::new(None));
+    let seed_styles: Arc<Mutex<Option<sheetcore::style::StyleTable>>> =
+        Arc::new(Mutex::new(initial_seed_styles));
     let seed_styles_for_reader = seed_styles.clone();
     let cmd_tx_for_stream = cmd_tx.clone();
 
@@ -20636,6 +20803,9 @@ fn join_session_with_preauth_timeout(
                             conn_welcome_srev = structure_revision;
                             if !delta_sync {
                                 resume_state = None;
+                            } else {
+                                shift_seq = shift_seq.max(watermark);
+                                room_tx_seq = room_tx_seq.max(watermark);
                             }
                             if let Some(se) = pending_sender.take() {
                                 *send_sess.lock().unwrap_or_else(|e| e.into_inner()) = Some(GuestSend {
@@ -20849,6 +21019,7 @@ fn join_session_with_preauth_timeout(
                             }
                             shift_parts += 1;
                             shift_seq = seq;
+                            room_tx_seq = room_tx_seq.max(seq);
                             if last {
                                 let Ok(overlay)=serde_json::from_slice::<CellShiftOverlay>(&shift_overlay) else {break};
                                 if overlay.format_version() > sheetcore::cell_shift_patch::CURRENT_OVERLAY_FORMAT_VERSION {
@@ -20905,7 +21076,7 @@ fn join_session_with_preauth_timeout(
                         Msg::RoomTxRejected { id, phase, reason } if room_tx_cap_reader.load(Ordering::Acquire) => {
                             reject_pending_room_tx(&evt_tx, &room_tx_pending_reader, id, phase, reason);
                         }
-                        Msg::RoomTxCommitted { site, id, phase, first_ts, seq, patch } => {
+                        Msg::RoomTxCommitted { site: author, id, phase, first_ts, seq, patch } => {
                             if patch.needs_conditional_axis_styles()
                                 && style_wire_cap_reader.load(Ordering::Acquire) < sheetcore::sync::CONDITIONAL_AXIS_STYLES_VERSION
                             { break; }
@@ -20933,7 +21104,21 @@ fn join_session_with_preauth_timeout(
                                 {
                                     shift_seq = shift_seq.max(seq);
                                 }
-                                let _ = evt_tx.send(NetEvent::RoomTxCommitted { acked_op_ts: acked_op_ts_for_reader.load(Ordering::Acquire), site, id, phase, seq, first_ts, patch, snapshot: false });
+                                let _ = evt_tx.send(NetEvent::RoomTxCommitted { acked_op_ts: acked_op_ts_for_reader.load(Ordering::Acquire), site: author, id, phase, seq, first_ts, patch, snapshot: false });
+                            } else if author == site {
+                                // Duplicate ack for an already-applied RoomTx: clear local pending_structure
+                                // without re-applying the patch or duplicating undo history.
+                                let shift = lock_unpoison(&shift_pending_reader);
+                                let mut pending = lock_unpoison(&room_tx_pending_reader);
+                                if pending
+                                    .as_ref()
+                                    .is_some_and(|(tid, p, _)| *tid == id && *p == phase)
+                                {
+                                    pending.take();
+                                    if shift.is_none() {
+                                        pending_structure_for_reader.store(false, Ordering::Release);
+                                    }
+                                }
                             }
                         }
                         Msg::RoomTxReceipt { site: author, id, phase, first_ts, seq, patch } => {
@@ -20949,6 +21134,7 @@ fn join_session_with_preauth_timeout(
                             if peer_layout_gen < sheetcore::sync::PROTOCOL_GEN_EXTENDED_LAYOUT && patch.needs_extended_layout() { break; }
                             if !filter_time && patch.needs_filter_time() { break; }
                             if !in_initial_snapshot || author != site { break; }
+                            room_tx_seq = room_tx_seq.max(seq);
                             let pending = lock_unpoison(&room_tx_pending_reader);
                             if pending.as_ref().is_some_and(|(tid, p, _)| *tid == id && *p == phase) {
                                 shift_receipt = true;
@@ -23315,26 +23501,84 @@ mod integrity_tests {
         .unwrap();
         let _ = client_new.cmd.send(Cmd::Broadcast(forged_wire));
 
-        // 合法签名的新版成员（site=2）宣告更新 → 宿主（site=1）与另一旧版客户端（site=3）均收到通告
+        // 合法签名的新版成员（site=2）宣告更新 → 宿主（site=1）与另一旧版客户端（site=3）均收到通告，
+        // 且必须逐条核验所有收到的 PeerUpdateOffer，严禁静默丢弃伪造的 99.9 通告！
         client_new.set_update_bundle_for_test(seed_exe.clone(), manifest.clone());
         client_new.announce_local_signed_update();
 
-        let host_offer = wait_event(&host, 5000, |e| {
-            matches!(e, NetEvent::PeerUpdateOffer { peer_site: 2, manifest: m, .. } if m.version == "99.2")
-        });
-        assert!(host_offer.is_some(), "宿主应收到合法签名的 99.2 更新通告");
-
-        let peer_offer = wait_event(&client_old, 5000, |e| {
-            matches!(e, NetEvent::PeerUpdateOffer { peer_site: 2, manifest: m, .. } if m.version == "99.2")
-        });
-        assert!(peer_offer.is_some(), "同房间的旧版客户端也应经宿主转发收到 99.2 更新通告");
+        let collect_valid_offer_without_spurious = |peer: &Net, label: &str| {
+            let mut offers = Vec::new();
+            let deadline = std::time::Instant::now() + Duration::from_secs(5);
+            while std::time::Instant::now() < deadline {
+                let rem = deadline.saturating_duration_since(std::time::Instant::now());
+                match peer.events.recv_timeout(rem.min(Duration::from_millis(50))) {
+                    Ok(NetEvent::PeerUpdateOffer { peer_site, manifest, .. }) => {
+                        let ver = manifest.version.clone();
+                        offers.push((peer_site, ver.clone()));
+                        assert_eq!(
+                            (peer_site, ver.as_str()),
+                            (2, "99.2"),
+                            "{label}: 收到未预期的更新通告（伪造 99.9 不得发出）: site={peer_site} version={ver}"
+                        );
+                        break;
+                    }
+                    Ok(_) => {}
+                    Err(std::sync::mpsc::RecvTimeoutError::Timeout) => continue,
+                    Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                        panic!("{label}: 事件通道在收到合法 99.2 通告前意外断开");
+                    }
+                }
+            }
+            for ev in peer.events.try_iter() {
+                if let NetEvent::PeerUpdateOffer { peer_site, manifest, .. } = ev {
+                    panic!(
+                        "{label}: 收到多余的更新通告: site={peer_site} version={}",
+                        manifest.version
+                    );
+                }
+            }
+            assert_eq!(
+                offers,
+                vec![(2, "99.2".to_string())],
+                "{label}: 应且仅应收到一次合法签名的 99.2 更新通告"
+            );
+        };
+        collect_valid_offer_without_spurious(&host, "host");
+        collect_valid_offer_without_spurious(&client_old, "client_old");
 
         // 客户端 3 经宿主路由从客户端 2 拉取完整签名包并完成双重校验
         let expected_attempt = client_old.request_peer_update(2, &manifest).unwrap();
-        let ready = wait_event(&client_old, 8000, |e| {
-            matches!(e, NetEvent::PeerUpdateReady { .. } | NetEvent::PeerUpdateFailed(..))
-        })
-        .expect("应在时限内收到更新完成事件");
+        let ready = {
+            let deadline = std::time::Instant::now() + Duration::from_secs(8);
+            let mut found = None;
+            while std::time::Instant::now() < deadline {
+                let rem = deadline.saturating_duration_since(std::time::Instant::now());
+                match client_old.events.recv_timeout(rem.min(Duration::from_millis(50))) {
+                    Ok(NetEvent::PeerUpdateOffer { peer_site, manifest, .. }) => {
+                        panic!(
+                            "client_old: 下载期间收到未预期的 PeerUpdateOffer: site={peer_site} version={}",
+                            manifest.version
+                        );
+                    }
+                    Ok(ev @ (NetEvent::PeerUpdateReady { .. } | NetEvent::PeerUpdateFailed(..))) => {
+                        found = Some(ev);
+                        break;
+                    }
+                    Ok(_) => {}
+                    Err(std::sync::mpsc::RecvTimeoutError::Timeout) => continue,
+                    Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+                }
+            }
+            found.expect("应在时限内收到更新完成事件")
+        };
+        for ev in host.events.try_iter() {
+            if let NetEvent::PeerUpdateOffer { peer_site, manifest, .. } = ev {
+                panic!(
+                    "host: 后续事件中出现未预期的 PeerUpdateOffer: site={peer_site} version={}",
+                    manifest.version
+                );
+            }
+        }
         match ready {
             NetEvent::PeerUpdateReady {
                 attempt,
@@ -24370,7 +24614,7 @@ mod integrity_tests {
 
         let mut saw_delta_welcome = false;
         let mut saw_struct_insert = false;
-        let mut received_ops = 0usize;
+        let mut received_cells: Vec<(usize, u32, u32, ValueWire, u64)> = Vec::new();
         let deadline = std::time::Instant::now() + Duration::from_secs(6);
         loop {
             let ev = late_v1
@@ -24384,7 +24628,11 @@ mod integrity_tests {
                     op: sheetcore::structural::Structural::InsertRows { at: 0, n: 2 },
                     ..
                 } => saw_struct_insert = true,
-                NetEvent::Ops(ops) => received_ops += ops.len(),
+                NetEvent::Ops(ops) => {
+                    for o in ops {
+                        received_cells.push((o.sheet, o.row, o.col, o.value, o.ts));
+                    }
+                }
                 NetEvent::SnapshotDone => break,
                 _ => {}
             }
@@ -24392,8 +24640,21 @@ mod integrity_tests {
         assert!(saw_delta_welcome, "历史保存检查点 hash-v1 应命中增量入房");
         assert!(saw_struct_insert, "增量入房应自动补发检查点之后的插行结构变更");
         assert!(
-            received_ops <= 5,
-            "增量入房仅应收到少量变更格而非 1200 格全量基准，实际收到 {received_ops} 格"
+            received_cells.len() <= 5,
+            "增量入房仅应收到少量变更格而非 1200 格全量基准，实际收到 {} 格: {received_cells:?}",
+            received_cells.len()
+        );
+        assert!(
+            received_cells
+                .iter()
+                .any(|c| *c == (0, 0, 1, ValueWire::Number(222.0), 3)),
+            "增量入房必须精确补发 (0, 1)=222.0 (ts=3)，实际收到: {received_cells:?}"
+        );
+        assert!(
+            received_cells
+                .iter()
+                .any(|c| *c == (0, 1, 1, ValueWire::Number(333.0), 4)),
+            "增量入房必须精确补发 (1, 1)=333.0 (ts=4)，实际收到: {received_cells:?}"
         );
 
         // 验证在线断线重连期间发生结构插行（resume_struct_rev < struct_rev）仍走增量重连而非回退全量快照
@@ -24412,7 +24673,7 @@ mod integrity_tests {
 
         let mut reconnected_delta = false;
         let mut reconnected_insert_col = false;
-        let mut reconnected_ops = 0usize;
+        let mut reconnected_cells: Vec<(usize, u32, u32, ValueWire, u64)> = Vec::new();
         let reconn_deadline = std::time::Instant::now() + Duration::from_secs(8);
         loop {
             let ev = late_v1
@@ -24426,14 +24687,28 @@ mod integrity_tests {
                     op: sheetcore::structural::Structural::InsertCols { at: 0, n: 1 },
                     ..
                 } => reconnected_insert_col = true,
-                NetEvent::Ops(ops) => reconnected_ops += ops.len(),
+                NetEvent::Ops(ops) => {
+                    for o in ops {
+                        reconnected_cells.push((o.sheet, o.row, o.col, o.value, o.ts));
+                    }
+                }
                 NetEvent::SnapshotDone => break,
                 _ => {}
             }
         }
         assert!(reconnected_delta, "断线期间发生插列后重连应继续走增量水位重连");
         assert!(reconnected_insert_col, "重连应补发断线窗口内的 InsertCols");
-        assert!(reconnected_ops <= 4, "重连不应重发 1200 格基准，实际收到 {reconnected_ops} 格");
+        assert!(
+            reconnected_cells.len() <= 4,
+            "重连不应重发 1200 格基准，实际收到 {} 格: {reconnected_cells:?}",
+            reconnected_cells.len()
+        );
+        assert!(
+            reconnected_cells
+                .iter()
+                .any(|c| *c == (0, 5, 2, ValueWire::Number(999.0), 10)),
+            "重连必须精确补发 (5, 2)=999.0 (ts=10)，实际收到: {reconnected_cells:?}"
+        );
     }
 
     #[test]
@@ -24479,15 +24754,15 @@ mod integrity_tests {
         );
         host.broadcast_merge(0, (2, 0, 3, 1), true);
 
-        let guest_net = join(
+        let guest_net = join_with_handoff(
             2,
             "FastGuest".into(),
             "handoff-doc".into(),
             &format!("127.0.0.1:{port}"),
             "pw".into(),
+            SnapshotHandoff::Prepared(None),
         )
         .unwrap();
-        guest_net.enable_fast_snapshot_handoff();
 
         let mut ui_ops_events = 0usize;
         let deadline = std::time::Instant::now() + Duration::from_secs(6);
@@ -24527,10 +24802,15 @@ mod integrity_tests {
         *host.after_snapshot.lock().unwrap() = Some(Box::new(move || {
             gate.recv_timeout(Duration::from_secs(8)).unwrap();
         }));
-        let mut guest = join(
-            2, "Guest".into(), "handoff".into(), &format!("127.0.0.1:{port}"), "pw".into(),
-        ).unwrap();
-        guest.enable_fast_snapshot_handoff();
+        let mut guest = join_with_handoff(
+            2,
+            "Guest".into(),
+            "handoff".into(),
+            &format!("127.0.0.1:{port}"),
+            "pw".into(),
+            SnapshotHandoff::Prepared(None),
+        )
+        .unwrap();
         release.send(()).unwrap();
 
         // The UI has prefetched the terminal event, but has yet to install its data.
@@ -24695,19 +24975,20 @@ mod integrity_tests {
             tail.set_style(0, 0, q_id);
             guest_wb.sheets.push(tail);
 
-            let guest_net = join(
+            let handoff = if seed_mode {
+                SnapshotHandoff::Prepared(Some(guest_wb.styles.clone()))
+            } else {
+                SnapshotHandoff::Prepared(None)
+            };
+            let guest_net = join_with_handoff(
                 10 + idx as u32,
                 format!("Guest{idx}"),
                 "preserve-doc".into(),
                 &format!("127.0.0.1:{port}"),
                 "pw".into(),
+                handoff,
             )
             .unwrap();
-            if seed_mode {
-                guest_net.enable_fast_snapshot_handoff_with_styles(&guest_wb.styles);
-            } else {
-                guest_net.enable_fast_snapshot_handoff();
-            }
 
             let Some(NetEvent::PreparedSnapshotDone(prepared)) =
                 wait_event(&guest_net, 6000, |e| matches!(e, NetEvent::PreparedSnapshotDone(_)))
@@ -26337,6 +26618,8 @@ mod integrity_tests {
         assert!(wait_event(&guest_b, 5000, |e| matches!(e, NetEvent::SnapshotDone)).is_some());
 
         // Independent cell traffic & notify_saved_receipt with zero cross-talk.
+        // Drain and record EVERY event up to explicit per-room barriers so no earlier leaked
+        // `Saved` or cross-room `Ops` event can ever be silently discarded before assertions.
         host_a.broadcast_op(Op {
             sheet: 0,
             row: 0,
@@ -26356,14 +26639,90 @@ mod integrity_tests {
             site: 1,
         });
         host_a.notify_saved_receipt(10, None);
-        assert!(wait_event(&guest_a, 3000, |e| matches!(e, NetEvent::Saved { clock: 10, .. })).is_some());
+        host_a.broadcast_op(Op {
+            sheet: 0,
+            row: 0,
+            col: 3,
+            value: sheetcore::sync::ValueWire::Text("barrier-a".into()),
+            formula: None,
+            ts: 12,
+            site: 1,
+        });
+        host_b.broadcast_op(Op {
+            sheet: 0,
+            row: 0,
+            col: 2,
+            value: sheetcore::sync::ValueWire::Text("barrier-b".into()),
+            formula: None,
+            ts: 13,
+            site: 1,
+        });
+
+        let drain_until_barrier = |peer: &Net, label: &str, barrier_ts: u64| -> Vec<NetEvent> {
+            let mut all = Vec::new();
+            let deadline = std::time::Instant::now() + Duration::from_secs(4);
+            let mut saw_barrier = false;
+            while std::time::Instant::now() < deadline && !saw_barrier {
+                let rem = deadline.saturating_duration_since(std::time::Instant::now());
+                match peer.events.recv_timeout(rem.min(Duration::from_millis(50))) {
+                    Ok(ev) => {
+                        if let NetEvent::Ops(ref ops) = ev
+                            && ops.iter().any(|o| o.ts == barrier_ts)
+                        {
+                            saw_barrier = true;
+                        }
+                        all.push(ev);
+                    }
+                    Err(std::sync::mpsc::RecvTimeoutError::Timeout) => continue,
+                    Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+                }
+            }
+            all.extend(peer.events.try_iter());
+            assert!(saw_barrier, "{label} timed out waiting for barrier op ts={barrier_ts}");
+            all
+        };
+
+        let events_a = drain_until_barrier(&guest_a, "guest_a", 12);
+        let events_b = drain_until_barrier(&guest_b, "guest_b", 13);
+
         assert!(
-            wait_event(&guest_b, 3000, |e| matches!(e, NetEvent::Ops(ops) if ops.iter().any(|o| o.col == 1)))
-                .is_some()
+            events_a.iter().any(|e| matches!(
+                e,
+                NetEvent::Ops(ops) if ops.iter().any(|o| o.row == 0 && o.col == 0 && o.ts == 10
+                    && o.value == sheetcore::sync::ValueWire::Text("only-a".into()))
+            )),
+            "guest_a must receive only-a op"
         );
         assert!(
-            !guest_b.events.try_iter().any(|e| matches!(e, NetEvent::Saved { .. })),
-            "host_a Saved receipt must never leak to guest_b"
+            events_a.iter().any(|e| matches!(e, NetEvent::Saved { clock: 10, .. })),
+            "guest_a must receive host_a Saved receipt"
+        );
+        assert!(
+            !events_a.iter().any(|e| matches!(
+                e,
+                NetEvent::Ops(ops) if ops.iter().any(|o| o.col == 1 || o.col == 2)
+            )),
+            "room B ops must never leak to guest_a"
+        );
+
+        assert!(
+            events_b.iter().any(|e| matches!(
+                e,
+                NetEvent::Ops(ops) if ops.iter().any(|o| o.row == 0 && o.col == 1 && o.ts == 11
+                    && o.value == sheetcore::sync::ValueWire::Text("only-b".into()))
+            )),
+            "guest_b must receive only-b op"
+        );
+        assert!(
+            !events_b.iter().any(|e| matches!(e, NetEvent::Saved { .. })),
+            "host_a Saved receipt must never leak to guest_b (checked across full event log before barrier)"
+        );
+        assert!(
+            !events_b.iter().any(|e| matches!(
+                e,
+                NetEvent::Ops(ops) if ops.iter().any(|o| o.col == 0 || o.col == 3)
+            )),
+            "room A ops must never leak to guest_b"
         );
 
         // Shutting down host_a gracefully must NOT disturb host_b <-> guest_b.
@@ -26434,8 +26793,30 @@ mod integrity_tests {
         assert!(sender.send("frame-3".into()).is_err());
         assert!(sender.overflowed.load(Ordering::Acquire));
         let mut buf = [0u8; 8];
-        let n = std::io::Read::read(&mut client, &mut buf).unwrap_or(0);
-        assert_eq!(n, 0, "overflowed peer socket must receive EOF/shutdown");
+        match std::io::Read::read(&mut client, &mut buf) {
+            Ok(0) => {}
+            Ok(n) => {
+                panic!("overflowed peer socket must close without delivering unread payload, read {n} bytes");
+            }
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    std::io::ErrorKind::ConnectionReset
+                        | std::io::ErrorKind::ConnectionAborted
+                        | std::io::ErrorKind::BrokenPipe
+                ) => {}
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                ) =>
+            {
+                panic!("overflowed peer socket timed out instead of receiving EOF/shutdown: {e}");
+            }
+            Err(e) => {
+                panic!("unexpected socket read error after overflow shutdown: {e}");
+            }
+        }
     }
 
     #[test]
@@ -28417,8 +28798,15 @@ mod integrity_tests {
         assert_eq!(gs_merges, p8_merges);
         assert_eq!(gs_ops, p8_ops);
 
-        let g_fast = join(5, "GuestFast".into(), "snap-v8-doc".into(), &addr, "pw-v8-snap".into()).unwrap();
-        g_fast.enable_fast_snapshot_handoff();
+        let g_fast = join_with_handoff(
+            5,
+            "GuestFast".into(),
+            "snap-v8-doc".into(),
+            &addr,
+            "pw-v8-snap".into(),
+            SnapshotHandoff::Prepared(None),
+        )
+        .unwrap();
         let Some(NetEvent::PreparedSnapshotDone(prepared)) = wait_event(&g_fast, 5000, |e| {
             matches!(e, NetEvent::PreparedSnapshotDone(_))
         }) else {
@@ -29323,8 +29711,15 @@ mod integrity_tests {
         );
 
         // 1) First Gen 8 guest populates HostSnapshotCache (with ZERO edit locks held).
-        let g1 = join(2, "G1".into(), "cache-evict-doc".into(), &addr, "pw-evict".into()).unwrap();
-        g1.enable_fast_snapshot_handoff();
+        let g1 = join_with_handoff(
+            2,
+            "G1".into(),
+            "cache-evict-doc".into(),
+            &addr,
+            "pw-evict".into(),
+            SnapshotHandoff::Prepared(None),
+        )
+        .unwrap();
         let Some(NetEvent::PreparedSnapshotDone(snap1)) =
             wait_event(&g1, 6000, |e| matches!(e, NetEvent::PreparedSnapshotDone(_)))
         else {
@@ -29358,8 +29753,15 @@ mod integrity_tests {
 
         // 3) A subsequent guest still joins cleanly and rebuilds fresh cached chunks.
         cache.set_ttl_for_test(Duration::from_secs(120));
-        let g2 = join(3, "G2".into(), "cache-evict-doc".into(), &addr, "pw-evict".into()).unwrap();
-        g2.enable_fast_snapshot_handoff();
+        let g2 = join_with_handoff(
+            3,
+            "G2".into(),
+            "cache-evict-doc".into(),
+            &addr,
+            "pw-evict".into(),
+            SnapshotHandoff::Prepared(None),
+        )
+        .unwrap();
         let Some(NetEvent::PreparedSnapshotDone(snap2)) =
             wait_event(&g2, 6000, |e| matches!(e, NetEvent::PreparedSnapshotDone(_)))
         else {
@@ -30494,13 +30896,23 @@ mod ocr_net_transport_tests {
         .expect("guest join");
         assert!(wait_ev(&host, 5000, |e| matches!(e, NetEvent::PeerJoined(2, _, _))).is_some());
         assert!(wait_ev(&guest, 5000, |e| matches!(e, NetEvent::SnapshotDone)).is_some());
+        let initial_conn_gen = guest.connection_generation();
+        let initial_room_id = guest.connected_room_id();
+        assert!(initial_conn_gen > 0, "C2: guest must have a valid connection generation");
+        assert!(!initial_room_id.is_empty(), "C2: guest must have a valid room_id");
 
         // Flood guest outbound writer with multi-frame cell writes (keeping writer BufWriter
         // unflushed between queued Cmds) while host simultaneously sends SortPermutation offers
         // so guest's SortReply thread contends directly with the main writer thread.
         for round in 0..8u64 {
+            let first_ts = 1000 + round * 10;
             for i in 0..32u32 {
-                let mut op = super::tests::op(i, (round * 100 + u64::from(i)) as f64, 10 + round * 40 + u64::from(i), 2);
+                let mut op = super::tests::op(
+                    i,
+                    (round * 100 + u64::from(i)) as f64,
+                    10 + round * 40 + u64::from(i),
+                    2,
+                );
                 op.value = ValueWire::Text("X".repeat(2048).into());
                 guest.broadcast_op(op);
             }
@@ -30511,24 +30923,96 @@ mod ocr_net_transport_tests {
                 region: (0, 0, 1, 0),
                 horizontal: false,
                 order: vec![1, 0],
-                first_ts: 1000 + round * 10,
+                first_ts,
                 site: 1,
                 digest: [round as u8; 32],
             };
             let batch = SortBatch::new(
                 plan,
                 vec![
-                    Arc::new(super::tests::op(0, 2.0, 1000 + round * 10, 1)),
-                    Arc::new(super::tests::op(1, 1.0, 1001 + round * 10, 1)),
+                    Arc::new(super::tests::op(0, 2.0, first_ts, 1)),
+                    Arc::new(super::tests::op(1, 1.0, first_ts + 1, 1)),
                 ],
                 Vec::new(),
             );
             host.broadcast_sort(batch);
-            if let Some(NetEvent::Sort(_plan, vote)) =
-                wait_ev(&guest, 4000, |e| matches!(e, NetEvent::Sort(..)))
-            {
-                let _ = vote.send(true);
+            // `broadcast_sort` commits small sorts synchronously and queues the trailing FIFO
+            // Watermark immediately after `RoomChange::Sort`, so `expected_sort_wm` cannot reach
+            // the guest until host's per-peer writer has received `SortReply(Accepted)`.
+            let expected_sort_wm = lock_unpoison(host.host_watermark.as_ref().unwrap()).seq;
+
+            // Require every single round's SortPermutation offer without silent `if let` skips
+            // and reject any hidden disconnect/reconnect or fallback Ops.
+            let offer_deadline = std::time::Instant::now() + Duration::from_secs(4);
+            let (plan, vote) = loop {
+                let rem = offer_deadline.saturating_duration_since(std::time::Instant::now());
+                assert!(
+                    !rem.is_zero(),
+                    "C2 round {round}: timed out waiting for SortPermutation(first_ts={first_ts})"
+                );
+                match guest.events.recv_timeout(rem.min(Duration::from_millis(30))) {
+                    Ok(NetEvent::Sort(plan, vote)) => break (plan, vote),
+                    Ok(NetEvent::Disconnected(reason)) => {
+                        panic!("C2 round {round}: unexpected disconnect before sort offer: {reason}");
+                    }
+                    Ok(NetEvent::Welcome { .. }) => {
+                        panic!("C2 round {round}: unexpected reconnect Welcome during sort rounds");
+                    }
+                    Ok(NetEvent::Ops(ops))
+                        if ops.iter().any(|o| o.ts == first_ts || o.ts == first_ts + 1) =>
+                    {
+                        panic!("C2 round {round}: received fallback sort Ops instead of SortPermutation");
+                    }
+                    Ok(_) => {}
+                    Err(std::sync::mpsc::RecvTimeoutError::Timeout) => continue,
+                    Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                        panic!("C2 round {round}: guest event channel disconnected");
+                    }
+                }
+            };
+            assert_eq!(
+                plan.first_ts, first_ts,
+                "C2 round {round}: sort offer first_ts mismatch"
+            );
+            vote.send(true)
+                .unwrap_or_else(|_| panic!("C2 round {round}: SortVote::send(true) failed"));
+
+            // Wait until host receives SortReply(Accepted) and advances the FIFO Watermark to
+            // `expected_sort_wm` without emitting fallback cell Ops or bouncing the connection.
+            let ack_deadline = std::time::Instant::now() + Duration::from_secs(4);
+            while guest.last_watermark_seq.load(Ordering::Acquire) < expected_sort_wm {
+                assert!(
+                    std::time::Instant::now() < ack_deadline,
+                    "C2 round {round}: host did not advance watermark after SortReply(Accepted)"
+                );
+                match guest.events.recv_timeout(Duration::from_millis(10)) {
+                    Ok(NetEvent::Disconnected(reason)) => {
+                        panic!("C2 round {round}: unexpected disconnect awaiting sort ack: {reason}");
+                    }
+                    Ok(NetEvent::Welcome { .. }) => {
+                        panic!("C2 round {round}: unexpected reconnect Welcome awaiting sort ack");
+                    }
+                    Ok(NetEvent::Ops(ops))
+                        if ops.iter().any(|o| o.ts == first_ts || o.ts == first_ts + 1) =>
+                    {
+                        panic!("C2 round {round}: host fell back to sort Ops instead of accepting SortReply");
+                    }
+                    Ok(_) | Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+                    Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                        panic!("C2 round {round}: guest event channel disconnected awaiting sort ack");
+                    }
+                }
             }
+            assert_eq!(
+                guest.connection_generation(),
+                initial_conn_gen,
+                "C2 round {round}: connection_generation changed (hidden reconnect!)"
+            );
+            assert_eq!(
+                guest.connected_room_id(),
+                initial_room_id,
+                "C2 round {round}: room_id changed across sort rounds"
+            );
         }
 
         // Send a final probe op from guest and confirm host receives it on the SAME connection
@@ -30543,7 +31027,108 @@ mod ocr_net_transport_tests {
             .is_some(),
             "C2: guest must stay connected and deliver post-SortReply ops cleanly"
         );
+        assert_eq!(
+            guest.connection_generation(),
+            initial_conn_gen,
+            "C2: connection_generation must remain identical after all 8 rounds"
+        );
+        assert_eq!(guest.connected_room_id(), initial_room_id);
         assert!(guest.is_live(), "C2: guest connection must remain live");
+        guest.shutdown();
+        host.shutdown();
+    }
+
+    #[test]
+    fn m5p3d2_665_skipped_sort_vote_blocks_ack_and_triggers_fallback_or_disconnect() {
+        let _env = crate::test_env::TestEnv::new("m5p3d2-665-skipped-sort-vote");
+        let (host, port) = host_for_test(1, "HostC2Neg", "doc", "pw-c2-neg");
+        host.set_host_sort_reply_timeout_for_test(Duration::from_millis(200));
+        let guest = join(
+            2,
+            "GuestC2Neg".into(),
+            "doc".into(),
+            &format!("127.0.0.1:{port}"),
+            "pw-c2-neg".into(),
+        )
+        .expect("guest join");
+        assert!(wait_ev(&host, 5000, |e| matches!(e, NetEvent::PeerJoined(2, _, _))).is_some());
+        assert!(wait_ev(&guest, 5000, |e| matches!(e, NetEvent::SnapshotDone)).is_some());
+
+        let wm_before = guest.last_watermark_seq.load(Ordering::Acquire);
+        let mk_batch = |first_ts: u64, tag: u8| {
+            let plan = SortPermutation {
+                structural_revision: 0,
+                sheet: 0,
+                name: "Sheet1".into(),
+                region: (0, 0, 1, 0),
+                horizontal: false,
+                order: vec![1, 0],
+                first_ts,
+                site: 1,
+                digest: [tag; 32],
+            };
+            SortBatch::new(
+                plan,
+                vec![
+                    Arc::new(super::tests::op(0, 2.0, first_ts, 1)),
+                    Arc::new(super::tests::op(1, 1.0, first_ts + 1, 1)),
+                ],
+                Vec::new(),
+            )
+        };
+
+        // Round 1: intentionally withhold the SortVote (keep `held_vote` alive without sending).
+        host.broadcast_sort(mk_batch(2000, 1));
+        let NetEvent::Sort(plan1, held_vote) =
+            wait_ev(&guest, 4000, |e| matches!(e, NetEvent::Sort(..)))
+                .expect("expected first SortPermutation offer")
+        else {
+            unreachable!()
+        };
+        assert_eq!(plan1.first_ts, 2000);
+        assert!(held_vote.pending());
+
+        // Before the 200ms host sort-reply timeout elapses, the FIFO watermark remains blocked.
+        std::thread::sleep(Duration::from_millis(60));
+        assert_eq!(
+            guest.last_watermark_seq.load(Ordering::Acquire),
+            wm_before,
+            "withheld SortVote must block host ack/watermark until sort reply timeout"
+        );
+
+        // Once host times out waiting for the skipped vote, host MUST fall back to sending cell Ops.
+        let mut saw_fallback_2000 = false;
+        let mut saw_fallback_2001 = false;
+        let fb_deadline = std::time::Instant::now() + Duration::from_secs(4);
+        while std::time::Instant::now() < fb_deadline && !(saw_fallback_2000 && saw_fallback_2001) {
+            if let Ok(NetEvent::Ops(ops)) = guest.events.recv_timeout(Duration::from_millis(30)) {
+                for o in ops {
+                    if o.ts == 2000 && o.row == 0 {
+                        saw_fallback_2000 = true;
+                    }
+                    if o.ts == 2001 && o.row == 1 {
+                        saw_fallback_2001 = true;
+                    }
+                }
+            }
+        }
+        assert!(
+            saw_fallback_2000 && saw_fallback_2001,
+            "skipped SortVote must trigger host fallback Ops instead of silent accept"
+        );
+
+        // While the first vote is STILL skipped/pending, a second SortPermutation causes the guest
+        // reader to break the connection and invalidate the stale vote handle.
+        assert!(held_vote.pending());
+        host.broadcast_sort(mk_batch(2010, 2));
+        assert!(
+            wait_ev(&guest, 4000, |e| matches!(e, NetEvent::Disconnected(_))).is_some(),
+            "second SortPermutation while prior vote is still unvoted must fail/disconnect the session"
+        );
+        assert!(
+            held_vote.send(true).is_err(),
+            "abandoned SortVote must return Err(()) once the connection breaks"
+        );
         guest.shutdown();
         host.shutdown();
     }
@@ -30760,84 +31345,17 @@ mod ocr_net_transport_tests {
         let fake_port = listener.local_addr().unwrap().port();
         let observed_hellos: Arc<Mutex<Vec<(String, u64)>>> = Arc::new(Mutex::new(Vec::new()));
         let observed_clone = observed_hellos.clone();
+        let stop_server = Arc::new(AtomicBool::new(false));
+        let stop_clone = stop_server.clone();
+        let server_deadline = std::time::Instant::now() + Duration::from_secs(12);
         let fake_server = std::thread::spawn(move || {
-            let room_salt = [7u8; 16];
-            let room_key = sheetcore::wire::RoomKey::derive("pw-loop", &room_salt);
-            let room_salt_b64 = sheetcore::wire::b64_encode(&room_salt);
-            for attempt in 0..3usize {
-                let Ok((stream, _)) = listener.accept() else { break };
-                let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
-                let mut w = stream.try_clone().unwrap();
-                let mut r = BufReader::new(stream);
-                let salt = [attempt as u8 + 1; 16];
-                let ch = Msg::ChallengeSalt {
-                    nonce: 99 + attempt as u64,
-                    salt: sheetcore::wire::b64_encode(&salt),
-                    room_salt: room_salt_b64.clone(),
-                    protocol_gen: sheetcore::sync::PROTOCOL_GEN_CURRENT,
-                    min_protocol_gen: sheetcore::sync::PROTOCOL_GEN_MIN_SUPPORTED,
-                    room_tag: String::new(),
-                };
-                write_line(&mut w, &serde_json::to_string(&ch).unwrap()).unwrap();
-                let mut sess = sheetcore::wire::Session::host_side(&room_key, &salt);
-                let line = read_line_bounded(&mut r, MAX_PREAUTH_LINE).unwrap().unwrap();
-                let plain = sess.open(&line).unwrap();
-                let Msg::Hello { resume_room, resume_watermark, .. } = serde_json::from_str(&plain).unwrap() else {
-                    panic!("expected Hello");
-                };
-                lock_unpoison(&observed_clone).push((resume_room.clone(), resume_watermark));
-                let delta_sync = attempt == 1 && !resume_room.is_empty();
-                let welcome = Msg::Welcome {
-                    site: 2,
-                    peers: vec![(1, "H".into(), 1)],
-                    doc: "doc".into(),
-                    protocol_gen: sheetcore::sync::PROTOCOL_GEN_CURRENT,
-                    min_protocol_gen: sheetcore::sync::PROTOCOL_GEN_MIN_SUPPORTED,
-                    style_wire_version: sheetcore::sync::STYLE_WIRE_VERSION,
-                    axis_structural_version: sheetcore::sync::AXIS_STRUCTURAL_VERSION,
-                    row_height_wire_version: sheetcore::sync::ROW_HEIGHT_WIRE_VERSION,
-                    chart_filter_version: sheetcore::sync::CHART_FILTER_WIRE_VERSION,
-                    cell_float_version: sheetcore::sync::CELL_FLOAT_WIRE_VERSION,
-                    delta_sync,
-                    clock: 10,
-                    batch_ops: true,
-                    cell_shifts: true,
-                    room_tx: true,
-                    full_tx_overlay: true,
-                    conditional_paste: true,
-                    reorder_tx: true,
-                    table_image_sync: true,
-                    pivot_sync: true,
-                    validation_sync: true,
-                    table_filter_sync: true,
-                    sort_permutation: true,
-                    structural_ack: true,
-                    thread_changes: true,
-                    palette_styles: true,
-                    room_id: "room-h5".into(),
-                    watermark: 5,
-                    structure_revision: 0,
-                    binary_v3: false,
-                    compact_v3: false,
-                    acked_op_ts: 0,
-                };
-                write_line(&mut w, &sess.seal(&serde_json::to_string(&welcome).unwrap())).unwrap();
-                if attempt == 0 {
-                    // Attempt 0 succeeds full snapshot so guest stores resume_state=(room-h5, 5, 0),
-                    // then immediately drops socket to trigger delta reconnect.
-                    let done = Msg::Snapshot { ops: Vec::new() };
-                    write_line(&mut w, &sess.seal(&serde_json::to_string(&done).unwrap())).unwrap();
-                    std::thread::sleep(Duration::from_millis(80));
-                } else if attempt == 1 {
-                    // Attempt 1 starts delta_sync=true then crashes BEFORE SnapshotDone!
-                    // Guest MUST clear resume_state for Attempt 2.
-                    std::thread::sleep(Duration::from_millis(50));
-                } else {
-                    let done = Msg::Snapshot { ops: Vec::new() };
-                    write_line(&mut w, &sess.seal(&serde_json::to_string(&done).unwrap())).unwrap();
-                    std::thread::sleep(Duration::from_millis(120));
-                }
-            }
+            run_h5_incomplete_delta_mock_server(
+                listener,
+                3,
+                server_deadline,
+                stop_clone,
+                observed_clone,
+            )
         });
 
         let g = join(
@@ -30856,7 +31374,12 @@ mod ocr_net_transport_tests {
             }
         }
         g.shutdown();
-        let _ = fake_server.join();
+        stop_server.store(true, Ordering::Release);
+        fake_server
+            .join()
+            .expect("H5 fake server thread panicked")
+            .expect("H5 fake server did not accept all 3 expected connections");
+        assert_eq!(snap_dones, 2, "H5: expected 2 SnapshotDone events (attempt 0 and attempt 2)");
         let hellos = lock_unpoison(&observed_hellos).clone();
         assert!(hellos.len() >= 3, "expected 3 reconnect attempts, got {hellos:?}");
         assert_eq!(hellos[0], (String::new(), 0));
@@ -30866,6 +31389,192 @@ mod ocr_net_transport_tests {
             (String::new(), 0),
             "H5: after incomplete delta resume, guest MUST clear resume_state and fall back to full snapshot"
         );
+    }
+
+    fn accept_with_deadline(
+        listener: &TcpListener,
+        deadline: std::time::Instant,
+        stop: &AtomicBool,
+    ) -> Result<TcpStream, String> {
+        listener
+            .set_nonblocking(true)
+            .map_err(|e| format!("set_nonblocking failed: {e}"))?;
+        loop {
+            match listener.accept() {
+                Ok((stream, _)) => {
+                    stream
+                        .set_nonblocking(false)
+                        .map_err(|e| format!("restore blocking stream failed: {e}"))?;
+                    return Ok(stream);
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    if stop.load(Ordering::Acquire) {
+                        return Err("mock accept loop stopped before connection arrived".into());
+                    }
+                    if std::time::Instant::now() >= deadline {
+                        return Err("mock accept loop timed out waiting for connection".into());
+                    }
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                Err(e) => return Err(format!("mock accept failed: {e}")),
+            }
+        }
+    }
+
+    fn run_h5_incomplete_delta_mock_server(
+        listener: TcpListener,
+        expected_attempts: usize,
+        deadline: std::time::Instant,
+        stop: Arc<AtomicBool>,
+        observed_hellos: Arc<Mutex<Vec<(String, u64)>>>,
+    ) -> Result<(), String> {
+        let room_salt = [7u8; 16];
+        let room_key = sheetcore::wire::RoomKey::derive("pw-loop", &room_salt);
+        let room_salt_b64 = sheetcore::wire::b64_encode(&room_salt);
+        for attempt in 0..expected_attempts {
+            let stream = accept_with_deadline(&listener, deadline, &stop).map_err(|e| {
+                format!(
+                    "attempt {attempt}/{expected_attempts} failed waiting for peer connection: {e}"
+                )
+            })?;
+            let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+            let mut w = stream.try_clone().map_err(|e| format!("clone stream: {e}"))?;
+            let mut r = BufReader::new(stream);
+            let salt = [attempt as u8 + 1; 16];
+            let ch = Msg::ChallengeSalt {
+                nonce: 99 + attempt as u64,
+                salt: sheetcore::wire::b64_encode(&salt),
+                room_salt: room_salt_b64.clone(),
+                protocol_gen: sheetcore::sync::PROTOCOL_GEN_CURRENT,
+                min_protocol_gen: sheetcore::sync::PROTOCOL_GEN_MIN_SUPPORTED,
+                room_tag: String::new(),
+            };
+            write_line(&mut w, &serde_json::to_string(&ch).unwrap())
+                .map_err(|e| format!("write ChallengeSalt: {e}"))?;
+            let mut sess = sheetcore::wire::Session::host_side(&room_key, &salt);
+            let line = read_line_bounded(&mut r, MAX_PREAUTH_LINE)
+                .map_err(|e| format!("read Hello: {e}"))?
+                .ok_or_else(|| format!("attempt {attempt}: EOF before Hello"))?;
+            let plain = sess
+                .open(&line)
+                .ok_or_else(|| format!("attempt {attempt}: open Hello failed"))?;
+            let Msg::Hello {
+                resume_room,
+                resume_watermark,
+                ..
+            } = serde_json::from_str(&plain).map_err(|e| format!("parse Hello: {e}"))?
+            else {
+                return Err(format!("attempt {attempt}: expected Hello"));
+            };
+            lock_unpoison(&observed_hellos).push((resume_room.clone(), resume_watermark));
+            let delta_sync = attempt == 1 && !resume_room.is_empty();
+            let welcome = Msg::Welcome {
+                site: 2,
+                peers: vec![(1, "H".into(), 1)],
+                doc: "doc".into(),
+                protocol_gen: sheetcore::sync::PROTOCOL_GEN_CURRENT,
+                min_protocol_gen: sheetcore::sync::PROTOCOL_GEN_MIN_SUPPORTED,
+                style_wire_version: sheetcore::sync::STYLE_WIRE_VERSION,
+                axis_structural_version: sheetcore::sync::AXIS_STRUCTURAL_VERSION,
+                row_height_wire_version: sheetcore::sync::ROW_HEIGHT_WIRE_VERSION,
+                chart_filter_version: sheetcore::sync::CHART_FILTER_WIRE_VERSION,
+                cell_float_version: sheetcore::sync::CELL_FLOAT_WIRE_VERSION,
+                delta_sync,
+                clock: 10,
+                batch_ops: true,
+                cell_shifts: true,
+                room_tx: true,
+                full_tx_overlay: true,
+                conditional_paste: true,
+                reorder_tx: true,
+                table_image_sync: true,
+                pivot_sync: true,
+                validation_sync: true,
+                table_filter_sync: true,
+                sort_permutation: true,
+                structural_ack: true,
+                thread_changes: true,
+                palette_styles: true,
+                room_id: "room-h5".into(),
+                watermark: 5,
+                structure_revision: 0,
+                binary_v3: false,
+                compact_v3: false,
+                acked_op_ts: 0,
+            };
+            write_line(&mut w, &sess.seal(&serde_json::to_string(&welcome).unwrap()))
+                .map_err(|e| format!("write Welcome: {e}"))?;
+            if attempt == 0 {
+                // Attempt 0 succeeds full snapshot so guest stores resume_state=(room-h5, 5, 0),
+                // then immediately drops socket to trigger delta reconnect.
+                let done = Msg::Snapshot { ops: Vec::new() };
+                write_line(&mut w, &sess.seal(&serde_json::to_string(&done).unwrap()))
+                    .map_err(|e| format!("write Snapshot: {e}"))?;
+                std::thread::sleep(Duration::from_millis(80));
+            } else if attempt == 1 {
+                // Attempt 1 starts delta_sync=true then crashes BEFORE SnapshotDone!
+                // Guest MUST clear resume_state for Attempt 2.
+                std::thread::sleep(Duration::from_millis(50));
+            } else {
+                let done = Msg::Snapshot { ops: Vec::new() };
+                write_line(&mut w, &sess.seal(&serde_json::to_string(&done).unwrap()))
+                    .map_err(|e| format!("write Snapshot: {e}"))?;
+                let settle_end = std::time::Instant::now() + Duration::from_millis(120);
+                while std::time::Instant::now() < settle_end && !stop.load(Ordering::Acquire) {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn m5p3d2_671_h5_mock_accept_loop_times_out_cleanly_when_third_connection_missing() {
+        let _env = crate::test_env::TestEnv::new("m5p3d2-671-h5-accept-timeout");
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let observed: Arc<Mutex<Vec<(String, u64)>>> = Arc::new(Mutex::new(Vec::new()));
+        let observed_clone = observed.clone();
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_clone = stop.clone();
+        let started = std::time::Instant::now();
+        let deadline = started + Duration::from_millis(350);
+
+        let srv = std::thread::spawn(move || {
+            run_h5_incomplete_delta_mock_server(listener, 3, deadline, stop_clone, observed_clone)
+        });
+
+        // Connect only 2 of the 3 expected attempts; the 3rd connection intentionally never arrives.
+        for idx in 0..2u32 {
+            let (_w, mut r, mut sess, welcome) = super::integrity_tests::raw_client_handshake(
+                port,
+                2,
+                &format!("Peer{idx}"),
+                "pw-loop",
+                "auth-loop",
+                false,
+            );
+            assert!(matches!(welcome, Msg::Welcome { .. }));
+            if idx == 0 {
+                let (_, _, snap) = super::integrity_tests::read_decoded_frame(&mut r, &mut sess, false);
+                assert!(matches!(snap, Msg::Snapshot { .. }));
+            }
+        }
+
+        let err = srv
+            .join()
+            .expect("mock accept loop must NOT panic on missing 3rd connection")
+            .expect_err("missing 3rd connection must time out with Err instead of hanging");
+        assert!(
+            err.contains("attempt 2/3") && err.contains("timed out"),
+            "expected explicit attempt 2/3 timeout error, got: {err}"
+        );
+        assert!(
+            started.elapsed() < Duration::from_secs(3),
+            "mock accept loop must finish promptly after deadline, elapsed={:?}",
+            started.elapsed()
+        );
+        assert_eq!(lock_unpoison(&observed).len(), 2);
     }
 
     #[test]
@@ -31707,6 +32416,7 @@ mod ocr_net_transport_tests {
             None,
             None,
             Duration::from_millis(200),
+            SnapshotHandoff::Stream,
             sheetcore::sync::STYLE_WIRE_VERSION,
         )
         .unwrap();
@@ -32080,3 +32790,324 @@ mod m3x_h_floor {
 
 #[cfg(test)]
 mod m5p2d_sync;
+
+#[cfg(test)]
+mod m5p3b_tests {
+    #[test]
+    fn m5p3b_673_join_snapshot_handoff_must_not_race_with_welcome() {
+        let _env = crate::test_env::TestEnv::new("m5p3b-673-join-handoff-race");
+        let mut wb = sheetcore::Workbook::new_blank();
+        wb.sheet_mut(0).set(
+            0,
+            0,
+            sheetcore::Cell {
+                value: sheetcore::Value::Number(42.0),
+                formula: None,
+            },
+        );
+        let (host, port) = super::tests::host_for_test(1, "Host", "HandoffDoc", "pw673");
+        let mut peer = sheetcore::sync::Peer::new(1);
+        peer.seed_workbook(&wb);
+        host.seed_snapshot(
+            &peer,
+            &wb,
+            sheetcore::sync::Cursor {
+                sheet: 0,
+                site: 1,
+                name: "Host".into(),
+                color: 1,
+                row: 0,
+                col: 0,
+                end_row: None,
+                end_col: None,
+            },
+        );
+        let addr = format!("127.0.0.1:{port}");
+
+        let collect_completion =
+            |guest: &super::Net,
+             check_style_id: Option<u16>|
+             -> (bool, Option<&'static str>, Option<f64>, bool) {
+                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+                let mut got_welcome = false;
+                let mut stream_val = None;
+                while std::time::Instant::now() < deadline {
+                    match guest
+                        .events
+                        .recv_timeout(std::time::Duration::from_millis(50))
+                    {
+                        Ok(super::NetEvent::Welcome { .. }) => got_welcome = true,
+                        Ok(super::NetEvent::Ops(ops)) => {
+                            for op in ops {
+                                if op.sheet == 0 && op.row == 0 && op.col == 0 {
+                                    if let sheetcore::sync::ValueWire::Number(v) = op.value {
+                                        stream_val = Some(v);
+                                    }
+                                }
+                            }
+                        }
+                        Ok(super::NetEvent::PreparedSnapshotDone(prepared)) => {
+                            let mut dst = sheetcore::Workbook::new_blank();
+                            prepared.install(&mut dst, None);
+                            let val = match dst.sheet(0).value(0, 0) {
+                                sheetcore::Value::Number(v) => Some(v),
+                                _ => None,
+                            };
+                            let seeded_bold = check_style_id
+                                .is_some_and(|id| dst.styles.get(id).bold);
+                            return (got_welcome, Some("prepared"), val, seeded_bold);
+                        }
+                        Ok(super::NetEvent::SnapshotDone) => {
+                            return (got_welcome, Some("stream"), stream_val, false);
+                        }
+                        Ok(super::NetEvent::Disconnected(reason)) => {
+                            panic!("guest disconnected unexpectedly: {reason}");
+                        }
+                        Ok(_) => {}
+                        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+                        Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+                    }
+                }
+                (got_welcome, None, stream_val, false)
+            };
+
+        // 1. Prepared mode configured before starting receiver thread never races with Welcome,
+        //    requiring no post-join toggle across repeated joins (both bare and style-seeded).
+        let mut seed_styles = sheetcore::style::StyleTable::default();
+        let seeded_id = seed_styles.intern(sheetcore::style::CellStyle {
+            bold: true,
+            ..Default::default()
+        });
+        for (idx, (handoff, expect_seeded_bold)) in [
+            (super::SnapshotHandoff::Prepared(None), false),
+            (super::SnapshotHandoff::Prepared(Some(seed_styles.clone())), true),
+            (super::SnapshotHandoff::Prepared(None), false),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let guest = super::join_with_handoff(
+                2 + idx as u32,
+                format!("PrepGuest{idx}"),
+                "HandoffDoc".into(),
+                &addr,
+                "pw673".into(),
+                handoff,
+            )
+            .expect("prepared guest join must succeed");
+            assert!(
+                guest.is_fast_snapshot_handoff_enabled(),
+                "#673: fast_snapshot_handoff must already be enabled before receiver thread starts"
+            );
+            let (welcome, mode, val, seeded_bold) =
+                collect_completion(&guest, expect_seeded_bold.then_some(seeded_id));
+            guest.shutdown();
+            assert!(welcome, "prepared guest {idx} must receive Welcome");
+            assert_eq!(
+                mode,
+                Some("prepared"),
+                "#673: Prepared handoff mode must always emit PreparedSnapshotDone (round {idx})"
+            );
+            assert_eq!(val, Some(42.0), "prepared guest {idx} must receive A1=42");
+            assert_eq!(
+                seeded_bold, expect_seeded_bold,
+                "#673: pre-seeded StyleTable must propagate into PreparedGuestSnapshot without post-join setter (round {idx})"
+            );
+        }
+
+        // 2. Explicit Stream mode deterministically delivers Ops + SnapshotDone.
+        let stream_guest = super::join_with_handoff(
+            10,
+            "StreamGuest".into(),
+            "HandoffDoc".into(),
+            &addr,
+            "pw673".into(),
+            super::SnapshotHandoff::Stream,
+        )
+        .expect("stream guest join must succeed");
+        assert!(
+            !stream_guest.is_fast_snapshot_handoff_enabled(),
+            "#673: Stream mode must leave fast_snapshot_handoff disabled"
+        );
+        let (welcome, mode, val, _) = collect_completion(&stream_guest, None);
+        stream_guest.shutdown();
+        host.shutdown();
+        assert!(welcome, "stream guest must receive Welcome");
+        assert_eq!(
+            mode,
+            Some("stream"),
+            "#673: Stream handoff mode must emit SnapshotDone"
+        );
+        assert_eq!(val, Some(42.0), "stream guest must receive A1=42");
+    }
+
+    #[test]
+    fn m5p3b_707_cursor_worker_spawn_failure_recovers_and_delivers_future_cursors() {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        use std::sync::{Arc, mpsc::channel};
+        use std::time::Duration;
+
+        let attempts = Arc::new(AtomicUsize::new(0));
+        let attempts_cb = Arc::clone(&attempts);
+        let spawner: super::CursorWorkerSpawner = Arc::new(move |name, task| {
+            let n = attempts_cb.fetch_add(1, Ordering::AcqRel);
+            if n == 0 {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::WouldBlock,
+                    "simulated thread spawn failure",
+                ));
+            }
+            super::spawn_named_collecting_thread(name, task)
+        });
+        let throttle = super::CursorSendThrottle::with_spawner_for_test(spawner);
+        let (cmd_tx, cmd_rx) = channel();
+        let alive = Arc::new(AtomicBool::new(true));
+        let mk = |row| sheetcore::sync::Cursor {
+            site: 2,
+            name: "Peer707".into(),
+            color: 1,
+            sheet: 0,
+            row,
+            col: 0,
+            end_row: None,
+            end_col: None,
+        };
+
+        // 1. Leading edge sends row=1 immediately; immediate row=2 within 33ms triggers worker
+        //    spawn attempt #1 which fails -> must clear worker_armed and synchronously deliver row=2.
+        throttle.send_throttled(mk(1), &cmd_tx, &alive);
+        throttle.send_throttled(mk(2), &cmd_tx, &alive);
+        assert!(matches!(
+            cmd_rx.recv_timeout(Duration::from_millis(100)),
+            Ok(super::Cmd::BroadcastMsg(sheetcore::sync::Msg::CursorMsg(c))) if c.row == 1
+        ));
+        assert!(matches!(
+            cmd_rx.recv_timeout(Duration::from_millis(100)),
+            Ok(super::Cmd::BroadcastMsg(sheetcore::sync::Msg::CursorMsg(c))) if c.row == 2
+        ));
+        assert_eq!(attempts.load(Ordering::Acquire), 1);
+
+        // 2. Subsequent low-frequency update after throttle window must send immediately without
+        //    being blocked by stuck `pending` / `worker_armed` state.
+        std::thread::sleep(super::CURSOR_SEND_THROTTLE + Duration::from_millis(15));
+        throttle.send_throttled(mk(10), &cmd_tx, &alive);
+        assert!(matches!(
+            cmd_rx.recv_timeout(Duration::from_millis(100)),
+            Ok(super::Cmd::BroadcastMsg(sheetcore::sync::Msg::CursorMsg(c))) if c.row == 10
+        ));
+        assert_eq!(
+            attempts.load(Ordering::Acquire),
+            1,
+            "low-frequency leading-edge send must not spawn worker"
+        );
+
+        // 3. Subsequent high-frequency burst must retry spawning the worker (attempt #2 succeeds)
+        //    and deliver the coalesced trailing cursor row=13.
+        throttle.send_throttled(mk(11), &cmd_tx, &alive);
+        throttle.send_throttled(mk(12), &cmd_tx, &alive);
+        throttle.send_throttled(mk(13), &cmd_tx, &alive);
+        assert!(matches!(
+            cmd_rx.recv_timeout(Duration::from_millis(400)),
+            Ok(super::Cmd::BroadcastMsg(sheetcore::sync::Msg::CursorMsg(c))) if c.row == 13
+        ));
+        assert_eq!(
+            attempts.load(Ordering::Acquire),
+            2,
+            "#707: high-frequency burst after failed spawn must retry worker creation and succeed"
+        );
+        throttle.shutdown();
+    }
+
+    #[test]
+    fn m5p3b_704_share_invite_and_join_targets_normalize_ipv6_and_reject_port_zero() {
+        use crate::session_lock::parse_share_invite;
+        let default_port = super::DEFAULT_PORT;
+
+        // 1. Port 0 and malformed bracketed hosts must be rejected consistently by both layers.
+        for bad in [
+            "127.0.0.1:0",
+            "[::1]:0",
+            "localhost:0",
+            "192.168.1.20:7878,127.0.0.1:0",
+            "192.168.1.20:7878,[::1]:0",
+            "[foo]:7878",
+            "[127.0.0.1]:7878",
+            "[::1",
+            "::1]",
+        ] {
+            assert_eq!(
+                parse_share_invite(bad),
+                None,
+                "#704: parse_share_invite must reject invalid/zero-port address {bad:?}"
+            );
+            assert!(
+                super::parse_join_targets(bad).is_err(),
+                "#704: parse_join_targets must reject invalid/zero-port address {bad:?}"
+            );
+        }
+
+        // 2. Bare IPv6 (hex- and digit-ending), bracketed portless IPv6, IPv4, and localhost
+        //    must normalize identically across invite parsing and target resolution.
+        for (raw, expected_norm, expected_port) in [
+            ("::1", format!("[::1]:{default_port}"), default_port),
+            ("[::1]", format!("[::1]:{default_port}"), default_port),
+            ("[::1]:7880", "[::1]:7880".to_string(), 7880),
+            (
+                "2001:db8::abcd",
+                format!("[2001:db8::abcd]:{default_port}"),
+                default_port,
+            ),
+            (
+                "2001:db8::1234",
+                format!("[2001:db8::1234]:{default_port}"),
+                default_port,
+            ),
+            (
+                "192.168.1.20",
+                format!("192.168.1.20:{default_port}"),
+                default_port,
+            ),
+            ("192.168.1.20:7880", "192.168.1.20:7880".to_string(), 7880),
+            ("localhost", format!("localhost:{default_port}"), default_port),
+        ] {
+            let (invite_addr, secret) = parse_share_invite(raw)
+                .unwrap_or_else(|| panic!("#704: parse_share_invite must accept {raw:?}"));
+            assert_eq!(secret, None);
+            let (disp_from_invite, port_from_invite, targets_from_invite) =
+                super::parse_join_targets(&invite_addr).unwrap_or_else(|e| {
+                    panic!(
+                        "#704: parse_join_targets must accept invite output {invite_addr:?} for {raw:?}: {e}"
+                    )
+                });
+            let (disp_direct, port_direct, targets_direct) = super::parse_join_targets(raw)
+                .unwrap_or_else(|e| panic!("#704: parse_join_targets must accept raw {raw:?}: {e}"));
+            assert_eq!(disp_from_invite, expected_norm, "raw={raw:?}");
+            assert_eq!(port_from_invite, expected_port, "raw={raw:?}");
+            assert_eq!(targets_from_invite, vec![expected_norm.clone()], "raw={raw:?}");
+            assert_eq!(disp_direct, expected_norm, "raw={raw:?}");
+            assert_eq!(port_direct, expected_port, "raw={raw:?}");
+            assert_eq!(targets_direct, vec![expected_norm], "raw={raw:?}");
+        }
+
+        // 3. Mixed multi-address list (IPv4:port + bare IPv6 + bracketed portless IPv6).
+        let multi = "192.168.1.20:7880, 2001:db8::abcd, [::1]";
+        let expected_multi = vec![
+            "192.168.1.20:7880".to_string(),
+            format!("[2001:db8::abcd]:{default_port}"),
+            format!("[::1]:{default_port}"),
+        ];
+        let (invite_multi, secret) = parse_share_invite(multi)
+            .expect("#704: parse_share_invite must accept mixed IPv4/IPv6 multi-addr list");
+        assert_eq!(secret, None);
+        let (disp, port, targets) = super::parse_join_targets(&invite_multi)
+            .expect("#704: parse_join_targets must accept normalized multi-addr list");
+        assert_eq!(disp, "192.168.1.20:7880");
+        assert_eq!(port, 7880);
+        assert_eq!(targets, expected_multi);
+        let (disp_raw, port_raw, targets_raw) = super::parse_join_targets(multi)
+            .expect("#704: parse_join_targets must accept raw mixed multi-addr list");
+        assert_eq!(disp_raw, "192.168.1.20:7880");
+        assert_eq!(port_raw, 7880);
+        assert_eq!(targets_raw, expected_multi);
+    }
+}

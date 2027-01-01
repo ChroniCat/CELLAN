@@ -3154,11 +3154,13 @@ impl Vault {
             return Ok(());
         };
 
+        let old_doc_pinned = catalog.docs.get(doc_id).map_or(0, |d| d.pinned_count);
         if let Some(summary) = summarize_doc(snaps) {
             catalog.docs.insert(doc_id.to_owned(), summary);
         } else {
             catalog.docs.remove(doc_id);
         }
+        let new_doc_pinned = catalog.docs.get(doc_id).map_or(0, |d| d.pinned_count);
         let (object_count, total_stored_bytes) = match added_objects {
             Some((added_cnt, added_sz)) => (
                 catalog.stats.object_count.saturating_add(added_cnt),
@@ -3174,6 +3176,13 @@ impl Vault {
             pinned_count += doc.pinned_count;
             total_logical_bytes = total_logical_bytes.saturating_add(doc.total_logical_bytes);
         }
+        let pinned_stored_bytes = if pinned_count == 0 {
+            Some(0)
+        } else if old_doc_pinned != new_doc_pinned || catalog.stats.pinned_stored_bytes.is_none() {
+            Some(self.compute_pinned_stored_bytes_unlocked(&catalog.docs))
+        } else {
+            catalog.stats.pinned_stored_bytes
+        };
         catalog.updated_unix_ms = now_unix_ms();
         catalog.stats = VaultStats {
             doc_count: catalog.docs.len(),
@@ -3183,9 +3192,57 @@ impl Vault {
             total_stored_bytes,
             dedup_saved_bytes: total_logical_bytes.saturating_sub(total_stored_bytes),
             object_count,
-            pinned_exceeds_quota: catalog.stats.pinned_exceeds_quota,
+            pinned_stored_bytes,
+            pinned_exceeds_quota: pinned_count > 0 && catalog.stats.pinned_exceeds_quota,
         };
         save_catalog(&self.root, &catalog)
+    }
+
+    fn compute_pinned_stored_bytes_unlocked(
+        &self,
+        docs: &BTreeMap<String, DocCatalogEntry>,
+    ) -> u64 {
+        if !docs.values().any(|d| d.pinned_count > 0) {
+            return 0;
+        }
+        let mut pinned_chunks: HashSet<String> = HashSet::new();
+        for (doc_id, entry) in docs {
+            if entry.pinned_count == 0 {
+                continue;
+            }
+            let Ok(doc_dir) = self.doc_dir(doc_id) else {
+                continue;
+            };
+            let Ok(files) = fs::read_dir(&doc_dir) else {
+                continue;
+            };
+            for f in files.flatten() {
+                let p = f.path();
+                if !p.extension().is_some_and(|e| e.eq_ignore_ascii_case("snap")) {
+                    continue;
+                }
+                let is_pinned = read_manifest_meta_fast(&p).is_ok_and(|m| m.pinned);
+                if !is_pinned {
+                    continue;
+                }
+                if let Ok(manifest) = read_manifest(&p)
+                    && manifest.meta.pinned
+                {
+                    manifest.payload.for_each_chunk(|id| {
+                        pinned_chunks.insert(id.to_owned());
+                    });
+                }
+            }
+        }
+        let mut total = 0u64;
+        for chunk_id in pinned_chunks {
+            if let Ok(p) = self.object_path(&chunk_id)
+                && let Ok(md) = fs::metadata(p)
+            {
+                total = total.saturating_add(md.len());
+            }
+        }
+        total
     }
 
     fn build_catalog_from_disk_unlocked(
@@ -3220,6 +3277,7 @@ impl Vault {
             pinned_count += doc.pinned_count;
             total_logical_bytes = total_logical_bytes.saturating_add(doc.total_logical_bytes);
         }
+        let pinned_stored_bytes = Some(self.compute_pinned_stored_bytes_unlocked(&docs));
         Ok(VaultCatalog {
             version: CATALOG_VERSION,
             updated_unix_ms: now_unix_ms(),
@@ -3232,6 +3290,7 @@ impl Vault {
                 total_stored_bytes,
                 dedup_saved_bytes: total_logical_bytes.saturating_sub(total_stored_bytes),
                 object_count,
+                pinned_stored_bytes,
                 pinned_exceeds_quota,
             },
         })
@@ -3334,7 +3393,14 @@ impl Vault {
     /// Return aggregate vault storage & deduplication statistics.
     pub fn stats(&self) -> Result<VaultStats, VaultError> {
         let _gc = self.gc_lock_shared()?;
-        let catalog = self.load_or_rebuild_catalog_under_gc()?;
+        let mut catalog = self.load_or_rebuild_catalog_under_gc()?;
+        if catalog.stats.pinned_stored_bytes.is_none() {
+            let pinned_bytes = self.compute_pinned_stored_bytes_unlocked(&catalog.docs);
+            catalog.stats.pinned_stored_bytes = Some(pinned_bytes);
+            if let Ok(_cat_lock) = self.catalog_lock() {
+                let _ = save_catalog(&self.root, &catalog);
+            }
+        }
         Ok(catalog.stats)
     }
 
@@ -3813,6 +3879,26 @@ impl Vault {
             });
         }
         let manifest = read_manifest(&snap_path)?;
+        let expected_ext = sanitize_ext(&manifest.meta.ext);
+        let dest_matches_ext = dest
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case(&expected_ext));
+        if !dest_matches_ext {
+            let actual_ext = dest
+                .extension()
+                .and_then(|e| e.to_str())
+                .filter(|e| !e.is_empty());
+            let detail = match actual_ext {
+                Some(actual) => format!(
+                    "该快照为原始格式副本（.{expected_ext}），不支持直接另存为 .{actual}，请保留 .{expected_ext} 扩展名"
+                ),
+                None => format!(
+                    "该快照为原始格式副本（.{expected_ext}），请使用 .{expected_ext} 扩展名另存"
+                ),
+            };
+            return Err(VaultError::Other(detail));
+        }
 
         let absolute = std::path::absolute(dest)?;
         let parent_raw = absolute
@@ -4006,15 +4092,20 @@ impl Vault {
         let mut docs: BTreeMap<String, DocCatalogEntry> = BTreeMap::new();
         let mut snap_chunks = Vec::new();
         let mut live_chunks: HashSet<String> = HashSet::new();
+        let mut pinned_chunks: HashSet<String> = HashSet::new();
         let mut checked_snapshots = 0usize;
         let mut corrupted_ids = Vec::new();
 
         let mut removed_temp_files = self.visit_manifests(
             |manifest| {
                 checked_snapshots += 1;
+                let is_pinned = manifest.meta.pinned;
                 let mut chunks = Vec::new();
                 manifest.payload.for_each_chunk(|id| {
                     live_chunks.insert(id.to_owned());
+                    if is_pinned {
+                        pinned_chunks.insert(id.to_owned());
+                    }
                     chunks.push(id.to_owned());
                 });
                 snap_chunks.push((manifest.meta.doc_id.clone(), manifest.meta.snap_id.clone(), chunks));
@@ -4125,6 +4216,7 @@ impl Vault {
         let mut removed_chunks = 0usize;
         let mut freed_bytes = 0u64;
         let mut live_bytes = 0u64;
+        let mut pinned_live_bytes = 0u64;
         let mut live_present = 0usize;
         let objects = self.root.join("objects");
         if let Ok(buckets) = fs::read_dir(&objects) {
@@ -4151,6 +4243,9 @@ impl Vault {
                         if live_chunks.contains(stem) {
                             live_present += 1;
                             live_bytes = live_bytes.saturating_add(len);
+                            if pinned_chunks.contains(stem) {
+                                pinned_live_bytes = pinned_live_bytes.saturating_add(len);
+                            }
                         } else if fs::remove_file(&p).is_ok() {
                             removed_chunks += 1;
                             freed_bytes = freed_bytes.saturating_add(len);
@@ -4176,6 +4271,7 @@ impl Vault {
             total_stored_bytes: live_bytes,
             dedup_saved_bytes: total_logical_bytes.saturating_sub(live_bytes),
             object_count: live_present,
+            pinned_stored_bytes: Some(pinned_live_bytes),
             pinned_exceeds_quota: false,
         };
         let catalog = VaultCatalog {
@@ -4233,7 +4329,7 @@ impl Vault {
         };
         if policy.max_total_bytes > 0
             && catalog.stats.total_stored_bytes > policy.max_total_bytes
-            && !(catalog.stats.pinned_exceeds_quota
+            && !(catalog.stats.pinned_exceeds_quota_for(policy.max_total_bytes)
                 && catalog.stats.snapshot_count <= catalog.stats.pinned_count)
         {
             return true;
@@ -4321,6 +4417,7 @@ impl Vault {
         let mut removed_chunks = 0usize;
         let mut freed_bytes = 0u64;
         let mut live_bytes = 0u64;
+        let mut pinned_live_bytes = 0u64;
         let mut live_present = 0usize;
 
         if policy.max_total_bytes > 0 {
@@ -4353,6 +4450,7 @@ impl Vault {
             }
 
             let mut refcounts: HashMap<String, usize> = HashMap::new();
+            let mut pinned_chunks: HashSet<String> = HashSet::new();
             let mut unpinned_candidates: Vec<(u64, String, String, HashSet<String>)> = Vec::new();
             for (doc_id, list) in &per_doc {
                 for manifest in list {
@@ -4360,7 +4458,11 @@ impl Vault {
                     for id in &unique {
                         *refcounts.entry(id.clone()).or_insert(0) += 1;
                     }
-                    if !manifest.meta.pinned {
+                    if manifest.meta.pinned {
+                        for id in &unique {
+                            pinned_chunks.insert(id.clone());
+                        }
+                    } else {
                         unpinned_candidates.push((
                             manifest.meta.created_unix_ms,
                             doc_id.clone(),
@@ -4416,6 +4518,9 @@ impl Vault {
                 if refcounts.get(&stem).copied().unwrap_or(0) > 0 {
                     live_present += 1;
                     live_bytes = live_bytes.saturating_add(len);
+                    if pinned_chunks.contains(&stem) {
+                        pinned_live_bytes = pinned_live_bytes.saturating_add(len);
+                    }
                 } else if fs::remove_file(&p).is_ok() {
                     removed_chunks += 1;
                     freed_bytes = freed_bytes.saturating_add(len);
@@ -4423,10 +4528,15 @@ impl Vault {
             }
         } else {
             let mut live_chunks: HashSet<String> = HashSet::new();
+            let mut pinned_chunks: HashSet<String> = HashSet::new();
             for list in per_doc.values() {
                 for manifest in list {
+                    let is_pinned = manifest.meta.pinned;
                     manifest.payload.for_each_chunk(|id| {
                         live_chunks.insert(id.to_owned());
+                        if is_pinned {
+                            pinned_chunks.insert(id.to_owned());
+                        }
                     });
                 }
             }
@@ -4455,6 +4565,9 @@ impl Vault {
                             if live_chunks.contains(stem) {
                                 live_present += 1;
                                 live_bytes = live_bytes.saturating_add(len);
+                                if pinned_chunks.contains(stem) {
+                                    pinned_live_bytes = pinned_live_bytes.saturating_add(len);
+                                }
                             } else if fs::remove_file(&p).is_ok() {
                                 removed_chunks += 1;
                                 freed_bytes = freed_bytes.saturating_add(len);
@@ -4512,9 +4625,10 @@ impl Vault {
             live_bytes,
         };
         let remaining_stored_bytes = gc.live_bytes;
-        if policy.max_total_bytes > 0 && remaining_stored_bytes > policy.max_total_bytes {
-            pinned_exceeds_quota = true;
-        }
+        pinned_exceeds_quota = policy.max_total_bytes > 0
+            && pinned_count > 0
+            && (pinned_live_bytes > policy.max_total_bytes
+                || (pinned_exceeds_quota && remaining_stored_bytes > policy.max_total_bytes));
 
         let _cat = self.catalog_lock()?;
         let rebuilt = VaultCatalog {
@@ -4528,6 +4642,7 @@ impl Vault {
                 total_stored_bytes: remaining_stored_bytes,
                 dedup_saved_bytes: total_logical_bytes.saturating_sub(remaining_stored_bytes),
                 object_count: live_present,
+                pinned_stored_bytes: Some(pinned_live_bytes),
                 pinned_exceeds_quota,
             },
             docs,

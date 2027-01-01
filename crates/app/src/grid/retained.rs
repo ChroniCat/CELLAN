@@ -1600,7 +1600,7 @@ impl SheetApp {
                 };
                 let tx = match align {
                     Align2::CENTER_CENTER => center_anchor,
-                    Align2::RIGHT_CENTER => w_rect - right_pad,
+                    Align2::RIGHT_CENTER => insets.right_edge(w_rect),
                     _ => usable_left + indent_px,
                 };
                 let fit_bounds = Rect::from_min_max(
@@ -1759,7 +1759,7 @@ impl SheetApp {
                             let raw = center_anchor - (grect.min.x + grect.width() * 0.5);
                             if icon_shift > 0.0 { raw.max(usable_left - grect.min.x) } else { raw }
                         }
-                        Align2::RIGHT_CENTER => w_rect - right_pad - grect.max.x,
+                        Align2::RIGHT_CENTER => insets.right_edge(w_rect) - grect.max.x,
                         _ => usable_left + indent_px - grect.min.x,
                     };
                     let y = if st.valign == 1 {
@@ -1941,7 +1941,7 @@ impl SheetApp {
                             let raw = center_anchor - (grect.min.x + grect.width() * 0.5);
                             if icon_shift > 0.0 { raw.max(usable_left - grect.min.x) } else { raw }
                         }
-                        Align2::RIGHT_CENTER => w_rect - right_pad - grect.max.x,
+                        Align2::RIGHT_CENTER => insets.right_edge(w_rect) - grect.max.x,
                         _ => usable_left + indent_px - grect.min.x,
                     };
                     let fits = underline_code != 2
@@ -1984,6 +1984,7 @@ impl SheetApp {
                             );
                         }
                     }
+                    let mut numeric_overflowed = false;
                     if is_num_display && !st.vertical_text && st.rotation == 0 && st.halign != 4 {
                         let available = insets.numeric_available(w_rect);
                         if g.size().x > available {
@@ -2007,6 +2008,7 @@ impl SheetApp {
                             g = Self::overflow_hashes_cached(
                                 caches, rc.painter, available, &eff_font, color, italic, st.vert_align,
                             );
+                            numeric_overflowed = true;
                         }
                     }
                     let gw = g.size().x;
@@ -2035,7 +2037,10 @@ impl SheetApp {
                                 let raw = center_anchor - gw * 0.5;
                                 if icon_shift > 0.0 { raw.max(usable_left) } else { raw }
                             }
-                            Align2::RIGHT_CENTER => w_rect - right_pad - gw,
+                            Align2::RIGHT_CENTER => {
+                                let raw = insets.right_edge(w_rect) - gw;
+                                if numeric_overflowed { raw.max(icon_shift) } else { raw }
+                            }
                             _ => tx,
                         }
                     };
@@ -2097,6 +2102,10 @@ impl SheetApp {
                             out_chars.push((dx, y0, cg));
                             dx += cw_g + gap;
                         }
+                        let dist_x0 = out_chars.first().map_or(x0, |(fx, _, _)| *fx);
+                        let dist_w = out_chars
+                            .last()
+                            .map_or(gw, |(lx, _, lg)| (*lx + lg.size().x - dist_x0).max(0.0));
                         let spill_lr = if rc.text_spill {
                             depends_on_row_neighbors = true;
                             Self::compute_spill_lr(sh, caches, r, c, align, zoom_scale)
@@ -2109,9 +2118,9 @@ impl SheetApp {
                             spill_lr,
                             underline: underline_code,
                             strikethrough: st.strikethrough,
-                            text_x0: x0,
+                            text_x0: dist_x0,
                             text_y0: y0,
-                            text_w: gw,
+                            text_w: dist_w,
                             text_h: gh,
                         }
                     } else {
@@ -3758,6 +3767,8 @@ mod tests {
         let ctx = egui::Context::default();
         let _ = ctx.run(egui::RawInput::default(), |_| {});
         let mut app = SheetApp::new_with_context(&ctx, None);
+        app.workspace.show_start = false;
+        app.workspace.has_open_workbook = true;
         app.workspace.wb_epoch = 7;
         app.doc_gen = 42;
         {
@@ -3796,109 +3807,72 @@ mod tests {
             });
         }
 
-        let sh_id = app.wb.sheet(0).identity;
-        let sh_ver = app.wb.sheet(0).cell_version().clone();
-        app.caches.cf_inputs.activate_sheet_for_doc(
-            sh_id,
-            app.workspace.wb_epoch,
-            app.doc_uid,
-            app.doc_gen,
-            app.wb.coord_epoch(),
-            &sh_ver,
-            app.wb.date_system,
-            &mut app.caches.cf_stats,
-            &mut app.caches.cf_cache,
-            &mut app.caches.cf_stats_gen,
-        );
-        let mut epoch = grid_render_cache::CellCacheEpoch {
-            sheet_id: sh_id,
-            doc_uid: app.doc_uid,
-            coord_epoch: app.wb.coord_epoch(),
-            doc_gen: app.doc_gen,
-            cells: sh_ver.clone(),
-            style_rev: app.wb.sheet(0).display_style_revision(),
-            styles_len: app.wb.styles.len(),
-            cf_gen: app.caches.cf_inputs.generation,
-            cols_rev: app.wb.sheet(0).cols.revision(),
-            rows_rev: app.wb.sheet(0).rows.revision(),
-            hidden_cols_rev: app.wb.sheet(0).hidden_cols.revision(),
-            font_zoom_bits: 1.0f32.to_bits(),
-            layout_zoom_bits: 1.0f32.to_bits(),
-            paint_scale_bits: 1.0f32.to_bits(),
-            show_formulas: false,
-            protected: false,
-            date_system: app.wb.date_system,
-            text_spill: true,
-            fonts_gen: 0,
-            font_atlas: grid_render_cache::FontAtlasId::current(&ctx),
-            tables_fp: 0,
-            pivots_fp: 0,
-            sparklines_len: 0,
-            theme: 0,
-            tabular_nums: false,
-            filter_fp: None,
+        let paint_grid = |app: &mut SheetApp| {
+            let input = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(
+                    egui::pos2(0.0, 0.0),
+                    Vec2::new(800.0, 400.0),
+                )),
+                ..Default::default()
+            };
+            let _ = ctx.run(input, |ctx| {
+                egui::CentralPanel::default()
+                    .frame(egui::Frame::NONE)
+                    .show(ctx, |ui| app.draw_grid_pane(ui, ctx, false));
+            });
         };
-        app.caches
+
+        // 1) Paint the real grid first so A1..A4 genuinely enter `caches.cf_inputs.grid.cells`!
+        paint_grid(&mut app);
+        assert!(
+            !app.caches.cf_inputs.grid.cells.is_empty(),
+            "real grid paint must populate RetainedGridCache::cells"
+        );
+        let cached_a1 = app
+            .caches
             .cf_inputs
             .grid
-            .ensure_epoch_with_sheet(&epoch, Some(app.wb.sheet(0)));
+            .cells
+            .get(&(0, 0))
+            .expect("A1 (0, 0) must be present in grid.cells after real paint");
+        assert!(
+            matches!(cached_a1.text, grid_render_cache::PreparedText::Single { .. }),
+            "A1 shadowed by higher-priority non-pill rule 0 must cache plain Single text"
+        );
+        let cached_a2 = app
+            .caches
+            .cf_inputs
+            .grid
+            .cells
+            .get(&(1, 0))
+            .expect("A2 (1, 0) must be present in grid.cells after real paint");
+        assert!(
+            matches!(cached_a2.text, grid_render_cache::PreparedText::Pills(_)),
+            "A2 covered by pill rule 5 must cache PreparedText::Pills in grid.cells"
+        );
+        let cached_a4 = app
+            .caches
+            .cf_inputs
+            .grid
+            .cells
+            .get(&(3, 0))
+            .expect("A4 (3, 0) must be present in grid.cells after real paint");
+        assert!(
+            matches!(cached_a4.text, grid_render_cache::PreparedText::Pills(_)),
+            "A4 covered by pill rule 5 must cache PreparedText::Pills in grid.cells"
+        );
 
-        // Populate `caches.cf_inputs.dv_index` via `main.rs::dv_find_cached` first.
-        assert!(app.dv_find_cached(app.wb.sheet(0), 1, 0).is_some_and(|d| d.pill_style));
-        let key_after_main = app
+        let key_after_retained = app
             .caches
             .cf_inputs
             .dv_index
             .borrow()
             .as_ref()
-            .expect("dv_index populated")
+            .expect("real grid paint must populate dv_index")
             .key;
-
-        // Render via `retained.rs::build_prepared_cell` -> MUST hit the exact same DvIndexCacheKey!
-        let painter = ctx.layer_painter(egui::LayerId::background());
-        let cf_map = std::collections::HashMap::new();
-        let error_marks = std::collections::HashSet::new();
-        let locks = sheetcore::sync::LockTable::new(30_000);
-        let light = theme::palette_for(theme::AppTheme::Light);
-        let rect = Rect::from_min_size(egui::pos2(0.0, 0.0), Vec2::new(100.0, 22.0));
-        {
-            let rc = CellRenderCtx {
-                wb: &app.wb,
-                sheet_idx: 0,
-                layout_zoom: 1.0,
-                font_zoom: 1.0,
-                paint_scale: 1.0,
-                show_formulas: false,
-                text_spill: true,
-                tabular_nums: false,
-                ec_bg: false,
-                ec_color: Color32::GREEN,
-                error_marks: &error_marks,
-                net_site: None,
-                locks: &locks,
-                has_notes: false,
-                has_spanned_links: false,
-                cf_map: &cf_map,
-                grid_pal: light,
-                painter: &painter,
-                live_preview: None,
-                preview_rects: &[],
-                preview_table_rect: None,
-            };
-            let cell_row0 =
-                SheetApp::build_prepared_cell(&rc, &mut app.caches.cf_inputs, rect, 0, 0, None);
-            assert!(
-                !matches!(cell_row0.text, grid_render_cache::PreparedText::Pills(_)),
-                "row 0 shadowed by higher-priority non-pill rule 0 must not render pills"
-            );
-            let cell_row1 =
-                SheetApp::build_prepared_cell(&rc, &mut app.caches.cf_inputs, rect, 1, 0, None);
-            assert!(
-                matches!(cell_row1.text, grid_render_cache::PreparedText::Pills(_)),
-                "row 1 covered by pill rule 5 must render pills"
-            );
-        }
-        let key_after_retained = app
+        // Verify `main.rs::dv_find_cached` hits the exact same DvIndexCacheKey without thrashing!
+        assert!(app.dv_find_cached(app.wb.sheet(0), 1, 0).is_some_and(|d| d.pill_style));
+        let key_after_main = app
             .caches
             .cf_inputs
             .dv_index
@@ -3911,9 +3885,10 @@ mod tests {
             "M18: retained.rs and main.rs must share identical DvIndexCacheKey without thrashing"
         );
 
-        // Now expand higher-priority non-pill rule 0 to cover rows 0..=2 (shadowing row 1)!
+        // 2) Expand higher-priority non-pill rule 0 to cover rows 0..=2 (shadowing A2 at (1, 0))!
         let fp_before = crate::option_pills::dv_pill_fingerprint(&app.wb.sheet(0).dv);
         app.wb.sheet_mut(0).dv[0].ranges = vec![(0, 0, 2, 0)];
+        app.wb.sheet_mut(0).dv_dirty = true;
         app.doc_gen += 1;
         let fp_after = crate::option_pills::dv_pill_fingerprint(&app.wb.sheet(0).dv);
         assert_ne!(
@@ -3921,59 +3896,60 @@ mod tests {
             "M18: modifying higher-priority non-pill DV range must change dv_pill_fingerprint"
         );
 
-        epoch.doc_gen = app.doc_gen;
-        app.caches.cf_inputs.activate_sheet_for_doc(
-            sh_id,
-            app.workspace.wb_epoch,
-            app.doc_uid,
-            app.doc_gen,
-            app.wb.coord_epoch(),
-            &sh_ver,
-            app.wb.date_system,
-            &mut app.caches.cf_stats,
-            &mut app.caches.cf_cache,
-            &mut app.caches.cf_stats_gen,
+        // Confirm A2 is still cached in grid.cells right before invalidation so `is_empty()` proves real eviction.
+        assert!(
+            app.caches.cf_inputs.grid.cells.contains_key(&(1, 0)),
+            "A2 must still be in grid.cells prior to invalidation"
         );
+        let mut next_epoch = app
+            .caches
+            .cf_inputs
+            .grid
+            .epoch
+            .clone()
+            .expect("real paint must record CellCacheEpoch");
+        next_epoch.doc_gen = app.doc_gen;
         app.caches
             .cf_inputs
             .grid
-            .ensure_epoch_with_sheet(&epoch, Some(app.wb.sheet(0)));
+            .ensure_epoch_with_sheet(&next_epoch, Some(app.wb.sheet(0)));
         assert!(
             app.caches.cf_inputs.grid.cells.is_empty(),
-            "M18: RetainedGridCache must clear cached pill cells when non-pill DV precedence changes"
+            "M18: RetainedGridCache must evict populated pill cells when non-pill DV precedence changes"
         );
 
-        let rc2 = CellRenderCtx {
-            wb: &app.wb,
-            sheet_idx: 0,
-            layout_zoom: 1.0,
-            font_zoom: 1.0,
-            paint_scale: 1.0,
-            show_formulas: false,
-            text_spill: true,
-            tabular_nums: false,
-            ec_bg: false,
-            ec_color: Color32::GREEN,
-            error_marks: &error_marks,
-            net_site: None,
-            locks: &locks,
-            has_notes: false,
-            has_spanned_links: false,
-            cf_map: &cf_map,
-            grid_pal: light,
-            painter: &painter,
-            live_preview: None,
-            preview_rects: &[],
-            preview_table_rect: None,
-        };
-        let cell_row1_shadowed =
-            SheetApp::build_prepared_cell(&rc2, &mut app.caches.cf_inputs, rect, 1, 0, None);
+        // 3) Repaint the real grid and verify A2 transitions from Pills to plain text while unshadowed A4 stays Pills.
+        paint_grid(&mut app);
+        let cached_a2_after = app
+            .caches
+            .cf_inputs
+            .grid
+            .cells
+            .get(&(1, 0))
+            .expect("A2 (1, 0) must be repopulated in grid.cells after repaint");
         assert!(
-            !matches!(
-                cell_row1_shadowed.text,
-                grid_render_cache::PreparedText::Pills(_)
-            ),
-            "M18: row 1 must stop rendering pills once higher-priority non-pill rule 0 shadows it"
+            matches!(cached_a2_after.text, grid_render_cache::PreparedText::Single { .. }),
+            "M18: A2 must transition to plain Single text once higher-priority non-pill rule 0 shadows it"
+        );
+        assert!(
+            !matches!(cached_a2_after.text, grid_render_cache::PreparedText::Pills(_)),
+            "M18: A2 must stop rendering pills once shadowed"
+        );
+        let cached_a4_after = app
+            .caches
+            .cf_inputs
+            .grid
+            .cells
+            .get(&(3, 0))
+            .expect("A4 (3, 0) must be repopulated in grid.cells after repaint");
+        assert!(
+            matches!(cached_a4_after.text, grid_render_cache::PreparedText::Pills(_)),
+            "unshadowed A4 must continue caching PreparedText::Pills"
+        );
+        assert!(
+            app.dv_find_cached(app.wb.sheet(0), 1, 0)
+                .is_some_and(|d| !d.pill_style),
+            "dv_find_cached must also reflect non-pill rule 0 precedence on A2"
         );
     }
 }

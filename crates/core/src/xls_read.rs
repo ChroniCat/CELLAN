@@ -122,16 +122,128 @@ fn next_record<'a>(stream: &'a [u8], pos: &mut usize) -> Result<(u16, &'a [u8])>
     Ok((typ, body))
 }
 
+const CANCEL_RECORD_STRIDE: usize = 256;
+
+/// Panic-safe cancellation bridge that polls a potentially non-`Sync` `cancelled` closure
+/// exclusively on the main thread while scoped worker threads decode BIFF worksheets in parallel.
+struct ParallelCancelBridge {
+    cancelled: std::sync::atomic::AtomicBool,
+    state: std::sync::Mutex<CancelBridgeState>,
+    main_cv: std::sync::Condvar,
+    worker_cv: std::sync::Condvar,
+}
+
+struct CancelBridgeState {
+    remaining_workers: usize,
+    req_seq: usize,
+    ack_seq: usize,
+}
+
+impl ParallelCancelBridge {
+    fn new(workers: usize) -> Self {
+        Self {
+            cancelled: std::sync::atomic::AtomicBool::new(false),
+            state: std::sync::Mutex::new(CancelBridgeState {
+                remaining_workers: workers,
+                req_seq: 0,
+                ack_seq: 0,
+            }),
+            main_cv: std::sync::Condvar::new(),
+            worker_cv: std::sync::Condvar::new(),
+        }
+    }
+
+    #[inline]
+    fn is_cancelled_fast(&self) -> bool {
+        self.cancelled.load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    fn poll_from_worker(&self) -> bool {
+        if self.is_cancelled_fast() {
+            return true;
+        }
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if self.is_cancelled_fast() {
+            return true;
+        }
+        st.req_seq += 1;
+        let my_seq = st.req_seq;
+        self.main_cv.notify_one();
+        while st.ack_seq < my_seq && !self.is_cancelled_fast() {
+            st = self.worker_cv.wait(st).unwrap_or_else(|e| e.into_inner());
+        }
+        self.is_cancelled_fast()
+    }
+
+    fn worker_done(&self) {
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        st.remaining_workers = st.remaining_workers.saturating_sub(1);
+        self.main_cv.notify_one();
+    }
+
+    fn drive_on_main(&self, cancel_fn: &dyn Fn() -> bool) {
+        struct MainPanicGuard<'a>(&'a ParallelCancelBridge);
+        impl Drop for MainPanicGuard<'_> {
+            fn drop(&mut self) {
+                if std::thread::panicking() {
+                    self.0
+                        .cancelled
+                        .store(true, std::sync::atomic::Ordering::Release);
+                    let mut st = self.0.state.lock().unwrap_or_else(|e| e.into_inner());
+                    st.ack_seq = st.req_seq;
+                    self.0.worker_cv.notify_all();
+                }
+            }
+        }
+        let _panic_guard = MainPanicGuard(self);
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        while st.remaining_workers > 0 {
+            if st.req_seq > st.ack_seq {
+                let target = st.req_seq;
+                if self.is_cancelled_fast() {
+                    st.ack_seq = target;
+                    self.worker_cv.notify_all();
+                    continue;
+                }
+                drop(st);
+                let hit = cancel_fn();
+                st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                if hit {
+                    self.cancelled
+                        .store(true, std::sync::atomic::Ordering::Release);
+                }
+                st.ack_seq = target;
+                self.worker_cv.notify_all();
+            } else {
+                st = self.main_cv.wait(st).unwrap_or_else(|e| e.into_inner());
+            }
+        }
+    }
+}
+
+struct CancelWorkerGuard<'a>(&'a ParallelCancelBridge);
+impl Drop for CancelWorkerGuard<'_> {
+    fn drop(&mut self) {
+        self.0.worker_done();
+    }
+}
+
 fn scan_sheet_records(
     stream: &[u8],
     start: usize,
     worksheet: bool,
+    cancelled: Option<&dyn Fn() -> bool>,
     mut visit: impl FnMut(u16, &[u8]),
 ) -> Result<()> {
     check_sheet_bof(stream, start, worksheet)?;
     let mut pos = start;
     let mut depth = 0usize;
+    let mut records = 0usize;
     loop {
+        records += 1;
+        if (records & (CANCEL_RECORD_STRIDE - 1)) == 0 && cancelled.is_some_and(|f| f()) {
+            bail!("已取消打开");
+        }
         let (typ, body) = next_record(stream, &mut pos)?;
         visit(typ, body);
         match typ {
@@ -178,7 +290,7 @@ pub(crate) fn validate_biff8_for_fallback(stream: &[u8]) -> Result<()> {
     for (idx, &(start, worksheet)) in slots.iter().enumerate() {
         let limit = slots.get(idx + 1).map_or(stream.len(), |slot| slot.0);
         check_sheet_bounds(start, limit, globals_end, stream.len())?;
-        scan_sheet_records(&stream[..limit], start, worksheet, |_, _| {})?;
+        scan_sheet_records(&stream[..limit], start, worksheet, None, |_, _| {})?;
     }
     Ok(())
 }
@@ -1473,6 +1585,7 @@ fn parse_biff_worksheet_slot(
     filter_db_range: Option<(u32, u32, u32, u32)>,
     palette: &[[u8; 3]; 64],
     theme_palette: &[[u8; 3]],
+    cancelled: Option<&dyn Fn() -> bool>,
 ) -> Result<SlotPassResult> {
     check_sheet_bof(stream, start, true)?;
     let style_id = |ixfe: u16| -> u16 { xf_ids.get(ixfe as usize).copied().unwrap_or(0) };
@@ -1527,7 +1640,12 @@ fn parse_biff_worksheet_slot(
     let mut cur_page: Option<u32> = None;
 
     let mut p = start;
+    let mut rec_count = 0usize;
     while p + 4 <= limit {
+        rec_count += 1;
+        if (rec_count & (CANCEL_RECORD_STRIDE - 1)) == 0 && cancelled.is_some_and(|f| f()) {
+            bail!("已取消打开");
+        }
         let bs = p + 4;
         let mut be = p;
         let (typ, body) = next_record(stream, &mut be)?;
@@ -2341,6 +2459,9 @@ fn parse_biff_worksheet_slot(
     if !saw_worksheet_eof {
         bail!("工作表子流截断或缺少 EOF");
     }
+    if cancelled.is_some_and(|f| f()) {
+        bail!("已取消打开");
+    }
     if pending_string.take().is_some() {
         missing_cached_string = true;
     }
@@ -2352,7 +2473,12 @@ fn parse_biff_worksheet_slot(
         (u32, u32, usize, usize),
         Option<std::sync::Arc<crate::refs::SharedFormulaTemplate>>,
     > = HashMap::new();
-    for (r, c, ar, ac) in pending_ptg_exp {
+    for (ptg_idx, (r, c, ar, ac)) in pending_ptg_exp.into_iter().enumerate() {
+        if (ptg_idx & (CANCEL_RECORD_STRIDE - 1)) == (CANCEL_RECORD_STRIDE - 1)
+            && cancelled.is_some_and(|f| f())
+        {
+            bail!("已取消打开");
+        }
         let resolved_shared = shared_formulas
             .get(&(ar, ac))
             .map(|(origin, rgce, rgcb)| (*origin, rgce.as_ref(), rgcb.as_ref()))
@@ -2775,8 +2901,16 @@ fn read_biff8_masked(
     let mut cur_xct: Option<(usize, usize, usize)> = None;
 
     // ---- Pass 1: Workbook Globals (0 .. first EOF) ----
+    if cancelled.is_some_and(|f| f()) {
+        bail!("已取消打开");
+    }
     let mut i = 0usize;
+    let mut globals_records = 0usize;
     while i + 4 <= stream.len() {
+        globals_records += 1;
+        if (globals_records & (CANCEL_RECORD_STRIDE - 1)) == 0 && cancelled.is_some_and(|f| f()) {
+            bail!("已取消打开");
+        }
         let typ = u16le(stream, i).unwrap();
         let len = u16le(stream, i + 2).unwrap() as usize;
         let body_start = i + 4;
@@ -3086,7 +3220,12 @@ fn read_biff8_masked(
     let mut sheet_filter_ranges: Vec<Option<(u32, u32, u32, u32)>> = vec![None; wb.sheets.len()];
     if !raw_names.is_empty() {
         let mut name_scratch = DecodeScratch::new();
-        for (idx, payload) in raw_names {
+        for (name_ord, (idx, payload)) in raw_names.into_iter().enumerate() {
+            if (name_ord & (CANCEL_RECORD_STRIDE - 1)) == (CANCEL_RECORD_STRIDE - 1)
+                && cancelled.is_some_and(|f| f())
+            {
+                bail!("已取消打开");
+            }
             if crate::xls_formula::is_passive_future_function_name(&payload) {
                 continue;
             }
@@ -3227,8 +3366,11 @@ fn read_biff8_masked(
     // Scan non-worksheet substreams (chart/macro) first for deterministic diagnostics.
     for &(start, limit, ws_idx) in &slot_bounds {
         if ws_idx.is_none() {
+            if cancelled.is_some_and(|f| f()) {
+                bail!("已取消打开");
+            }
             let sub = &stream[..limit];
-            scan_sheet_records(sub, start, false, |typ, body| {
+            scan_sheet_records(sub, start, false, cancelled, |typ, body| {
                 if typ == RSTRING {
                     text_issues.insert("RSTRING 分段格式");
                 } else if matches!(typ, DVAL | DV) {
@@ -3249,6 +3391,9 @@ fn read_biff8_masked(
     let mut slot_results: Vec<Option<SlotPassResult>> = (0..slot_bounds.len()).map(|_| None).collect();
 
     if ws_slot_count >= 2 && total_ws_bytes >= 64 * 1024 {
+        if cancelled.is_some_and(|f| f()) {
+            bail!("已取消打开");
+        }
         let mut ws_tasks: Vec<(usize, usize, usize, usize, Sheet)> = Vec::with_capacity(ws_slot_count);
         let mut sheet_slots: Vec<Option<Sheet>> = wb.sheets.drain(..).map(Some).collect();
         for (slot_idx, &(start, limit, ws_idx)) in slot_bounds.iter().enumerate() {
@@ -3269,6 +3414,7 @@ fn read_biff8_masked(
             ws_tasks.into_iter().map(|t| std::sync::Mutex::new(Some(t))).collect();
         let out_slots: Vec<std::sync::Mutex<Option<Result<(usize, usize, Sheet, SlotPassResult)>>>> =
             (0..task_slots.len()).map(|_| std::sync::Mutex::new(None)).collect();
+        let cancel_bridge = cancelled.map(|_| ParallelCancelBridge::new(workers));
 
         std::thread::scope(|s| {
             for _ in 0..workers {
@@ -3284,38 +3430,60 @@ fn read_biff8_masked(
                 let sheet_filter_ranges = &sheet_filter_ranges;
                 let palette = &palette;
                 let theme_palette = &theme_palette;
-                s.spawn(move || loop {
-                    let ti = next_task.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                    if ti >= task_slots.len() {
-                        break;
+                let cancel_bridge = cancel_bridge.as_ref();
+                s.spawn(move || {
+                    let _worker_guard = cancel_bridge.map(CancelWorkerGuard);
+                    let worker_cancel_fn = || cancel_bridge.is_some_and(ParallelCancelBridge::poll_from_worker);
+                    let worker_cancel: Option<&dyn Fn() -> bool> =
+                        cancel_bridge.map(|_| &worker_cancel_fn as &dyn Fn() -> bool);
+                    loop {
+                        if cancel_bridge.is_some_and(ParallelCancelBridge::poll_from_worker) {
+                            break;
+                        }
+                        let ti = next_task.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        if ti >= task_slots.len() {
+                            break;
+                        }
+                        let Some((slot_idx, start, limit, wi, mut sh)) =
+                            task_slots[ti].lock().unwrap().take()
+                        else {
+                            continue;
+                        };
+                        let res = parse_biff_worksheet_slot(
+                            &stream[..limit],
+                            start,
+                            limit,
+                            wi,
+                            &mut sh,
+                            xf_ids,
+                            sst,
+                            sst_formats,
+                            formula_ctx,
+                            resolved_fonts,
+                            text_fonts_mutex,
+                            retain_fonts,
+                            sheet_filter_ranges[wi],
+                            palette,
+                            theme_palette,
+                            worker_cancel,
+                        )
+                        .map(|r| (slot_idx, wi, sh, r));
+                        *out_slots[ti].lock().unwrap() = Some(res);
                     }
-                    let Some((slot_idx, start, limit, wi, mut sh)) =
-                        task_slots[ti].lock().unwrap().take()
-                    else {
-                        continue;
-                    };
-                    let res = parse_biff_worksheet_slot(
-                        &stream[..limit],
-                        start,
-                        limit,
-                        wi,
-                        &mut sh,
-                        xf_ids,
-                        sst,
-                        sst_formats,
-                        formula_ctx,
-                        resolved_fonts,
-                        text_fonts_mutex,
-                        retain_fonts,
-                        sheet_filter_ranges[wi],
-                        palette,
-                        theme_palette,
-                    )
-                    .map(|r| (slot_idx, wi, sh, r));
-                    *out_slots[ti].lock().unwrap() = Some(res);
                 });
             }
+            if let (Some(bridge), Some(cancel_fn)) = (cancel_bridge.as_ref(), cancelled) {
+                bridge.drive_on_main(cancel_fn);
+            }
         });
+
+        if cancel_bridge
+            .as_ref()
+            .is_some_and(ParallelCancelBridge::is_cancelled_fast)
+            || cancelled.is_some_and(|f| f())
+        {
+            bail!("已取消打开");
+        }
 
         let mut restored: Vec<Option<Sheet>> = sheet_slots
             .into_iter()
@@ -3361,6 +3529,7 @@ fn read_biff8_masked(
                 sheet_filter_ranges[wi],
                 &palette,
                 &theme_palette,
+                cancelled,
             )?;
             slot_results[slot_idx] = Some(pass_res);
         }
@@ -3442,6 +3611,9 @@ fn read_biff8_masked(
     missing.extend(text_issues);
     if !values_complete {
         missing.insert("未完整读取的单元格值或样式记录");
+    }
+    if cancelled.is_some_and(|f| f()) {
+        bail!("已取消打开");
     }
     Ok(Some(BiffLoadResult {
         workbook: wb,

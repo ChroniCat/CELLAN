@@ -2236,6 +2236,16 @@ pub fn export_filtered_xlsx_file_cancelable<'a>(
 
     let mut projected = sheetcore::model::FilteredSheetBuilder::new(src_sh, &kept_rows, header_rows);
 
+    // Precompute the ending source row of each contiguous ascending run in `kept_rows`
+    // (indexed by `dst_r`) so merge and multi-row picture contiguity checks stay O(1)
+    // instead of rescanning `O(cols * rows)`.
+    let mut run_end = kept_rows.clone();
+    for i in (1..kept_rows.len()).rev() {
+        if kept_rows[i - 1].checked_add(1) == Some(kept_rows[i]) {
+            run_end[i - 1] = run_end[i];
+        }
+    }
+
     // Group kept rows by 256-row page bands so we never scan irrelevant pages of a huge sheet.
     const PAGE_ROWS: u32 = 256;
     let mut kept_by_page: BTreeMap<u32, Vec<(u32, u32)>> = BTreeMap::new();
@@ -2287,6 +2297,7 @@ pub fn export_filtered_xlsx_file_cancelable<'a>(
     );
     let mut copied_cells = 0usize;
     let mut scanned_cells = 0usize;
+    let mut populated_by_col: HashMap<u32, Vec<u32>> = HashMap::new();
 
     for (&_page_idx, page_rows) in &kept_by_page {
         if is_cancelled(cancel) {
@@ -2313,6 +2324,7 @@ pub fn export_filtered_xlsx_file_cancelable<'a>(
             if copied_cells > MAX_XLSX_EXPORT_CELLS {
                 return Err(limit_error());
             }
+            populated_by_col.entry(c).or_default().push(pos.row);
             let cell = view.to_cell();
             if let Some(rows) = &formula_rows
                 && let Some(text) = cell.formula.as_deref()
@@ -2387,34 +2399,62 @@ pub fn export_filtered_xlsx_file_cancelable<'a>(
                 .flatten();
             projected.push_cell(dst_r, c, out_cell, rich);
         }
+    }
 
-        // 2. Explicit cell styles in this 256-row band via compressed style runs.
+    // 2a. Pre-check empty explicitly-formatted cell budget in O(style runs * log 256)
+    //     BEFORE expanding or allocating any styles on the destination sheet.
+    for rows in populated_by_col.values_mut() {
+        rows.sort_unstable();
+    }
+    let mut style_precheck_steps = 0usize;
+    let mut style_budget_exceeded = false;
+    let mut style_cancelled = false;
+    for (&_page_idx, page_rows) in &kept_by_page {
+        if is_cancelled(cancel) {
+            return Err(cancelled_guard_error());
+        }
+        touch_progress(progress);
+        let band_lo = page_rows[0].0;
+        let band_hi = page_rows[page_rows.len() - 1].0;
         src_sh
             .styles
-            .visit_rect_style_runs((band_lo, 0, band_hi, 16_383), |c, run_lo, run_hi, sid| {
+            .visit_rect_style_runs((band_lo, 0, band_hi, 16_383), |c, run_lo, run_hi, _sid| {
+                style_precheck_steps += 1;
+                #[cfg(test)]
+                filtered_export_test_hooks::record_style_precheck_step(cancel);
+                if style_precheck_steps & 255 == 0 && is_cancelled(cancel) {
+                    style_cancelled = true;
+                    return std::ops::ControlFlow::Break(());
+                }
                 let start = page_rows.partition_point(|&(src_r, _)| src_r < run_lo);
-                for &(src_r, dst_r) in &page_rows[start..] {
-                    if src_r > run_hi {
-                        break;
-                    }
-                    // Empty, explicitly formatted cells are physical output cells,
-                    // including General over an inherited column/row format.
-                    if !src_sh.contains(src_r, c) {
-                        copied_cells += 1;
-                        if copied_cells > MAX_XLSX_EXPORT_CELLS {
-                            return std::ops::ControlFlow::Break(());
-                        }
-                    }
-                    if copied_cells & 2047 == 0 && is_cancelled(cancel) {
-                        return std::ops::ControlFlow::Break(());
-                    }
-                    projected.push_style(dst_r, c, sid);
+                let end = start + page_rows[start..].partition_point(|&(src_r, _)| src_r <= run_hi);
+                let kept_in_run = end - start;
+                if kept_in_run == 0 {
+                    return std::ops::ControlFlow::Continue(());
+                }
+                let populated_in_run = populated_by_col.get(&c).map_or(0, |pop_rows| {
+                    let p_lo = pop_rows.partition_point(|&r| r < run_lo);
+                    let p_hi = p_lo + pop_rows[p_lo..].partition_point(|&r| r <= run_hi);
+                    p_hi - p_lo
+                });
+                // Empty, explicitly formatted cells are physical output cells,
+                // including General over an inherited column/row format.
+                let empty_styled = kept_in_run.saturating_sub(populated_in_run);
+                copied_cells = copied_cells.saturating_add(empty_styled);
+                if copied_cells > MAX_XLSX_EXPORT_CELLS {
+                    style_budget_exceeded = true;
+                    return std::ops::ControlFlow::Break(());
                 }
                 std::ops::ControlFlow::Continue(())
             });
-        if is_cancelled(cancel) { return Err(cancelled_guard_error()); }
-        if copied_cells > MAX_XLSX_EXPORT_CELLS { return Err(limit_error()); }
+        if style_cancelled || is_cancelled(cancel) {
+            return Err(cancelled_guard_error());
+        }
+        if style_budget_exceeded {
+            return Err(limit_error());
+        }
     }
+
     for (src, dst_r, shape) in retained_outputs {
         if is_cancelled(cancel) {
             return Err(cancelled_guard_error());
@@ -2422,6 +2462,49 @@ pub fn export_filtered_xlsx_file_cancelable<'a>(
         projected.push_formula_output(src_sh, src, dst_r, shape, fixed.contains_key(&src));
     }
     let mut dst_sh = projected.finish();
+
+    // 2b. Copy explicit cell styles as compressed destination column runs via `insert_rect`
+    //     instead of expanding cell-by-cell.
+    let mut style_write_steps = 0usize;
+    let mut style_write_cancelled = false;
+    for (&_page_idx, page_rows) in &kept_by_page {
+        if is_cancelled(cancel) {
+            return Err(cancelled_guard_error());
+        }
+        touch_progress(progress);
+        let band_lo = page_rows[0].0;
+        let band_hi = page_rows[page_rows.len() - 1].0;
+        src_sh
+            .styles
+            .visit_rect_style_runs((band_lo, 0, band_hi, 16_383), |c, run_lo, run_hi, sid| {
+                let start = page_rows.partition_point(|&(src_r, _)| src_r < run_lo);
+                let end = start + page_rows[start..].partition_point(|&(src_r, _)| src_r <= run_hi);
+                let slice = &page_rows[start..end];
+                let mut idx = 0usize;
+                while idx < slice.len() {
+                    style_write_steps += 1;
+                    #[cfg(test)]
+                    filtered_export_test_hooks::record_style_write_run(cancel);
+                    if style_write_steps & 255 == 0 && is_cancelled(cancel) {
+                        style_write_cancelled = true;
+                        return std::ops::ControlFlow::Break(());
+                    }
+                    let dst_lo = slice[idx].1;
+                    let mut dst_hi = dst_lo;
+                    idx += 1;
+                    while idx < slice.len() && slice[idx].1 == dst_hi + 1 {
+                        dst_hi = slice[idx].1;
+                        idx += 1;
+                    }
+                    dst_sh.styles.insert_rect(dst_lo, c, dst_hi, c, sid);
+                    dst_sh.styles_dirty = true;
+                }
+                std::ops::ControlFlow::Continue(())
+            });
+        if style_write_cancelled || is_cancelled(cancel) {
+            return Err(cancelled_guard_error());
+        }
+    }
     let native_copied = if include_images {
         src_wb
             .project_native_images(
@@ -2449,39 +2532,42 @@ pub fn export_filtered_xlsx_file_cancelable<'a>(
     };
 
     // Preserve merged cell ranges lying wholly within header or a contiguous block of kept rows.
-    // Sort candidate merges and sweep with an active-row set to avoid O(M^2) overlap checks.
+    // Use precomputed `run_end` for O(1) contiguity checks per merge and sort+sweep for overlaps.
     if is_cancelled(cancel) {
         return Err(cancelled_guard_error());
     }
     touch_progress(progress);
+    let contiguous_dst_span = |r_lo: u32, r_hi: u32| -> Option<(u32, u32)> {
+        let &dst_r1 = src_to_dst.get(&r_lo)?;
+        if r_hi < r_lo || run_end[dst_r1 as usize] < r_hi {
+            return None;
+        }
+        Some((dst_r1, dst_r1 + (r_hi - r_lo)))
+    };
     let mut cand_merges: Vec<(u32, u32, u32, u32)> = Vec::new();
     for (idx, &(r1, c1, r2, c2)) in src_sh.merges.iter().enumerate() {
-        if idx & 2047 == 0 && is_cancelled(cancel) {
+        if idx & 255 == 0 && is_cancelled(cancel) {
             return Err(cancelled_guard_error());
         }
+        #[cfg(test)]
+        filtered_export_test_hooks::record_merge_probe(cancel);
         let (r_lo, r_hi) = (r1.min(r2), r1.max(r2));
         let (c_lo, c_hi) = (c1.min(c2), c1.max(c2));
-        let Some(&dst_r1) = src_to_dst.get(&r_lo) else {
+        let Some((dst_r1, dst_r2)) = contiguous_dst_span(r_lo, r_hi) else {
             continue;
         };
-        let Some(&dst_r2) = src_to_dst.get(&r_hi) else {
-            continue;
-        };
-        let span = r_hi - r_lo;
-        if dst_r2 < dst_r1 || dst_r2 - dst_r1 != span {
-            continue;
-        }
-        let contiguous =
-            (0..=span).all(|off| src_to_dst.get(&(r_lo + off)) == Some(&(dst_r1 + off)));
-        if !contiguous {
-            continue;
-        }
         cand_merges.push((dst_r1, c_lo, dst_r2, c_hi));
+    }
+    if is_cancelled(cancel) {
+        return Err(cancelled_guard_error());
     }
     cand_merges.sort_unstable_by_key(|&(r1, c1, r2, c2)| (r1, c1, r2, c2));
     let mut dst_merges: Vec<(u32, u32, u32, u32)> = Vec::with_capacity(cand_merges.len());
     let mut active_merges: Vec<(u32, u32, u32, u32)> = Vec::new();
-    for cand in cand_merges {
+    for (idx, cand) in cand_merges.into_iter().enumerate() {
+        if idx & 255 == 0 && is_cancelled(cancel) {
+            return Err(cancelled_guard_error());
+        }
         active_merges.retain(|m| m.2 >= cand.0);
         if active_merges
             .iter()
@@ -2518,40 +2604,15 @@ pub fn export_filtered_xlsx_file_cancelable<'a>(
                 (dst_r, c1, dst_r, c2)
             } else if r2 > r1 && pic.off[3] == 0 {
                 // Half-open [r1, r2) spans visual rows r1..=(r2 - 1)
-                let last_vis = r2 - 1;
-                let Some(&dst_r1) = src_to_dst.get(&r1) else {
+                let Some((dst_r1, _)) = contiguous_dst_span(r1, r2 - 1) else {
                     continue;
                 };
-                let Some(&dst_last) = src_to_dst.get(&last_vis) else {
-                    continue;
-                };
-                let span = last_vis - r1;
-                if dst_last < dst_r1 || dst_last - dst_r1 != span {
-                    continue;
-                }
-                let contiguous =
-                    (0..=span).all(|off| src_to_dst.get(&(r1 + off)) == Some(&(dst_r1 + off)));
-                if !contiguous {
-                    continue;
-                }
                 (dst_r1, c1, dst_r1 + (r2 - r1), c2)
             } else if r2 > r1 {
                 // Inclusive multi-row range r1..=r2 (positive dy2 in row r2)
-                let Some(&dst_r1) = src_to_dst.get(&r1) else {
+                let Some((dst_r1, dst_r2)) = contiguous_dst_span(r1, r2) else {
                     continue;
                 };
-                let Some(&dst_r2) = src_to_dst.get(&r2) else {
-                    continue;
-                };
-                let span = r2 - r1;
-                if dst_r2 < dst_r1 || dst_r2 - dst_r1 != span {
-                    continue;
-                }
-                let contiguous =
-                    (0..=span).all(|off| src_to_dst.get(&(r1 + off)) == Some(&(dst_r1 + off)));
-                if !contiguous {
-                    continue;
-                }
                 (dst_r1, c1, dst_r2, c2)
             } else {
                 continue;
@@ -3762,5 +3823,310 @@ mod save_ocr_h20_tests {
         .expect_err("H20: guest lacking host open password must be refused");
         assert_eq!(err.exc_type, HostExcType::PermissionError);
         assert!(!out_dir.join("must_not_leak.xlsx").exists());
+    }
+}
+
+#[cfg(test)]
+mod filtered_export_test_hooks {
+    use super::SandboxCancel;
+    use std::cell::Cell;
+
+    thread_local! {
+        static MERGE_PROBES: Cell<usize> = const { Cell::new(0) };
+        static STYLE_PRECHECK_STEPS: Cell<usize> = const { Cell::new(0) };
+        static STYLE_WRITE_RUNS: Cell<usize> = const { Cell::new(0) };
+        static CANCEL_AT_MERGE_PROBE: Cell<usize> = const { Cell::new(0) };
+        static CANCEL_AT_STYLE_PRECHECK: Cell<usize> = const { Cell::new(0) };
+    }
+
+    pub(super) struct Guard;
+
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            MERGE_PROBES.with(|c| c.set(0));
+            STYLE_PRECHECK_STEPS.with(|c| c.set(0));
+            STYLE_WRITE_RUNS.with(|c| c.set(0));
+            CANCEL_AT_MERGE_PROBE.with(|c| c.set(0));
+            CANCEL_AT_STYLE_PRECHECK.with(|c| c.set(0));
+        }
+    }
+
+    pub(super) fn begin() -> Guard {
+        let g = Guard;
+        MERGE_PROBES.with(|c| c.set(0));
+        STYLE_PRECHECK_STEPS.with(|c| c.set(0));
+        STYLE_WRITE_RUNS.with(|c| c.set(0));
+        CANCEL_AT_MERGE_PROBE.with(|c| c.set(0));
+        CANCEL_AT_STYLE_PRECHECK.with(|c| c.set(0));
+        g
+    }
+
+    pub(super) fn cancel_at_merge_probe(n: usize) {
+        CANCEL_AT_MERGE_PROBE.with(|c| c.set(n));
+    }
+
+    pub(super) fn cancel_at_style_precheck(n: usize) {
+        CANCEL_AT_STYLE_PRECHECK.with(|c| c.set(n));
+    }
+
+    pub(super) fn merge_probes() -> usize {
+        MERGE_PROBES.with(Cell::get)
+    }
+
+    pub(super) fn style_precheck_steps() -> usize {
+        STYLE_PRECHECK_STEPS.with(Cell::get)
+    }
+
+    pub(super) fn style_write_runs() -> usize {
+        STYLE_WRITE_RUNS.with(Cell::get)
+    }
+
+    pub(super) fn record_merge_probe(cancel: Option<&SandboxCancel>) {
+        let next = MERGE_PROBES.with(|c| {
+            let v = c.get() + 1;
+            c.set(v);
+            v
+        });
+        let target = CANCEL_AT_MERGE_PROBE.with(Cell::get);
+        if target > 0 && next == target {
+            if let Some(token) = cancel {
+                token.cancel();
+            }
+        }
+    }
+
+    pub(super) fn record_style_precheck_step(cancel: Option<&SandboxCancel>) {
+        let next = STYLE_PRECHECK_STEPS.with(|c| {
+            let v = c.get() + 1;
+            c.set(v);
+            v
+        });
+        let target = CANCEL_AT_STYLE_PRECHECK.with(Cell::get);
+        if target > 0 && next == target {
+            if let Some(token) = cancel {
+                token.cancel();
+            }
+        }
+    }
+
+    pub(super) fn record_style_write_run(_cancel: Option<&SandboxCancel>) {
+        STYLE_WRITE_RUNS.with(|c| c.set(c.get() + 1));
+    }
+}
+
+#[cfg(test)]
+mod m5p3b_tests {
+    use super::*;
+    use crate::ai_sandbox::fs_guard::OutputDirSpec;
+    use crate::test_env::{FixtureSheets as _, TestEnv};
+
+    #[test]
+    fn m5p3b_881_merge_contiguity_is_o1_per_merge_and_cancelable() {
+        let env = TestEnv::new("m5p3b-881-o1-merges");
+        let out_dir = env.path("out");
+        std::fs::create_dir_all(&out_dir).unwrap();
+        let mut guard = CreateOnlyOutputDir::new(OutputDirSpec::new_lazy(out_dir.clone())).unwrap();
+
+        const ROWS: u32 = 8_000;
+        let kept: Vec<u32> = (1..=ROWS).collect();
+
+        for cols in [1u32, 360u32] {
+            let mut wb = Workbook::new_blank();
+            {
+                let sh = wb.fixture_sheet_mut(0);
+                sh.set(0, 0, Cell { value: Value::text("One"), formula: None });
+                sh.merges = (0..cols).map(|c| (0, c, ROWS - 1, c)).collect::<Vec<_>>().into();
+                sh.merges_dirty = true;
+            }
+            let _h = filtered_export_test_hooks::begin();
+            let file = format!("merges_{cols}.xlsx");
+            export_filtered_xlsx_file_cancelable(
+                &mut guard,
+                &wb,
+                0,
+                std::iter::empty(),
+                &file,
+                &kept,
+                0,
+                false,
+                false,
+                None,
+                None,
+            )
+            .unwrap();
+            assert_eq!(
+                filtered_export_test_hooks::merge_probes(),
+                cols as usize,
+                "cols={cols}: each merge must be verified in O(1), not O(rows)"
+            );
+            let loaded = sheetcore::xlsx::load(&out_dir.join(&file)).unwrap();
+            assert_eq!(loaded.sheet(0).merges.len(), cols as usize);
+        }
+
+        // Mid-merge cancellation must abort cleanly on the next 256-merge poll.
+        let mut wb_cancel = Workbook::new_blank();
+        {
+            let sh = wb_cancel.fixture_sheet_mut(0);
+            sh.set(0, 0, Cell { value: Value::text("One"), formula: None });
+            sh.merges = (0..600u32).map(|c| (0, c, ROWS - 1, c)).collect::<Vec<_>>().into();
+            sh.merges_dirty = true;
+        }
+        let cancel = SandboxCancel::new();
+        let _h = filtered_export_test_hooks::begin();
+        filtered_export_test_hooks::cancel_at_merge_probe(50);
+        let err = export_filtered_xlsx_file_cancelable(
+            &mut guard,
+            &wb_cancel,
+            0,
+            std::iter::empty(),
+            "mid_cancel_merges.xlsx",
+            &kept,
+            0,
+            false,
+            false,
+            None,
+            Some(&cancel),
+        )
+        .expect_err("mid-merge cancellation must abort export");
+        assert_eq!(err.exc_type, HostExcType::RuntimeError);
+        assert!(
+            filtered_export_test_hooks::merge_probes() <= 257,
+            "mid-merge cancel must stop by the next 256-step poll, got {} probes",
+            filtered_export_test_hooks::merge_probes()
+        );
+        assert!(!out_dir.join("mid_cancel_merges.xlsx").exists());
+    }
+
+    #[test]
+    fn m5p3b_884_prebudget_rejects_without_expanding_and_writes_compressed_style_runs() {
+        let env = TestEnv::new("m5p3b-884-style-runs");
+        let out_dir = env.path("out");
+        std::fs::create_dir_all(&out_dir).unwrap();
+        let mut guard = CreateOnlyOutputDir::new(OutputDirSpec::new_lazy(out_dir.clone())).unwrap();
+        let kept_1024: Vec<u32> = (1..=1024).collect();
+
+        // 1. Over-budget empty styled span (1024 x 256 = 262,144 > 200,000) is rejected during
+        //    O(runs) pre-check with ZERO style writes to dst_sh.
+        let mut over = Workbook::new_blank();
+        let over_sid = over.styles.intern(sheetcore::style::CellStyle {
+            bold: true,
+            ..Default::default()
+        });
+        {
+            let sh = over.fixture_sheet_mut(0);
+            sh.set(0, 0, Cell { value: Value::text("One"), formula: None });
+            sh.set_style_rect(0, 0, 1023, 255, over_sid);
+        }
+        {
+            let _h = filtered_export_test_hooks::begin();
+            let err = export_filtered_xlsx_file_cancelable(
+                &mut guard,
+                &over,
+                0,
+                std::iter::empty(),
+                "over_budget.xlsx",
+                &kept_1024,
+                0,
+                false,
+                false,
+                None,
+                None,
+            )
+            .expect_err("over-budget empty styled span must be rejected");
+            assert_eq!(err.exc_type, HostExcType::ValueError);
+            assert!(err.message.contains("maximum cell limit"));
+            assert_eq!(
+                filtered_export_test_hooks::style_write_runs(),
+                0,
+                "over-budget rejection must happen before writing any styles to dst_sh"
+            );
+            assert!(
+                filtered_export_test_hooks::style_precheck_steps() <= 800,
+                "pre-check must stop in O(runs), got {} steps",
+                filtered_export_test_hooks::style_precheck_steps()
+            );
+        }
+        assert!(!out_dir.join("over_budget.xlsx").exists());
+
+        // 2. In-budget styled span (1024 x 64 = 65,536 cells, 4 pages * 64 cols = 256 runs)
+        //    writes compressed column runs (256 insert_rect ops, NOT 65,536 cell-by-cell ops).
+        let mut in_budget = Workbook::new_blank();
+        let bold_sid = in_budget.styles.intern(sheetcore::style::CellStyle {
+            bold: true,
+            ..Default::default()
+        });
+        {
+            let sh = in_budget.fixture_sheet_mut(0);
+            sh.set(0, 0, Cell { value: Value::text("One"), formula: None });
+            sh.set_style_rect(0, 0, 1023, 63, bold_sid);
+        }
+        {
+            let _h = filtered_export_test_hooks::begin();
+            export_filtered_xlsx_file_cancelable(
+                &mut guard,
+                &in_budget,
+                0,
+                std::iter::empty(),
+                "in_budget_64.xlsx",
+                &kept_1024,
+                0,
+                false,
+                false,
+                None,
+                None,
+            )
+            .expect("in-budget styled span must export");
+            assert_eq!(
+                filtered_export_test_hooks::style_write_runs(),
+                256,
+                "1024x64 uniform styles must write 4*64=256 compressed runs, not 65536 cells"
+            );
+        }
+        let reloaded = sheetcore::xlsx::load(&out_dir.join("in_budget_64.xlsx")).unwrap();
+        assert_eq!(reloaded.sheet(0).styles.len(), 65_536);
+        let tail_sid = reloaded.sheet(0).explicit_style_of(1023, 63).unwrap();
+        assert!(reloaded.styles.get(tail_sid).bold);
+
+        // 3. Cancellation during style pass works even when ALL styled cells contain content
+        //    and `copied_cells` is not a multiple of 2048.
+        let mut content_styled = Workbook::new_blank();
+        let cs_sid = content_styled.styles.intern(sheetcore::style::CellStyle {
+            bold: true,
+            ..Default::default()
+        });
+        {
+            let sh = content_styled.fixture_sheet_mut(0);
+            for c in 0..400u32 {
+                sh.set(0, c, Cell { value: Value::Number(f64::from(c)), formula: None });
+                sh.set_style(0, c, cs_sid);
+            }
+        }
+        let cancel = SandboxCancel::new();
+        {
+            let _h = filtered_export_test_hooks::begin();
+            filtered_export_test_hooks::cancel_at_style_precheck(10);
+            let err = export_filtered_xlsx_file_cancelable(
+                &mut guard,
+                &content_styled,
+                0,
+                std::iter::empty(),
+                "content_style_cancel.xlsx",
+                &[1],
+                0,
+                false,
+                false,
+                None,
+                Some(&cancel),
+            )
+            .expect_err("mid-style cancellation on content-bearing cells must abort");
+            assert_eq!(err.exc_type, HostExcType::RuntimeError);
+            assert!(
+                filtered_export_test_hooks::style_precheck_steps() <= 257,
+                "style pass cancel must fire by step 256, got {}",
+                filtered_export_test_hooks::style_precheck_steps()
+            );
+            assert_eq!(filtered_export_test_hooks::style_write_runs(), 0);
+        }
+        assert!(!out_dir.join("content_style_cancel.xlsx").exists());
     }
 }

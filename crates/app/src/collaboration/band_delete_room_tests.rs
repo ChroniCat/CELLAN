@@ -312,17 +312,18 @@ fn room_band_delete_replays_once_and_recovers_receipt_after_reconnect() {
     });
     assert_eq!((column(&host).as_str(), column(&guest).as_str()), (after, after));
 
-    // 同一请求重复到达时，宿主认出已处理过的编号。
+    // 同一请求重复到达时，宿主认出已处理过的编号并补发确认回执，
+    // 访客端无需手工 finish_structure 即自动解除 pending_structure，且不会重复删除或叠加历史。
     request(&guest, CellShiftPhase::Forward).unwrap();
-    for _ in 0..40 {
-        host.poll_net();
-        guest.poll_net();
-        std::thread::sleep(std::time::Duration::from_millis(5));
-    }
+    assert!(
+        guest.net.as_ref().unwrap().pending_structure(),
+        "duplicate Forward request must arm pending_structure until host ack arrives"
+    );
+    until(&mut host, &mut guest, |_, g| settled(g));
     assert_eq!((column(&host).as_str(), column(&guest).as_str()), (after, after));
-    guest.net.as_ref().unwrap().finish_structure();
+    assert_eq!(guest.undo.depth(), (1, 0), "duplicate Forward ack must not duplicate undo history");
 
-    // 补回来的历史可以照常撤销、重做。
+    // 补回来的历史无需手工清理即可照常撤销、重做。
     guest.do_undo(false);
     let before = "0,1,2,3,4,5,6,7,8,9,10,11";
     until(&mut host, &mut guest, |h, g| column(h) == before && column(g) == before && settled(g));

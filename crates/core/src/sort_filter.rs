@@ -8062,53 +8062,47 @@ fn collect_column_dates_and_colors_with_hidden_in(
                                             .count() as u32
                                     }
                                 } else {
-                                    let hi_idx = end - 1;
                                     let mut nb = 0u32;
-                                    for w in (lo / 64)..=(hi_idx / 64) {
-                                        let mut bits = vs.present[w];
-                                        if w == lo / 64 {
-                                            bits &= !0u64 << (lo % 64);
-                                        }
-                                        if w == hi_idx / 64 && (hi_idx % 64) < 63 {
-                                            bits &= (1u64 << ((hi_idx % 64) + 1)) - 1;
-                                        }
-                                        while bits != 0 {
-                                            let tz = bits.trailing_zeros() as usize;
-                                            bits &= bits - 1;
-                                            if vs
-                                                .get_val(w * 64 + tz)
-                                                .is_some_and(|v| !is_value_blank(v))
-                                            {
+                                    let _ = vs.try_for_each_view_in(
+                                        lo,
+                                        end,
+                                        |_, view| -> Result<(), ()> {
+                                            let nonblank = match view {
+                                                crate::store::CellView::Number(_) => true,
+                                                crate::store::CellView::Value(v) => {
+                                                    !is_value_blank(v)
+                                                }
+                                                other => !is_value_blank(other.value().as_ref()),
+                                            };
+                                            if nonblank {
                                                 nb += 1;
                                             }
-                                        }
-                                    }
+                                            Ok(())
+                                        },
+                                    );
                                     nb
                                 }
                             }
                             crate::store::ColSlab::Mixed(cs) => {
-                                let pm = cs.row_mask();
-                                let hi_idx = end - 1;
                                 let mut nb = 0u32;
-                                for w in (lo / 64)..=(hi_idx / 64) {
-                                    let mut bits = pm[w];
-                                    if w == lo / 64 {
-                                        bits &= !0u64 << (lo % 64);
-                                    }
-                                    if w == hi_idx / 64 && (hi_idx % 64) < 63 {
-                                        bits &= (1u64 << ((hi_idx % 64) + 1)) - 1;
-                                    }
-                                    while bits != 0 {
-                                        let tz = bits.trailing_zeros() as usize;
-                                        bits &= bits - 1;
-                                        if cs
-                                            .get_cell(w * 64 + tz)
-                                            .is_some_and(|c| !is_value_blank(&c.value))
-                                        {
+                                let _ = cs.try_for_each_view_in(
+                                    lo,
+                                    end,
+                                    |_, view| -> Result<(), ()> {
+                                        let nonblank = match view {
+                                            crate::store::CellView::Number(_) => true,
+                                            crate::store::CellView::Value(v) => !is_value_blank(v),
+                                            crate::store::CellView::Cell(c) => {
+                                                !is_value_blank(&c.value)
+                                            }
+                                            other => !is_value_blank(other.value().as_ref()),
+                                        };
+                                        if nonblank {
                                             nb += 1;
                                         }
-                                    }
-                                }
+                                        Ok(())
+                                    },
+                                );
                                 nb
                             }
                         }

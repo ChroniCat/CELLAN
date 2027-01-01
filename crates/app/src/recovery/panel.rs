@@ -1225,9 +1225,19 @@ impl SheetApp {
                                         ui.add(
                                             egui::Label::new(
                                                 egui::RichText::new(
-                                                    crate::i18n::pick("所有未保存的工作簿恢复副本均已妥善处理或清理。", "All recovery copies have been handled or removed."),
+                                                    if self.app.prefs.autorecover {
+                                                        crate::i18n::pick(
+                                                            "所有未保存的工作簿恢复副本均已妥善处理或清理。",
+                                                            "All recovery copies have been handled or removed.",
+                                                        )
+                                                    } else {
+                                                        crate::i18n::pick(
+                                                            "自动恢复草稿当前已关闭，关闭期间不会生成新的异常退出恢复草稿（可在「选项 → 保存与恢复」中单独开启）。",
+                                                            "AutoRecover drafts are currently off, so no new crash-recovery drafts are created while disabled (enable separately in Options → Save & Recovery).",
+                                                        )
+                                                    },
                                                 )
-                                                .size(11.0)
+                                                .size(11.0_f32)
                                                 .color(pal.text_weak),
                                             )
                                             .wrap(),

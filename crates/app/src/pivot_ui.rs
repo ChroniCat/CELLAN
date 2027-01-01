@@ -967,6 +967,21 @@ pub(crate) const DISTINCT_ITEMS_CACHE_MAX_ENTRIES: usize = 64;
 pub(crate) const DISTINCT_ITEMS_CACHE_MAX_BYTES: usize = 32 * 1024 * 1024;
 pub(crate) const BG_DISTINCT_SCAN_MIN_ROWS: u32 = 8_000;
 
+fn remove_bg_distinct_latest_if_match(
+    latest: &std::sync::Mutex<
+        std::collections::HashMap<DistinctItemsCacheKey, (u64, DistinctItemsRev)>,
+    >,
+    key: &DistinctItemsCacheKey,
+    epoch: u64,
+    rev: DistinctItemsRev,
+) {
+    if let Ok(mut guard) = latest.lock()
+        && guard.get(key) == Some(&(epoch, rev))
+    {
+        guard.remove(key);
+    }
+}
+
 fn approx_distinct_items_bytes(items: &[DistinctFieldItem]) -> usize {
     let mut bytes = std::mem::size_of_val(items).saturating_add(64);
     for it in items {
@@ -8006,10 +8021,18 @@ impl SheetApp {
             self.pivot_ui.bg_distinct_rx = None;
             self.pivot_ui.bg_distinct_tx = None;
             self.pivot_ui.bg_distinct_in_flight.clear();
+            if let Some(latest) = &self.pivot_ui.bg_distinct_latest
+                && let Ok(mut guard) = latest.lock()
+            {
+                guard.clear();
+            }
         }
         for done in received {
             if self.pivot_ui.bg_distinct_in_flight.get(&done.key) == Some(&done.rev) {
                 self.pivot_ui.bg_distinct_in_flight.remove(&done.key);
+            }
+            if let Some(latest) = &self.pivot_ui.bg_distinct_latest {
+                remove_bg_distinct_latest_if_match(latest, &done.key, done.epoch, done.rev);
             }
             if done.epoch != cur_epoch || done.key.0 != cur_doc_uid {
                 if done.approx_bytes >= 256 * 1024 {
@@ -8150,9 +8173,10 @@ impl SheetApp {
                     let date_system = self.wb.date_system;
                     let group_owned = group.clone();
                     let key_bg = key.clone();
+                    let latest_bg = latest.clone();
                     let repaint_ctx = ctx.clone();
                     if crate::recalc_sched::bg_calc_worker_pool().submit(move || {
-                        if let Ok(guard) = latest.lock()
+                        if let Ok(guard) = latest_bg.lock()
                             && guard.get(&key_bg) != Some(&(epoch, rev))
                         {
                             return;
@@ -8166,6 +8190,7 @@ impl SheetApp {
                                 &group_owned,
                             )
                         });
+                        remove_bg_distinct_latest_if_match(&latest_bg, &key_bg, epoch, rev);
                         let approx_bytes = approx_distinct_entry_bytes(&items, None);
                         let _ = tx.send(BgDistinctItemsDone {
                             epoch,
@@ -8181,6 +8206,9 @@ impl SheetApp {
                         self.pivot_ui.bg_distinct_in_flight.insert(key.clone(), rev);
                         submitted_ok = true;
                     }
+                }
+                if !submitted_ok {
+                    remove_bg_distinct_latest_if_match(&latest, &key, epoch, rev);
                 }
             }
             if submitted_ok {
@@ -15221,7 +15249,7 @@ mod tests {
         let updated_cached = app.pivot_ui.source_expand_cache.get(&77).copied().unwrap();
         assert_eq!(updated_cached.4, 2, "源表新增 2 行后扩展缓存必须更新为 2");
 
-        // Hover over data cell (row 1, col 5) of pivot -> binary search must produce tooltip text
+        // Hover over data cell (row 1, col 5) of pivot -> verify negative controls first, then hover popup
         let (gx0, gy0, scale, _) = app.pivot_ui.last_grid_origin.expect("last_grid_origin");
         let (cols, rows) = app.view_axes();
         let data_r = app.wb.pivots[0].rect.0
@@ -15232,27 +15260,70 @@ mod tests {
             gx0 + (cols.pos(data_c) + cols.size(data_c) * 0.5) * scale,
             gy0 + (rows.pos(data_r) + rows.size(data_r) * 0.5) * scale,
         );
-        let out = run_hover(&mut app, Some(pt));
-        let mut texts = Vec::new();
-        fn gather(shapes: &[egui::epaint::ClippedShape], out: &mut Vec<String>) {
-            for s in shapes {
-                match &s.shape {
+        fn gather_texts(shapes: &[egui::epaint::ClippedShape]) -> Vec<String> {
+            fn walk(shape: &egui::Shape, out: &mut Vec<String>) {
+                match shape {
                     egui::Shape::Text(t) => out.push(t.galley.text().to_owned()),
                     egui::Shape::Vec(v) => {
                         for inner in v {
-                            if let egui::Shape::Text(t) = inner {
-                                out.push(t.galley.text().to_owned());
-                            }
+                            walk(inner, out);
                         }
                     }
                     _ => {}
                 }
             }
+            let mut out = Vec::new();
+            for s in shapes {
+                walk(&s.shape, &mut out);
+            }
+            out
         }
-        gather(&out.shapes, &mut texts);
+        let is_pivot_tooltip_text = |t: &str| {
+            t.contains("金额") && t.contains("100") && t.contains("行:") && t.contains("区域") && t.contains("R1")
+        };
+
+        // Negative control 1: no hover pointer -> tooltip popup text must be absent
+        let out_no_hover = run_hover(&mut app, None);
+        let texts_no_hover = gather_texts(&out_no_hover.shapes);
         assert!(
-            texts.iter().any(|t| t.contains("值：") || t.contains("R1")),
-            "二分命中透视数据格后必须展示悬停提示，实际文本：{texts:?}"
+            !texts_no_hover.iter().any(|t| is_pivot_tooltip_text(t) || t.contains("行: 区域")),
+            "未悬停时不应渲染透视悬停提示框：{texts_no_hover:?}"
+        );
+
+        // Negative control 2: hovering over data cell with show_tooltips=false -> tooltip popup must stay absent
+        app.wb.pivots[0].options.show_tooltips = false;
+        let _ = run_hover(&mut app, Some(pt));
+        let out_disabled = run_hover(&mut app, Some(pt));
+        let texts_disabled = gather_texts(&out_disabled.shapes);
+        assert!(
+            !texts_disabled.iter().any(|t| is_pivot_tooltip_text(t) || t.contains("行: 区域")),
+            "关闭 show_tooltips 时即使悬停数据格也不得渲染提示框：{texts_disabled:?}"
+        );
+
+        // Positive case: enable show_tooltips and hover until popup renders; assert newly added popup text
+        // contains field name, value 100, AND hierarchy path ("行: 区域: R1")
+        app.wb.pivots[0].options.show_tooltips = true;
+        let mut hover_texts = Vec::new();
+        let mut added_popup_texts = Vec::new();
+        for _ in 0..4 {
+            let out = run_hover(&mut app, Some(pt));
+            hover_texts = gather_texts(&out.shapes);
+            added_popup_texts = hover_texts
+                .iter()
+                .filter(|t| !texts_no_hover.contains(t) && !texts_disabled.contains(t))
+                .cloned()
+                .collect();
+            if added_popup_texts.iter().any(|t| is_pivot_tooltip_text(t)) {
+                break;
+            }
+        }
+        assert!(
+            added_popup_texts.iter().any(|t| is_pivot_tooltip_text(t)),
+            "悬停透视数据格后新增提示框文本必须同时包含字段名「金额」、数值「100」与层级路径「行: 区域: R1」，新增文本：{added_popup_texts:?}，全部文本：{hover_texts:?}"
+        );
+        assert!(
+            ctx.memory(|m| m.area_rect(egui::Id::new(("pivot_cell_tooltip", 77u64)))).is_some(),
+            "透视悬停提示 Area 必须实际完成渲染"
         );
     }
 
@@ -15516,3 +15587,127 @@ mod m5p2b_s_view;
 
 #[cfg(test)]
 mod m5p2c_q;
+
+#[cfg(test)]
+mod m5p3b_tests {
+    use super::*;
+    use super::refresh_tests::{number, report_app, text};
+    use crate::test_env::TestEnv;
+
+    #[test]
+    fn m5p3b_1585_slicer_async_refresh_cleans_evicted_keys_from_latest_map() {
+        let env = TestEnv::new("m5p3b-1585-slicer-latest-leak");
+        env.sc("SC_AUTO_SHARE", "0");
+        let ctx = egui::Context::default();
+        crate::install_fonts(&ctx);
+
+        let mut app = report_app(false);
+        app.app.autosave = false;
+        app.doc.collab.auto_share = false;
+        app.app.prefs.autorecover = false;
+        app.app.prefs.backup_enabled = false;
+
+        for row in 2..=8_001u32 {
+            app.wb.sheets[0].set(row, 0, text("North"));
+            app.wb.sheets[0].set(row, 1, number(5.0_f64));
+        }
+        {
+            let p = &mut app.wb.pivots[0];
+            p.spec.source.2 = 8_001;
+            p.options.auto_expand_source = true;
+            p.options.slicers.push(PivotSlicerSpec {
+                id: next_pivot_id(),
+                col: 0,
+                title: "Region".into(),
+                pos: [100.0_f32, 120.0_f32],
+                width: 230.0_f32,
+                height: 220.0_f32,
+                columns: 2,
+                ..Default::default()
+            });
+            p.ensure_ext_synced();
+        }
+
+        let draw_slicer = |a: &mut SheetApp| {
+            let _ = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(
+                        Pos2::ZERO,
+                        Vec2::new(1260.0_f32, 900.0_f32),
+                    )),
+                    ..Default::default()
+                },
+                |c| a.draw_modern_pivot_slicers(c),
+            );
+        };
+        let wait_bg = |a: &mut SheetApp| {
+            for _ in 0..1_000 {
+                a.poll_bg_distinct_items();
+                if a.pivot_ui.bg_distinct_in_flight.is_empty() {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(2));
+            }
+            assert!(
+                a.pivot_ui.bg_distinct_in_flight.is_empty(),
+                "background distinct-items scan did not settle"
+            );
+        };
+        let latest_len = |a: &SheetApp| -> usize {
+            a.pivot_ui
+                .bg_distinct_latest
+                .as_ref()
+                .map_or(0, |m| m.lock().unwrap().len())
+        };
+
+        // Drive 67 distinct >8000-row source ranges (exceeding DISTINCT_ITEMS_CACHE_MAX_ENTRIES=64).
+        for i in 0..=66u32 {
+            if i > 0 {
+                let r = 8_001 + i;
+                app.wb.sheets[0].set(r, 0, text("North"));
+                app.wb.sheets[0].set(r, 1, number(10.0_f64));
+            }
+            app.refresh_pivots_modern(true);
+            app.finish_pivot_refreshes_before_park();
+            draw_slicer(&mut app);
+            wait_bg(&mut app);
+        }
+
+        assert!(
+            app.pivot_ui.distinct_items_cache.len() <= DISTINCT_ITEMS_CACHE_MAX_ENTRIES,
+            "cache must respect entry cap"
+        );
+        assert_eq!(
+            latest_len(&app),
+            0,
+            "evicted/completed source keys must not linger in bg_distinct_latest (cache={}, latest={})",
+            app.pivot_ui.distinct_items_cache.len(),
+            latest_len(&app)
+        );
+
+        // Interleaved old/new revisions for the same source key must keep newest items and clean up latest map.
+        app.wb.sheets[0].set(2, 0, text("East"));
+        draw_slicer(&mut app);
+        app.wb.sheets[0].set(3, 0, text("West"));
+        draw_slicer(&mut app);
+        wait_bg(&mut app);
+        assert_eq!(
+            latest_len(&app),
+            0,
+            "interleaved slicer refresh must remove completed key from bg_distinct_latest"
+        );
+        let src = app.wb.pivots[0].spec.source;
+        let items = app.distinct_items_for_slicer(&ctx, Some(0), src, 0, &GroupBy::None);
+        assert!(
+            items.items.iter().any(|it| it.label == "West")
+                && items.items.iter().any(|it| it.label == "East"),
+            "latest revision items must be retained after interleaved refresh"
+        );
+
+        // Clearing cache on document switch leaves all maps empty.
+        app.pivot_ui.clear_distinct_items_cache();
+        assert!(app.pivot_ui.distinct_items_cache.is_empty());
+        assert!(app.pivot_ui.bg_distinct_in_flight.is_empty());
+        assert_eq!(latest_len(&app), 0);
+    }
+}

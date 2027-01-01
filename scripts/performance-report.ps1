@@ -750,15 +750,21 @@ function Add-CellanBlindspotMetrics([Collections.IDictionary]$Metrics, $Blindspo
     }
 }
 
-# Explains why relative comparisons are void. Reference environments lack the flag list, so an id
-# mismatch with identical visible fields is attributed to build flags.
+# Explains which relative comparisons are void due to environment differences. Reference environments
+# lack the flag list, so an id mismatch with identical visible fields is attributed to build flags.
 function Get-CellanEnvironmentAlert($Current, $Fixed, $Stable) {
     $items = @()
+    $comparable = @()
     foreach ($pair in @(@('fixed', $Fixed), @('stable', $Stable))) {
+        $kind = $pair[0]
         $ref = $pair[1]
         if ($null -eq $ref -or (Get-CellanOptionalValue $ref 'legacy_wave_only')) { continue }
         $env = Get-CellanOptionalValue $ref 'environment'
-        if ($null -eq $env -or [string](Get-CellanOptionalValue $env 'id') -ceq [string]$Current.id) { continue }
+        if ($null -eq $env) { continue }
+        if ([string](Get-CellanOptionalValue $env 'id') -ceq [string]$Current.id) {
+            $comparable += $kind
+            continue
+        }
         $diff = @()
         foreach ($field in 'cpu','processors','ram_gib','os','rustc','build') {
             $before = [string](Get-CellanOptionalValue $env $field)
@@ -766,12 +772,31 @@ function Get-CellanEnvironmentAlert($Current, $Fixed, $Stable) {
             if ($before -cne $now) { $diff += [pscustomobject][ordered]@{ field=$field; reference=$before; current=$now } }
         }
         if (!$diff.Count) { $diff += [pscustomobject][ordered]@{ field='build_flags'; reference='(hash)'; current='(hash)' } }
-        $items += [pscustomobject][ordered]@{ kind=$pair[0]; commit=[string]$ref.commit; differences=$diff }
+        $items += [pscustomobject][ordered]@{ kind=$kind; commit=[string]$ref.commit; differences=$diff }
     }
     if (!$items.Count) { return $null }
+    $mismatched = @($items | ForEach-Object { $_.kind })
+    $fixedMismatch = $mismatched -contains 'fixed'
+    $stableMismatch = $mismatched -contains 'stable'
+    $allIncomparable = ($comparable.Count -eq 0)
+    $action = if ($fixedMismatch -and $stableMismatch) {
+        'Both fixed and stable relative comparisons are ENVIRONMENT (incomparable). Re-anchor docs/performance-fixed.json on this quiet machine (three clean runs of the published fixed commit, independent review) and recalibrate docs/performance-calibration.json for the new environment id.'
+    } elseif ($fixedMismatch -and ($comparable -contains 'stable')) {
+        'Only the fixed reference is ENVIRONMENT (incomparable); the stable reference matches the current environment and remains comparable. Re-anchor docs/performance-fixed.json on this quiet machine (three clean runs of the published fixed commit, independent review) and recalibrate docs/performance-calibration.json for the new environment id.'
+    } elseif ($fixedMismatch) {
+        'The fixed reference is ENVIRONMENT (incomparable) and no same-environment stable reference is available. Re-anchor docs/performance-fixed.json on this quiet machine (three clean runs of the published fixed commit, independent review) and recalibrate docs/performance-calibration.json for the new environment id.'
+    } elseif ($stableMismatch -and ($comparable -contains 'fixed')) {
+        'Only the stable reference is ENVIRONMENT (incomparable); the fixed reference matches the current environment and remains comparable (triggers RECHECK/WARN/FAIL normally). Archiving the next release on this environment will restore same-environment stable comparison.'
+    } else {
+        'The stable reference is ENVIRONMENT (incomparable). Archiving the next release on this environment will restore same-environment stable comparison.'
+    }
     [pscustomobject][ordered]@{
         references = $items
-        action = 'Relative comparisons are ENVIRONMENT only. Re-anchor docs/performance-fixed.json on this quiet machine (three clean runs of the published fixed commit, independent review) and recalibrate docs/performance-calibration.json for the new environment id.'
+        mismatched = $mismatched
+        comparable = $comparable
+        all_incomparable = $allIncomparable
+        needs_fixed_reanchor = $fixedMismatch
+        action = $action
     }
 }
 
@@ -851,13 +876,29 @@ function Write-CellanPerformanceReport($Report, [string]$Directory) {
         }
         ''
         if ($Report.PSObject.Properties['environment_alert'] -and $Report.environment_alert) {
+            $alertObj = $Report.environment_alert
+            $mismatchedKinds = @($alertObj.references | ForEach-Object { $_.kind })
+            $fixedMismatch = $mismatchedKinds -contains 'fixed'
+            $stableMismatch = $mismatchedKinds -contains 'stable'
+            $comparableKinds = @(Get-CellanOptionalValue $alertObj 'comparable')
+            $alertSummaryZh = if ($fixedMismatch -and $stableMismatch) {
+                '固定基准与稳定版参考的环境均与当前不一致，两组相对比较均为“环境不可比”。请在安静的本机重锚固定基准（docs/performance-fixed.json）并重新校准（docs/performance-calibration.json），见 docs/performance-governance.md。'
+            } elseif ($fixedMismatch -and ($comparableKinds -contains 'stable')) {
+                '仅固定基准与当前环境不一致（固定基准列为“环境不可比”）；稳定版参考与当前环境一致，仍正常参与比较与复测。请在安静的本机重锚固定基准（docs/performance-fixed.json）并重新校准（docs/performance-calibration.json），见 docs/performance-governance.md。'
+            } elseif ($fixedMismatch) {
+                '固定基准与当前环境不一致（固定基准列为“环境不可比”），且无同环境稳定版参考。请在安静的本机重锚固定基准（docs/performance-fixed.json）并重新校准（docs/performance-calibration.json），见 docs/performance-governance.md。'
+            } elseif ($stableMismatch -and ($comparableKinds -contains 'fixed')) {
+                '仅稳定版参考与当前环境不一致（稳定版列为“环境不可比”）；固定基准与当前环境一致，仍正常参与比较与复测。在本环境归档下一稳定版后即可恢复同环境稳定版对比，见 docs/performance-governance.md。'
+            } else {
+                '稳定版参考与当前环境不一致（稳定版列为“环境不可比”）。在本环境归档下一稳定版后即可恢复同环境稳定版对比，见 docs/performance-governance.md。'
+            }
             '## 环境变更提醒'
             ''
-            foreach ($item in $Report.environment_alert.references) {
+            foreach ($item in $alertObj.references) {
                 foreach ($d in $item.differences) { "- $($item.kind) $($item.commit)：$($d.field) '$($d.reference)' → '$($d.current)'" }
             }
             ''
-            '相对比较全部为“环境不可比”。请在安静的本机重锚固定基准并重新校准，见 docs/performance-governance.md。'
+            $alertSummaryZh
             ''
         }
         '## 重点操作'

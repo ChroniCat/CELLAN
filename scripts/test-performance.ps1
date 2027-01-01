@@ -118,7 +118,15 @@ try {
     $alert = Get-CellanEnvironmentAlert $machine $fixed $stable
     if ($alert) {
         if ($RequireSameEnvironment) { Write-CellanEnvironmentAlert $alert }
-        else { Write-Warning "Performance environment differs from the references; relative comparisons are informational only." }
+        else {
+            $diffList = @($alert.references | ForEach-Object { $_.kind }) -join ', '
+            $sameList = @(Get-CellanOptionalValue $alert 'comparable') -join ', '
+            if ($sameList) {
+                Write-Warning "Performance environment differs from $diffList reference ($diffList comparison is ENVIRONMENT only); $sameList reference still matches and remains comparable."
+            } else {
+                Write-Warning "Performance environment differs from $diffList reference; relative comparisons are ENVIRONMENT only."
+            }
+        }
     }
     $rules = @(Read-CellanCalibrations (Join-Path $repo 'docs\performance-calibration.json'))
     $runs = @(Invoke-PerformanceSample 1)

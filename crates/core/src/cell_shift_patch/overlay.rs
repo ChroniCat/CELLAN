@@ -11,6 +11,11 @@ use crate::table::Table;
 use base64::Engine as _;
 
 pub const CURRENT_OVERLAY_FORMAT_VERSION: u8 = 1;
+
+#[cfg(test)]
+thread_local! {
+    static HYDRATE_META_VISITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
 const MAX_AXIS_SIZE: f32 = 100_000.0;
 /// Excel 允许表格名、列名与受保护区域标题最长 255 个 Unicode 字符（UTF-8 最长 1020 字节）。
 const MAX_EXCEL_LABEL_CHARS: usize = 255;
@@ -1881,7 +1886,27 @@ fn replace_entries<K: Point, V: PartialEq + Clone>(
 }
 
 impl SheetOverlay {
-    fn covers_settings(&self, sheet: &Sheet) -> bool {
+    fn covers_charts(&self, sheet: &Sheet, has_canvas_objects: bool, same_ooxml_source: bool) -> bool {
+        if !sheet.charts_dirty {
+            return true;
+        }
+        has_canvas_objects
+            && self.deleted_charts == sheet.deleted_charts
+            && self.charts.as_ref().is_some_and(|remote_charts| {
+                remote_charts.len() == sheet.charts.len()
+                    && remote_charts.iter().zip(sheet.charts.iter()).all(|(w, l)| {
+                        w.part == l.part
+                            && w.drawing == l.drawing
+                            && (l.part.is_empty() || same_ooxml_source)
+                            && l.ref_fixes.is_empty()
+                            && w.matches_live(l)
+                            && w.title_ref == l.title_ref
+                            && w.extra_refs == l.extra_refs
+                    })
+            })
+    }
+
+    fn covers_settings(&self, sheet: &Sheet, has_canvas_objects: bool, same_ooxml_source: bool) -> bool {
         let layout = &self.layout;
         let visibility = if sheet.very_hidden { 2 } else { u8::from(sheet.hidden) };
         if (sheet.tab_color_dirty && self.tab_color != sheet.tab_color)
@@ -1908,7 +1933,13 @@ impl SheetOverlay {
         }
         // A drawing's geometry alone cannot prove that the successor has the
         // edited assets or package parts needed for the next file save.
-        if sheet.pictures_dirty || sheet.charts_dirty || sheet.textboxes_dirty || sheet.foreign_anchors_dirty {
+        // Charts with full Gen-5+ `PortableChart` coverage (matching package source & empty ref_fixes)
+        // are verified explicitly via `covers_charts`.
+        if sheet.pictures_dirty
+            || !self.covers_charts(sheet, has_canvas_objects, same_ooxml_source)
+            || sheet.textboxes_dirty
+            || sheet.foreign_anchors_dirty
+        {
             return false;
         }
         (!sheet.freeze_dirty || layout.freeze == sheet.freeze)
@@ -2173,7 +2204,12 @@ impl CellShiftOverlay {
             {
                 return false;
             }
-            remote.covers_settings(sheet)
+            let has_canvas_objects = self.has_canvas_objects && !self.incomplete_collections;
+            let same_ooxml_source = self.ooxml_source.is_some()
+                && wb
+                    .shared_disk_digest_for_current_path()
+                    .is_some_and(|d| Some(d) == self.ooxml_source);
+            remote.covers_settings(sheet, has_canvas_objects, same_ooxml_source)
         })
     }
 
@@ -2700,6 +2736,11 @@ impl CellShiftOverlay {
         )
     }
 
+    #[cfg(test)]
+    pub(crate) fn last_hydrate_media_meta_visits_for_test() -> usize {
+        HYDRATE_META_VISITS.with(|c| c.get())
+    }
+
     /// Fill any unresolved disk-backed entries in `picture_media_manifest` from a precomputed digest
     /// map before wire transmission. When `finalize_missing` is true, parts that remain missing
     /// (e.g. deleted/corrupt source file or >64 MiB) are counted in `skipped_pictures` once and cleared
@@ -2709,6 +2750,8 @@ impl CellShiftOverlay {
         digests: &std::collections::BTreeMap<String, crate::pic::MediaDigest>,
         finalize_missing: bool,
     ) {
+        #[cfg(test)]
+        HYDRATE_META_VISITS.with(|c| c.set(0));
         let Some(manifest) = &mut self.picture_media_manifest else {
             return;
         };
@@ -2720,6 +2763,7 @@ impl CellShiftOverlay {
             .map(|e| (e.part.clone(), e))
             .collect();
         let mut still_unresolved = BTreeSet::new();
+        let mut finalized_missing: Vec<String> = Vec::new();
         for part in std::mem::take(&mut self.media_manifest_unresolved) {
             if by_part.contains_key(&part) {
                 continue;
@@ -2740,16 +2784,50 @@ impl CellShiftOverlay {
                     },
                 );
             } else if finalize_missing {
-                let occurrences = self
+                finalized_missing.push(part);
+            } else {
+                still_unresolved.insert(part);
+            }
+        }
+        if !finalized_missing.is_empty() {
+            if finalized_missing.len() == 1 {
+                let target = finalized_missing[0].as_str();
+                let mut occurrences = 0u32;
+                for m in self
                     .sheets
                     .iter()
                     .filter_map(|s| s.picture_metas.as_deref())
                     .flat_map(|metas| metas.iter())
-                    .filter(|m| m.part == part)
-                    .count() as u32;
+                {
+                    #[cfg(test)]
+                    HYDRATE_META_VISITS.with(|c| c.set(c.get() + 1));
+                    if m.part == target {
+                        occurrences = occurrences.saturating_add(1);
+                    }
+                }
                 self.skipped_pictures = self.skipped_pictures.saturating_add(occurrences.max(1));
             } else {
-                still_unresolved.insert(part);
+                let mut counts: HashMap<&str, u32> =
+                    HashMap::with_capacity(finalized_missing.len());
+                for part in &finalized_missing {
+                    counts.insert(part.as_str(), 0);
+                }
+                for m in self
+                    .sheets
+                    .iter()
+                    .filter_map(|s| s.picture_metas.as_deref())
+                    .flat_map(|metas| metas.iter())
+                {
+                    #[cfg(test)]
+                    HYDRATE_META_VISITS.with(|c| c.set(c.get() + 1));
+                    if let Some(cnt) = counts.get_mut(m.part.as_str()) {
+                        *cnt = cnt.saturating_add(1);
+                    }
+                }
+                for &occurrences in counts.values() {
+                    self.skipped_pictures =
+                        self.skipped_pictures.saturating_add(occurrences.max(1));
+                }
             }
         }
         self.media_manifest_unresolved = still_unresolved;
@@ -5757,6 +5835,60 @@ mod takeover_tests {
         local.links[1].abs = None;
         local.precision_as_displayed = true;
         assert!(!covers(&local, &saved, &saved));
+    }
+
+    #[test]
+    fn m5p3d2_693_takeover_covers_unsaved_charts_and_rejects_drift_or_unverified_parts() {
+        let saved = Workbook::new_blank();
+        let mut host = saved.clone();
+        host.sheets[0].set(0, 0, Cell { value: crate::Value::text("Region"), formula: None });
+        host.sheets[0].set(0, 1, Cell { value: crate::Value::text("Amt"), formula: None });
+        host.sheets[0].set(1, 0, Cell { value: crate::Value::text("East"), formula: None });
+        host.sheets[0].set(1, 1, Cell { value: crate::Value::Number(100.0), formula: None });
+        let ch = crate::chart_engine::build_smart_chart(
+            &host.sheets[0],
+            &host.sheets[0].name,
+            (0, 0, 1, 1),
+            "UnsavedChart",
+            crate::charts::ChartKind::Column,
+            false,
+            Some(&host.styles),
+            host.date_system,
+        );
+        host.sheets[0].charts.push(ch);
+        host.sheets[0].charts_dirty = true;
+
+        let local = host.clone();
+        let covers = |local: &Workbook, host: &Workbook| {
+            CellShiftOverlay::capture(host).covers_pending_edits_since(
+                local,
+                &host.sheets,
+                &saved.sheets,
+                Some(&TakeoverSettings::capture(&saved)),
+            )
+        };
+        assert!(covers(&local, &host), "matching unsaved chart must be covered");
+
+        let mut drifted_title = local.clone();
+        drifted_title.sheets[0].charts[0].title = "OtherTitle".into();
+        assert!(!covers(&drifted_title, &host), "chart title mismatch must reject takeover");
+
+        let mut drifted_del = local.clone();
+        drifted_del.sheets[0].deleted_charts.push(("xl/drawings/drawing1.xml".into(), "xl/charts/chart1.xml".into()));
+        assert!(!covers(&drifted_del, &host), "deleted_charts mismatch must reject takeover");
+
+        let mut with_ref_fixes = local.clone();
+        with_ref_fixes.sheets[0].charts[0].ref_fixes.push(("A1:B2".into(), "A1:B3".into()));
+        assert!(!covers(&with_ref_fixes, &host), "non-empty ref_fixes must reject takeover");
+
+        let mut part_backed_without_source = local.clone();
+        part_backed_without_source.sheets[0].charts[0].part = "xl/charts/chart1.xml".into();
+        let mut host_part = host.clone();
+        host_part.sheets[0].charts[0].part = "xl/charts/chart1.xml".into();
+        assert!(
+            !covers(&part_backed_without_source, &host_part),
+            "part-backed dirty chart without matching ooxml_source must reject takeover"
+        );
     }
 }
 

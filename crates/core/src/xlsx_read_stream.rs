@@ -415,131 +415,112 @@ impl RecordEnd {
     /// Return the exclusive end of this row or shared string. On None, append
     /// more bytes to the *same* record and resume with this cursor.
     pub(in crate::xlsx) fn find_matching_close(&mut self, buf: &[u8]) -> Result<Option<usize>> {
-        let name = &buf[1..self.name_end];
-        let last = buf[self.name_end - 1];
-        loop {
-            match self.state {
-                ScanState::Through(marker) => {
-                    let Some(rel) = find_subslice(&buf[self.next..], marker) else {
-                        // Only the marker itself can straddle the next read.
-                        self.next = self.next.max(buf.len().saturating_sub(marker.len() - 1));
-                        return Ok(None);
-                    };
-                    self.next += rel + marker.len();
-                    self.state = ScanState::Content;
-                }
-                ScanState::NestedStart(mut quote) => {
-                    if !advance_open_tag(buf, &mut self.next, &mut quote) {
-                        self.state = ScanState::NestedStart(quote);
-                        return Ok(None);
+        #[cfg(test)]
+        let start_next = self.next;
+        let res = (|| -> Result<Option<usize>> {
+            let name = &buf[1..self.name_end];
+            let last = buf[self.name_end - 1];
+            loop {
+                match self.state {
+                    ScanState::Through(marker) => {
+                        let Some(rel) = find_subslice(&buf[self.next..], marker) else {
+                            // Only the marker itself can straddle the next read.
+                            self.next = self.next.max(buf.len().saturating_sub(marker.len() - 1));
+                            return Ok(None);
+                        };
+                        self.next += rel + marker.len();
+                        self.state = ScanState::Content;
                     }
-                    if buf[self.next - 2] != b'/' {
-                        self.depth += 1;
+                    ScanState::NestedStart(mut quote) => {
+                        if !advance_open_tag(buf, &mut self.next, &mut quote) {
+                            self.state = ScanState::NestedStart(quote);
+                            return Ok(None);
+                        }
+                        if buf[self.next - 2] != b'/' {
+                            self.depth += 1;
+                        }
+                        self.state = ScanState::Content;
                     }
-                    self.state = ScanState::Content;
-                }
-                ScanState::EndTag => {
-                    while self.next < buf.len() && is_xml_ws(buf[self.next]) {
+                    ScanState::EndTag => {
+                        while self.next < buf.len() && is_xml_ws(buf[self.next]) {
+                            self.next += 1;
+                        }
+                        if self.next == buf.len() {
+                            return Ok(None);
+                        }
+                        ensure!(buf[self.next] == b'>', "无效结束标签");
                         self.next += 1;
+                        self.depth -= 1;
+                        if self.depth == 0 {
+                            return Ok(Some(self.next));
+                        }
+                        self.state = ScanState::Content;
                     }
-                    if self.next == buf.len() {
-                        return Ok(None);
-                    }
-                    ensure!(buf[self.next] == b'>', "无效结束标签");
-                    self.next += 1;
-                    self.depth -= 1;
-                    if self.depth == 0 {
-                        return Ok(Some(self.next));
-                    }
-                    self.state = ScanState::Content;
+                    ScanState::Content => {}
                 }
-                ScanState::Content => {}
-            }
 
-            // Skip ordinary cell tags with one SIMD search per compact row.
-            let Some(rel) = simd_memchr3(last, b'!', b'?', &buf[self.next..]) else {
-                self.next = buf.len();
-                return Ok(None);
-            };
-            let at = self.next + rel;
-            self.next = at + 1;
-            if buf[at] != last {
-                if buf[at - 1] != b'<' {
+                // Skip ordinary cell tags with one SIMD search per compact row.
+                let Some(rel) = simd_memchr3(last, b'!', b'?', &buf[self.next..]) else {
+                    self.next = buf.len();
+                    return Ok(None);
+                };
+                let at = self.next + rel;
+                self.next = at + 1;
+                if buf[at] != last {
+                    if buf[at - 1] != b'<' {
+                        continue;
+                    }
+                    let start = &buf[at - 1..];
+                    if buf[at] == b'?' {
+                        self.state = ScanState::Through(b"?>");
+                    } else if start.starts_with(b"<!--") {
+                        self.next += 2;
+                        self.state = ScanState::Through(b"-->");
+                    } else if start.starts_with(b"<![CDATA[") {
+                        self.next += 7;
+                        self.state = ScanState::Through(b"]]>");
+                    } else if b"<!--".starts_with(start) || b"<![CDATA[".starts_with(start) {
+                        self.next = at;
+                        return Ok(None);
+                    } else {
+                        anyhow::bail!("记录内存在无效 XML 声明");
+                    }
                     continue;
                 }
-                let start = &buf[at - 1..];
-                if buf[at] == b'?' {
-                    self.state = ScanState::Through(b"?>");
-                } else if start.starts_with(b"<!--") {
-                    self.next += 2;
-                    self.state = ScanState::Through(b"-->");
-                } else if start.starts_with(b"<![CDATA[") {
-                    self.next += 7;
-                    self.state = ScanState::Through(b"]]>");
-                } else if b"<!--".starts_with(start) || b"<![CDATA[".starts_with(start) {
+
+                let Some(before) = buf[..self.next].strip_suffix(name) else { continue };
+                let Some(&sep) = buf.get(self.next) else {
                     self.next = at;
                     return Ok(None);
-                } else {
-                    anyhow::bail!("记录内存在无效 XML 声明");
+                };
+                if sep != b'>' && !is_xml_ws(sep) && sep != b'/' {
+                    continue;
                 }
-                continue;
-            }
-
-            let Some(before) = buf[..self.next].strip_suffix(name) else { continue };
-            let Some(&sep) = buf.get(self.next) else {
-                self.next = at;
-                return Ok(None);
-            };
-            if sep != b'>' && !is_xml_ws(sep) && sep != b'/' {
-                continue;
-            }
-            if before.ends_with(b"</") {
-                if sep == b'>' && self.depth == 1 {
-                    return Ok(Some(self.next + 1));
-                }
-                self.state = ScanState::EndTag;
-            } else if before.ends_with(b"<") {
-                // An extension can locally rebind the same name. Never cut
-                // the enclosing record at its child's closing tag.
-                self.state = ScanState::NestedStart(0);
-            }
-        }
-    }
-}
-
-/// Scan to the matching close tag of an arbitrary nested element (e.g. `<sheetViews>...</sheetViews>`).
-fn find_nested_close(buf: &[u8], mut cursor: usize, raw_name: &[u8]) -> Result<Option<usize>> {
-    let mut depth = 1usize;
-    while cursor < buf.len() {
-        let Some(rel) = simd_memchr(b'<', &buf[cursor..]) else {
-            return Ok(None);
-        };
-        let at = cursor + rel;
-        let Some(tok) = parse_lt_at(buf, at)? else {
-            return Ok(None);
-        };
-        match tok {
-            XmlSlice::Comment { end } | XmlSlice::CData { end } | XmlSlice::DeclOrPi { end } => {
-                cursor = end;
-            }
-            XmlSlice::Start { end, name_start, name_end, empty } => {
-                if !empty && &buf[name_start..name_end] == raw_name {
-                    depth += 1;
-                }
-                cursor = end;
-            }
-            XmlSlice::End { end, name_start, name_end } => {
-                if &buf[name_start..name_end] == raw_name {
-                    depth -= 1;
-                    if depth == 0 {
-                        return Ok(Some(end));
+                if before.ends_with(b"</") {
+                    if sep == b'>' && self.depth == 1 {
+                        return Ok(Some(self.next + 1));
                     }
+                    self.state = ScanState::EndTag;
+                } else if before.ends_with(b"<") {
+                    // An extension can locally rebind the same name. Never cut
+                    // the enclosing record at its child's closing tag.
+                    self.state = ScanState::NestedStart(0);
                 }
-                cursor = end;
             }
+        })();
+        #[cfg(test)]
+        {
+            let call_end = match &res {
+                Ok(Some(end)) => *end,
+                _ => buf.len(),
+            };
+            crate::capacity::expansion_cost::add(
+                "xlsx.stream.nested_scan_bytes",
+                call_end.saturating_sub(start_next),
+            );
         }
+        res
     }
-    Ok(None)
 }
 
 /// Extract `r="123"` from a `<row ...>` start tag slice without allocating.
@@ -1060,11 +1041,10 @@ pub(super) fn string_table(input: impl Read, table: &mut Strings) -> Result<()> 
                     let rel_item_end = if empty {
                         rel_end
                     } else {
+                        let mut scan = RecordEnd::new(name_end - sb.pos, rel_end);
                         loop {
-                            if let Some(close_end) =
-                                find_nested_close(&sb.buf, sb.pos + rel_end, &raw_name)?
-                            {
-                                break close_end - sb.pos;
+                            if let Some(n) = scan.find_matching_close(sb.rem())? {
+                                break n;
                             }
                             ensure!(sb.fill_more()?, "sharedStrings.xml 子元素未闭合");
                         }
@@ -2670,22 +2650,18 @@ fn scan_worksheet_stream<R: Read>(
                         let rel_end = end - sb.pos;
                         let rel_elem_end = if empty {
                             rel_end
-                        } else if local == b"sheetData" || (in_data && local == b"row") {
+                        } else {
+                            let unclosed_msg = if local == b"sheetData" || (in_data && local == b"row") {
+                                "工作表扩展未闭合"
+                            } else {
+                                "工作表元素未闭合"
+                            };
                             let mut scan = RecordEnd::new(name_end - sb.pos, rel_end);
                             loop {
                                 if let Some(n) = scan.find_matching_close(sb.rem())? {
                                     break n;
                                 }
-                                ensure!(sb.fill_more()?, "工作表扩展未闭合");
-                            }
-                        } else {
-                            loop {
-                                if let Some(close_end) =
-                                    find_nested_close(&sb.buf, sb.pos + rel_end, &raw_name)?
-                                {
-                                    break close_end - sb.pos;
-                                }
-                                ensure!(sb.fill_more()?, "工作表元素未闭合");
+                                ensure!(sb.fill_more()?, "{unclosed_msg}");
                             }
                         };
                         let elem_end = sb.pos + rel_elem_end;
@@ -4032,5 +4008,177 @@ mod xml12_stream {
                 assert_eq!(runs[1].text, if i % 4 == 2 { "X" } else { " Y " });
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod m5p3b_tests {
+    use super::{Loaded, Strings, string_table, worksheet};
+    use std::fmt::Write as _;
+    use std::io::{self, Read};
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct ChunkedCancelReader<'a> {
+        data: &'a [u8],
+        pos: usize,
+        chunk_limit: usize,
+        cancel_after: Option<usize>,
+        bytes_read: Arc<AtomicUsize>,
+    }
+
+    impl Read for ChunkedCancelReader<'_> {
+        fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
+            if let Some(limit) = self.cancel_after
+                && self.pos >= limit
+            {
+                return Err(io::Error::other(crate::xlsx::LOAD_CANCELLED_ERR));
+            }
+            if self.pos >= self.data.len() {
+                return Ok(0);
+            }
+            let n = out.len().min(self.chunk_limit).min(self.data.len() - self.pos);
+            out[..n].copy_from_slice(&self.data[self.pos..self.pos + n]);
+            self.pos += n;
+            self.bytes_read.fetch_add(n, Ordering::Relaxed);
+            Ok(n)
+        }
+    }
+
+    // #183: Multi-chunk metadata elements outside sheetData (mergeCells, dataValidations,
+    // hyperlinks, nested extLst) and non-si SST elements must parse identically across small
+    // refills and stop promptly on cancellation. (Phase 2 adds deterministic O(N) scan-byte
+    // counter assertion via `crate::capacity::expansion_cost::observe`.)
+    #[test]
+    fn m5p3b_183_stream_metadata_elements_across_chunks_and_cancel() {
+        let mut xml = String::from(
+            r#"<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><sheetData><row r="1"><c r="A1"><v>42</v></c></row></sheetData><mergeCells count="128">"#,
+        );
+        for i in 1..=64u32 {
+            write!(xml, r#"<mergeCell ref="A{i}:B{i}"/>"#).unwrap();
+        }
+        xml.push_str("<!-- literal </mergeCells> inside comment -->");
+        for i in 65..=128u32 {
+            write!(xml, r#"<mergeCell ref="A{i}:B{i}"/>"#).unwrap();
+        }
+        xml.push_str(r#"</mergeCells><dataValidations count="64">"#);
+        for i in 1..=64u32 {
+            write!(
+                xml,
+                r#"<dataValidation type="list" sqref="C{i}:C{i}"><formula1>"Yes,No"</formula1></dataValidation>"#
+            )
+            .unwrap();
+        }
+        xml.push_str("</dataValidations><hyperlinks>");
+        for i in 1..=64u32 {
+            write!(
+                xml,
+                r#"<hyperlink ref="D{i}" location="Sheet1!A{i}" display="Row {i}"/>"#
+            )
+            .unwrap();
+        }
+        xml.push_str(
+            r#"</hyperlinks><extLst><ext uri="{OUTER}"><extLst><ext uri="{INNER}">"#,
+        );
+        xml.push_str(&"x".repeat(2048));
+        xml.push_str("</ext></extLst></ext></extLst></worksheet>");
+
+        let mut single_out = Loaded::empty("Sheet1", "xl/worksheets/sheet1.xml");
+        let single_shell = worksheet(
+            xml.as_bytes(),
+            &Strings::default(),
+            &mut single_out,
+            1,
+            256,
+        )
+        .unwrap();
+
+        let read_bytes = Arc::new(AtomicUsize::new(0));
+        let mut chunked_out = Loaded::empty("Sheet1", "xl/worksheets/sheet1.xml");
+        let (chunked_res, readings) = crate::capacity::expansion_cost::observe(None, || {
+            worksheet(
+                ChunkedCancelReader {
+                    data: xml.as_bytes(),
+                    pos: 0,
+                    chunk_limit: 256,
+                    cancel_after: None,
+                    bytes_read: Arc::clone(&read_bytes),
+                },
+                &Strings::default(),
+                &mut chunked_out,
+                1,
+                256,
+            )
+        });
+        let chunked_shell = chunked_res.unwrap();
+        let scanned_ws = readings.get("xlsx.stream.nested_scan_bytes");
+        assert!(
+            scanned_ws > 0 && scanned_ws <= xml.len() * 2,
+            "chunked metadata scan must be O(N): scanned={scanned_ws}, xml_len={}",
+            xml.len()
+        );
+        assert_eq!(chunked_out.sheet.value(0, 0), crate::Value::Number(42.0));
+        assert_eq!(chunked_shell, single_shell);
+        assert!(chunked_shell.contains(r#"<mergeCell ref="A128:B128"/>"#));
+        assert!(chunked_shell.contains(r#"<dataValidation type="list" sqref="C64:C64">"#));
+        assert!(chunked_shell.contains(r#"<hyperlink ref="D64""#));
+        assert!(chunked_shell.contains(r#"<ext uri="{INNER}">"#));
+
+        // Cancellation mid-<mergeCells> must abort immediately without consuming the rest of the stream.
+        let cancel_bytes = Arc::new(AtomicUsize::new(0));
+        let mut cancel_out = Loaded::empty("Sheet1", "xl/worksheets/sheet1.xml");
+        let err = worksheet(
+            ChunkedCancelReader {
+                data: xml.as_bytes(),
+                pos: 0,
+                chunk_limit: 256,
+                cancel_after: Some(1024),
+                bytes_read: Arc::clone(&cancel_bytes),
+            },
+            &Strings::default(),
+            &mut cancel_out,
+            1,
+            256,
+        )
+        .expect_err("mid-metadata cancellation must abort streaming worksheet read");
+        assert!(
+            crate::xlsx::is_load_cancelled_err(&err),
+            "expected cancellation error, got: {err:#}"
+        );
+        assert!(
+            cancel_bytes.load(Ordering::Relaxed) <= 1280,
+            "reader kept reading after cancellation: {} bytes",
+            cancel_bytes.load(Ordering::Relaxed)
+        );
+
+        // Non-<si> multi-chunk metadata element inside sharedStrings.xml.
+        let mut sst = String::from(
+            r#"<sst xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><si><t>Alpha</t></si><extLst><ext uri="{SST}"><!-- </extLst> -->"#,
+        );
+        sst.push_str(&"y".repeat(2048));
+        sst.push_str("</ext></extLst><si><t>Beta</t></si></sst>");
+        let mut table = Strings::default();
+        let (sst_res, sst_readings) = crate::capacity::expansion_cost::observe(None, || {
+            string_table(
+                ChunkedCancelReader {
+                    data: sst.as_bytes(),
+                    pos: 0,
+                    chunk_limit: 128,
+                    cancel_after: None,
+                    bytes_read: Arc::new(AtomicUsize::new(0)),
+                },
+                &mut table,
+            )
+        });
+        sst_res.unwrap();
+        let scanned_sst = sst_readings.get("xlsx.stream.nested_scan_bytes");
+        assert!(
+            scanned_sst > 0 && scanned_sst <= sst.len() * 2,
+            "chunked SST non-si scan must be O(N): scanned={scanned_sst}, sst_len={}",
+            sst.len()
+        );
+        assert_eq!(table.text.get(0), Some("Alpha"));
+        assert_eq!(table.text.get(1), Some("Beta"));
+        assert_eq!(table.text.len(), 2);
     }
 }

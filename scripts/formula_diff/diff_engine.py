@@ -163,6 +163,146 @@ def compare_values(
     return ("MATCH", "ok", 0.0) if a == r else ("DIFF", f"other:{at}", None)
 
 
+def _effective_tolerances(
+    tol_class: str,
+    abs_tol: Optional[float] = None,
+    rel_tol: Optional[float] = None,
+) -> Dict[str, Any]:
+    base_abs, base_rel = TOLERANCE_BY_CLASS.get(tol_class, (1e-12, 1e-9))
+    w_abs, w_rel = WARN_BAND_BY_CLASS.get(tol_class, (1e-8, 1e-6))
+    return {
+        "tol_class": tol_class,
+        "abs_tol": base_abs if abs_tol is None else float(abs_tol),
+        "rel_tol": base_rel if rel_tol is None else float(rel_tol),
+        "warn_abs_tol": w_abs,
+        "warn_rel_tol": w_rel,
+    }
+
+
+def _compute_rel_diff(actual_raw: Any, ref_raw: Any) -> Optional[float]:
+    a = normalize_value(actual_raw)
+    r = normalize_value(ref_raw)
+    if a.get("type") != r.get("type"):
+        return None
+    t = a.get("type")
+    if t == "number":
+        av = float(a["value"])
+        rv = float(r["value"])
+        if av == 0.0:
+            av = 0.0
+        if rv == 0.0:
+            rv = 0.0
+        scale = max(abs(av), abs(rv))
+        return 0.0 if scale == 0.0 else abs(av - rv) / scale
+    if t == "array":
+        ar, ac = int(a.get("rows", 0)), int(a.get("cols", 0))
+        rr, rc = int(r.get("rows", 0)), int(r.get("cols", 0))
+        if ar != rr or ac != rc:
+            return None
+        max_rel: Optional[float] = 0.0
+        a_rows = a.get("value") or []
+        r_rows = r.get("value") or []
+        for ri in range(ar):
+            for ci in range(ac):
+                rd = _compute_rel_diff(a_rows[ri][ci], r_rows[ri][ci])
+                if rd is not None and (max_rel is None or rd > max_rel):
+                    max_rel = rd
+        return max_rel
+    if t in ("blank", "boolean", "string", "error", "lambda"):
+        return 0.0 if a == r else None
+    return None
+
+
+def compare_value_detail(
+    actual_raw: Any,
+    ref_raw: Any,
+    *,
+    tol_class: str = "default",
+    abs_tol: Optional[float] = None,
+    rel_tol: Optional[float] = None,
+    supported: bool = True,
+) -> Dict[str, Any]:
+    out, sig, delta = compare_values(
+        actual_raw,
+        ref_raw,
+        tol_class=tol_class,
+        abs_tol=abs_tol,
+        rel_tol=rel_tol,
+    )
+    tol_info = _effective_tolerances(tol_class, abs_tol, rel_tol)
+    return {
+        "verdict": out,
+        "signature": sig,
+        "abs_diff": delta,
+        "rel_diff": _compute_rel_diff(actual_raw, ref_raw),
+        "tol_class": tol_info["tol_class"],
+        "abs_tol": tol_info["abs_tol"],
+        "rel_tol": tol_info["rel_tol"],
+        "warn_abs_tol": tol_info["warn_abs_tol"],
+        "warn_rel_tol": tol_info["warn_rel_tol"],
+        "supported": bool(supported),
+    }
+
+
+def _extract_tol_summary(detail: Dict[str, Any]) -> Dict[str, Any]:
+    return {
+        "tol_class": detail["tol_class"],
+        "abs_tol": detail["abs_tol"],
+        "rel_tol": detail["rel_tol"],
+        "warn_abs_tol": detail["warn_abs_tol"],
+        "warn_rel_tol": detail["warn_rel_tol"],
+    }
+
+
+def _min_optional(a: Optional[float], b: Optional[float]) -> Optional[float]:
+    if a is None:
+        return b
+    if b is None:
+        return a
+    return min(a, b)
+
+
+def _pick_closer_ref(
+    excel_diff: Dict[str, Any],
+    wps_diff: Dict[str, Any],
+    *,
+    allow_both_on_tie: bool = True,
+) -> Tuple[str, Dict[str, Any]]:
+    """Symmetrically select the closer reference ('excel', 'wps', or 'both' on exact tie)."""
+    ed = excel_diff.get("abs_diff")
+    wd = wps_diff.get("abs_diff")
+    if ed is not None and wd is not None:
+        if ed < wd:
+            return "excel", excel_diff
+        if wd < ed:
+            return "wps", wps_diff
+        if allow_both_on_tie:
+            return "both", excel_diff
+        return "excel", excel_diff
+    if ed is not None:
+        return "excel", excel_diff
+    if wd is not None:
+        return "wps", wps_diff
+    return ("both" if allow_both_on_tie else "excel"), excel_diff
+
+
+def _apply_ref_summary(
+    base: Dict[str, Any],
+    *,
+    matched_ref: Optional[str],
+    aligns_with: Optional[str],
+    detail: Dict[str, Any],
+    diff_signature: Optional[str] = None,
+) -> None:
+    base["matched_ref"] = matched_ref
+    base["cellan_aligns_with"] = aligns_with
+    base["abs_diff"] = detail["abs_diff"]
+    base["rel_diff"] = detail["rel_diff"]
+    base["max_delta"] = detail["abs_diff"]
+    base["tolerance"] = _extract_tol_summary(detail)
+    base["diff_signature"] = detail["signature"] if diff_signature is None else diff_signature
+
+
 def _is_intentional_name_poison(case: Dict[str, Any]) -> bool:
     formula = str(case.get("formula", "")).upper()
     tags = case.get("tags") or []
@@ -227,6 +367,7 @@ def classify_case_3way(
     e_val = normalize_value(e_rec.get("result")) if (e_rec and e_rec.get("status") == "ok") else None
     w_val = normalize_value(w_rec.get("result")) if (w_rec and w_rec.get("status") == "ok") else None
 
+    tol_summary = _effective_tolerances(tol_class, abs_tol, rel_tol)
     base: Dict[str, Any] = {
         "id": cid,
         "category": case.get("category", "unknown"),
@@ -239,9 +380,15 @@ def classify_case_3way(
         "tags": tags,
         "verdict": "PASS",
         "oracle_mode": "consensus",
+        "matched_ref": None,
         "cellan_aligns_with": None,
         "diff_signature": "ok",
+        "abs_diff": None,
+        "rel_diff": None,
         "max_delta": None,
+        "tolerance": tol_summary,
+        "excel_diff": None,
+        "wps_diff": None,
         "cellan_status": c_rec.get("status") if c_rec else "missing",
         "excel_status": e_rec.get("status") if e_rec else "unavailable",
         "wps_status": w_rec.get("status") if w_rec else "unavailable",
@@ -307,12 +454,44 @@ def classify_case_3way(
             if w_uses_unsup:
                 w_unsup = True
 
+    excel_diff = (
+        compare_value_detail(
+            c_val,
+            e_val,
+            tol_class=tol_class,
+            abs_tol=abs_tol,
+            rel_tol=rel_tol,
+            supported=(not e_unsup),
+        )
+        if e_avail
+        else None
+    )
+    wps_diff = (
+        compare_value_detail(
+            c_val,
+            w_val,
+            tol_class=tol_class,
+            abs_tol=abs_tol,
+            rel_tol=rel_tol,
+            supported=(not w_unsup),
+        )
+        if w_avail
+        else None
+    )
+    base["excel_diff"] = excel_diff
+    base["wps_diff"] = wps_diff
+
     # Both Excel & WPS unsupported (e.g. REGEX*, or nested mix of Excel-unsup + WPS-unsup)
     if e_unsup and w_unsup:
         if c_is_name and e_avail and w_avail and not (e_uses_unsup and w_uses_unsup):
             base["verdict"] = "PASS"
             base["oracle_mode"] = "consensus"
+            base["matched_ref"] = "both"
+            base["cellan_aligns_with"] = "both"
             base["diff_signature"] = "ok"
+            base["abs_diff"] = 0.0
+            base["rel_diff"] = 0.0
+            base["max_delta"] = 0.0
             return base
         base["verdict"] = "VERSION_UNSUPPORTED"
         base["oracle_mode"] = "none_supported"
@@ -321,48 +500,49 @@ def classify_case_3way(
 
     # Only WPS supports the function (e.g. Excel 365 functions TAKE/TEXTBEFORE/LAMBDA/MAP...)
     if e_unsup and not w_unsup:
+        assert wps_diff is not None
         base["oracle_mode"] = "wps_only"
         if _record_has_guard_or_trunc_issue(w_rec):
             base["verdict"] = "PRECISION_WARN"
             base["diff_signature"] = "wps_spill_truncated"
             return base
-        out, sig, delta = compare_values(c_val, w_val, tol_class=tol_class, abs_tol=abs_tol, rel_tol=rel_tol)
-        base["max_delta"] = delta
-        base["diff_signature"] = sig
+        out = wps_diff["verdict"]
         if out == "MATCH":
             base["verdict"] = "PASS"
-            base["cellan_aligns_with"] = "wps"
+            _apply_ref_summary(base, matched_ref="wps", aligns_with="wps", detail=wps_diff)
         elif out == "PRECISION_WARN":
             base["verdict"] = "PRECISION_WARN"
+            _apply_ref_summary(base, matched_ref="wps", aligns_with="wps", detail=wps_diff)
         else:
             base["verdict"] = "CELLAN_BUG"
-            base["cellan_aligns_with"] = "neither"
+            _apply_ref_summary(base, matched_ref=None, aligns_with="neither", detail=wps_diff)
         return base
 
     # Only Excel supports the function (e.g. 53 WPS-missing functions BETA.DIST/FLOOR.MATH/FORECAST.ETS...)
     if w_unsup and not e_unsup:
+        assert excel_diff is not None
         base["oracle_mode"] = "excel_only"
         if _record_has_guard_or_trunc_issue(e_rec):
             base["verdict"] = "PRECISION_WARN"
             base["diff_signature"] = "excel_spill_truncated"
             return base
-        out, sig, delta = compare_values(c_val, e_val, tol_class=tol_class, abs_tol=abs_tol, rel_tol=rel_tol)
-        base["max_delta"] = delta
-        base["diff_signature"] = sig
+        out = excel_diff["verdict"]
         if out == "MATCH":
             base["verdict"] = "PASS"
-            base["cellan_aligns_with"] = "excel"
+            _apply_ref_summary(base, matched_ref="excel", aligns_with="excel", detail=excel_diff)
         elif out == "PRECISION_WARN":
             base["verdict"] = "PRECISION_WARN"
+            _apply_ref_summary(base, matched_ref="excel", aligns_with="excel", detail=excel_diff)
         else:
             base["verdict"] = "CELLAN_BUG"
-            base["cellan_aligns_with"] = "neither"
+            _apply_ref_summary(base, matched_ref=None, aligns_with="neither", detail=excel_diff)
         return base
 
     # Both Excel AND WPS support the function!
+    assert excel_diff is not None and wps_diff is not None
     ew_out, ew_sig, _ = compare_values(e_val, w_val, tol_class=tol_class, abs_tol=abs_tol, rel_tol=rel_tol)
-    ce_out, ce_sig, ce_delta = compare_values(c_val, e_val, tol_class=tol_class, abs_tol=abs_tol, rel_tol=rel_tol)
-    cw_out, cw_sig, cw_delta = compare_values(c_val, w_val, tol_class=tol_class, abs_tol=abs_tol, rel_tol=rel_tol)
+    ce_out, ce_sig, ce_delta = excel_diff["verdict"], excel_diff["signature"], excel_diff["abs_diff"]
+    cw_out, cw_sig, cw_delta = wps_diff["verdict"], wps_diff["signature"], wps_diff["abs_diff"]
 
     if ew_out in ("MATCH", "PRECISION_WARN"):
         # Excel & WPS agree -> gold consensus!
@@ -373,43 +553,116 @@ def classify_case_3way(
                 base["diff_signature"] = "oracle_spill_truncated"
             else:
                 base["verdict"] = "PASS"
-                base["cellan_aligns_with"] = "both"
-                base["diff_signature"] = "ok"
-                base["max_delta"] = ce_delta
+                if ce_out == "MATCH" and cw_out == "MATCH":
+                    base["matched_ref"] = "both"
+                    base["cellan_aligns_with"] = "both"
+                    base["diff_signature"] = "ok"
+                    min_abs = _min_optional(ce_delta, cw_delta)
+                    min_rel = _min_optional(excel_diff["rel_diff"], wps_diff["rel_diff"])
+                    base["abs_diff"] = min_abs
+                    base["rel_diff"] = min_rel
+                    base["max_delta"] = min_abs
+                    base["tolerance"] = _extract_tol_summary(excel_diff)
+                elif ce_out == "MATCH":
+                    _apply_ref_summary(
+                        base,
+                        matched_ref="excel",
+                        aligns_with="excel",
+                        detail=excel_diff,
+                        diff_signature="ok",
+                    )
+                else:
+                    _apply_ref_summary(
+                        base,
+                        matched_ref="wps",
+                        aligns_with="wps",
+                        detail=wps_diff,
+                        diff_signature="ok",
+                    )
         elif ce_out == "PRECISION_WARN" or cw_out == "PRECISION_WARN":
             base["verdict"] = "PRECISION_WARN"
-            base["diff_signature"] = ce_sig if ce_out == "PRECISION_WARN" else cw_sig
-            base["max_delta"] = ce_delta
+            if ce_out == "PRECISION_WARN" and cw_out != "PRECISION_WARN":
+                _apply_ref_summary(base, matched_ref="excel", aligns_with="excel", detail=excel_diff)
+            elif cw_out == "PRECISION_WARN" and ce_out != "PRECISION_WARN":
+                _apply_ref_summary(base, matched_ref="wps", aligns_with="wps", detail=wps_diff)
+            else:
+                chosen_ref, chosen_detail = _pick_closer_ref(excel_diff, wps_diff, allow_both_on_tie=True)
+                _apply_ref_summary(
+                    base,
+                    matched_ref=chosen_ref,
+                    aligns_with=chosen_ref,
+                    detail=chosen_detail,
+                )
         else:
             base["verdict"] = "CELLAN_BUG"
-            base["cellan_aligns_with"] = "neither"
-            base["diff_signature"] = ce_sig
-            base["max_delta"] = ce_delta
+            _, closer = _pick_closer_ref(excel_diff, wps_diff, allow_both_on_tie=False)
+            sig = closer["signature"] if ce_sig == cw_sig else "|".join(sorted([ce_sig, cw_sig]))
+            _apply_ref_summary(
+                base,
+                matched_ref=None,
+                aligns_with="neither",
+                detail=closer,
+                diff_signature=sig,
+            )
         return base
 
     # Excel != WPS (true engine divergence!)
     base["oracle_mode"] = "divergent"
-    if ce_out == "MATCH":
+    if ce_out == "MATCH" and cw_out == "MATCH":
+        chosen_ref, chosen_detail = _pick_closer_ref(excel_diff, wps_diff, allow_both_on_tie=True)
         base["verdict"] = "EXCEL_WPS_DIVERGENCE"
-        base["cellan_aligns_with"] = "excel"
-        base["diff_signature"] = f"excel_vs_wps:{ew_sig}"
-        base["max_delta"] = ce_delta
+        _apply_ref_summary(
+            base,
+            matched_ref=chosen_ref,
+            aligns_with=chosen_ref,
+            detail=chosen_detail,
+            diff_signature=f"excel_vs_wps:{ew_sig}",
+        )
+    elif ce_out == "MATCH":
+        base["verdict"] = "EXCEL_WPS_DIVERGENCE"
+        _apply_ref_summary(
+            base,
+            matched_ref="excel",
+            aligns_with="excel",
+            detail=excel_diff,
+            diff_signature=f"excel_vs_wps:{ew_sig}",
+        )
     elif cw_out == "MATCH":
         base["verdict"] = "EXCEL_WPS_DIVERGENCE"
-        base["cellan_aligns_with"] = "wps"
-        base["diff_signature"] = f"excel_vs_wps:{ew_sig}"
-        base["max_delta"] = cw_delta
+        _apply_ref_summary(
+            base,
+            matched_ref="wps",
+            aligns_with="wps",
+            detail=wps_diff,
+            diff_signature=f"excel_vs_wps:{ew_sig}",
+        )
     elif ce_out == "PRECISION_WARN" or cw_out == "PRECISION_WARN":
         base["verdict"] = "PRECISION_WARN"
-        base["cellan_aligns_with"] = "excel" if ce_out == "PRECISION_WARN" else "wps"
-        base["diff_signature"] = f"divergent_prec:{ce_sig}"
-        base["max_delta"] = ce_delta
+        if ce_out == "PRECISION_WARN" and cw_out != "PRECISION_WARN":
+            chosen_ref, chosen_detail = "excel", excel_diff
+        elif cw_out == "PRECISION_WARN" and ce_out != "PRECISION_WARN":
+            chosen_ref, chosen_detail = "wps", wps_diff
+        else:
+            chosen_ref, chosen_detail = _pick_closer_ref(excel_diff, wps_diff, allow_both_on_tie=True)
+        _apply_ref_summary(
+            base,
+            matched_ref=chosen_ref,
+            aligns_with=chosen_ref,
+            detail=chosen_detail,
+            diff_signature=f"divergent_prec:{chosen_detail['signature']}",
+        )
     else:
         # Three-way split: CELLAN matches NEITHER Excel NOR WPS -> real CELLAN_BUG!
         base["verdict"] = "CELLAN_BUG"
-        base["cellan_aligns_with"] = "neither"
-        base["diff_signature"] = f"three_way_split:{ce_sig}"
-        base["max_delta"] = ce_delta
+        _, closer = _pick_closer_ref(excel_diff, wps_diff, allow_both_on_tie=False)
+        split_sig = ce_sig if ce_sig == cw_sig else "|".join(sorted([ce_sig, cw_sig]))
+        _apply_ref_summary(
+            base,
+            matched_ref=None,
+            aligns_with="neither",
+            detail=closer,
+            diff_signature=f"three_way_split:{split_sig}",
+        )
     return base
 
 
@@ -600,23 +853,66 @@ def _extract_cell_val(cell_entry: Optional[Dict[str, Any]]) -> Dict[str, Any]:
     return normalize_value(raw)
 
 
+def _iter_plan_objects(raw: Any) -> List[Dict[str, Any]]:
+    if raw is None:
+        return []
+    if isinstance(raw, list):
+        return [p for p in raw if isinstance(p, dict)]
+    if isinstance(raw, dict):
+        if isinstance(raw.get("plans"), list):
+            return [p for p in raw["plans"] if isinstance(p, dict)]
+        return [raw]
+    return []
+
+
 def planned_steps(plan_path):
     # Range records are sparse. Explicit anchors, including blank ones, must
     # be present even if both engines omit the same cell or the entire step.
     expected = {}
-    for plan in read_json(plan_path) if plan_path else ():
+    if not plan_path:
+        return expected
+    for plan in _iter_plan_objects(read_json(plan_path)):
         pid = plan.get("plan_id") or plan["id"]
-        for step in [{"step": 0}, *plan["steps"]]:
+        raw_steps = list(plan.get("steps") or [])
+        has_explicit_step0 = bool(
+            raw_steps
+            and raw_steps[0].get("step") == 0
+            and not (raw_steps[0].get("ops") or raw_steps[0].get("op"))
+        )
+        all_steps = raw_steps if has_explicit_step0 else [{"step": 0}, *raw_steps]
+        plan_watch = plan.get("watch") or []
+        for step in all_steps:
             key = (pid, step["step"])
             if key in expected:
                 raise ValueError(f"Duplicate plan step {key}")
-            watch = step.get("watch", plan.get("watch", []))
+            step_watch = step.get("watch")
+            watch = plan_watch if step_watch is None else step_watch
             anchors = set()
             for item in watch:
                 row, col = parse_a1(item["cell"])
                 anchors.add(f"{item['sheet']}!{col_to_letters(col)}{row}")
             expected[key] = anchors
     return expected
+
+
+def _missing_observation_reason(
+    snap: Dict[str, Any],
+    records: Dict[str, Any],
+    addr: str,
+) -> Optional[str]:
+    if not snap:
+        return "missing_snapshot"
+    if addr not in records:
+        return "missing_cell"
+    entry = records.get(addr)
+    if not isinstance(entry, dict):
+        return "invalid_entry"
+    status = entry.get("status", "ok")
+    if status != "ok":
+        return f"engine_status:{status}"
+    if entry.get("result", entry.get("value")) is None:
+        return "null_result"
+    return None
 
 
 def indexed_steps(engine, path, expected, errors):
@@ -657,6 +953,7 @@ def run_stateful_diff(
     if not steps or not hosts or (plan_path and not expected):
         errors.append("No paired stateful observations")
     step_reports = []
+    all_missing_observations: List[Dict[str, Any]] = []
     total_cells_checked = total_cellan_bugs = total_inc_failures = total_divergences = 0
     internal_steps = internal_cells = 0
     checked_by_host = {e: 0 for e in hosts}
@@ -675,6 +972,7 @@ def run_stateful_diff(
             errors.append(f"Missing internal comparison at {k}")
 
         missing = {e: [] for e in rows}
+        step_missing_obs: List[Dict[str, Any]] = []
         for e, snap in rows.items():
             if not snap:
                 errors.append(f"{e} missing step {k}")
@@ -688,12 +986,20 @@ def run_stateful_diff(
         for addr in all_addrs:
             values = {}
             for e, records in cells.items():
-                entry = records.get(addr)
-                if (not isinstance(entry, dict) or entry.get("status", "ok") != "ok"
-                        or entry.get("result", entry.get("value")) is None):
+                reason = _missing_observation_reason(rows[e], records, addr)
+                if reason is not None:
                     missing[e].append(addr)
+                    obs = {
+                        "plan_id": k[0],
+                        "step": k[1],
+                        "engine": e,
+                        "cell": addr,
+                        "reason": reason,
+                    }
+                    step_missing_obs.append(obs)
+                    all_missing_observations.append(obs)
                     continue
-                values[e] = _extract_cell_val(entry)
+                values[e] = _extract_cell_val(records.get(addr))
             if "cellan" not in values:
                 continue
             for e in hosts:
@@ -740,7 +1046,12 @@ def run_stateful_diff(
 
         for e, addrs in missing.items():
             if addrs:
-                errors.append(f"{e} missing {len(addrs)} cells at {k}")
+                reasons_summary = sorted({
+                    obs["reason"] for obs in step_missing_obs if obs["engine"] == e
+                })
+                errors.append(
+                    f"{e} missing {len(addrs)} cells at {k} ({', '.join(reasons_summary)}): {', '.join(addrs[:5])}"
+                )
         step_reports.append({
             "plan_id": k[0],
             "step": k[1],
@@ -750,6 +1061,7 @@ def run_stateful_diff(
             "cells_checked": compared,
             "watched_cells": len(all_addrs),
             "missing_cells": missing,
+            "missing_observations": step_missing_obs,
             "diff_count": len(diffs),
             "diffs": diffs,
         })
@@ -760,6 +1072,8 @@ def run_stateful_diff(
         "status": "incomplete" if errors else "ok",
         "incomplete": bool(errors),
         "coverage_errors": errors,
+        "missing_observation_count": len(all_missing_observations),
+        "missing_observations": all_missing_observations,
         "internal_steps_checked": internal_steps,
         "internal_cells_observed": internal_cells,
         "external_cells_checked": total_cells_checked,
@@ -777,20 +1091,32 @@ def run_stateful_diff(
     md = [
         "# Stateful Dynamic Edit Sequence 3-Way Diff Report",
         "",
-        f"- **Coverage** {summary['status']}, {internal_steps} internal checks, {len(errors)} gaps",
+        f"- **Coverage** {summary['status']}, {internal_steps} internal checks, {len(errors)} gaps, {len(all_missing_observations)} missing observations",
         f"- **Snapshots**: `{summary['total_snapshots']}`",
         f"- **Cells Checked**: `{summary['total_cells_checked']}`",
         f"- **Incremental != Full Failures**: `{summary['incremental_failures']}`",
         f"- **CELLAN_BUG Cells**: `{summary['cellan_bug_cells']}`",
         f"- **EXCEL_WPS_DIVERGENCE Cells**: `{summary['excel_wps_divergence_cells']}`",
         "",
-        "| Plan | Step | Name | Inc==Full | Cells | Diffs |",
-        "|---|---:|---|---|---:|---:|",
+        "| Plan | Step | Name | Inc==Full | Cells | Missing | Diffs |",
+        "|---|---:|---|---|---:|---:|---:|",
     ]
     for sr in step_reports:
         md.append(
-            f"| `{sr['plan_id']}` | {sr['step']} | `{sr['name']}` | `{sr['incremental_matches_full']}` | {sr['cells_checked']} | {sr['diff_count']} |"
+            f"| `{sr['plan_id']}` | {sr['step']} | `{sr['name']}` | `{sr['incremental_matches_full']}` | {sr['cells_checked']} | {len(sr['missing_observations'])} | {sr['diff_count']} |"
         )
+    if all_missing_observations:
+        md += [
+            "",
+            "## Missing Observations",
+            "",
+            "| Plan | Step | Engine | Cell | Reason |",
+            "|---|---:|---|---|---|",
+        ]
+        for obs in all_missing_observations[:50]:
+            md.append(
+                f"| `{obs['plan_id']}` | {obs['step']} | `{obs['engine']}` | `{obs['cell']}` | `{obs['reason']}` |"
+            )
     md.extend(["", *[f"- {msg}" for msg in errors]])
     (out_dir / "STATEFUL_REPORT.md").write_text("\n".join(md) + "\n", encoding="utf-8")
     return summary

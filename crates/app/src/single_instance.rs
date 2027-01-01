@@ -376,8 +376,87 @@ pub(crate) fn claim_pending_with_port(
     }
 }
 
-/// 注册为 .xlsx/.xlsm/.xls/.csv 的打开方式（当前用户，不需要管理员）
-pub fn register_association(exe: &std::path::Path) -> std::io::Result<()> {
+pub const ASSOCIATED_EXTENSIONS: [&str; 4] = ["xlsx", "xlsm", "xls", "csv"];
+
+/// 尝试将表格文件类型设为默认打开方式后的逐项回执。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DefaultAssociationReport {
+    /// 已成功写入默认关联的扩展名（Windows 10+ 仍可能要求用户确认一次）
+    pub registered: Vec<&'static str>,
+    /// 写入失败的扩展名与原因 `(ext, detail)`
+    pub failed: Vec<(&'static str, String)>,
+}
+
+impl DefaultAssociationReport {
+    pub fn all_succeeded(&self) -> bool {
+        self.failed.is_empty() && self.registered.len() == ASSOCIATED_EXTENSIONS.len()
+    }
+
+    pub fn format_status_message(&self) -> String {
+        let fmt_exts = |exts: &[&str]| -> String {
+            exts.iter()
+                .map(|e| format!(".{e}"))
+                .collect::<Vec<_>>()
+                .join("/")
+        };
+        if self.all_succeeded() {
+            let all = fmt_exts(&self.registered);
+            return crate::i18n::format_ui!(
+                "已登记为 {all} 的默认打开方式；Windows 可能还会问你一次是否允许",
+                "Registered as default app for {all}. Windows may still ask you to confirm.",
+            );
+        }
+        let failed_detail = self
+            .failed
+            .iter()
+            .map(|(ext, err)| {
+                let reason = err.trim();
+                if reason.is_empty() {
+                    format!(".{ext}")
+                } else {
+                    format!(".{ext}（{reason}）")
+                }
+            })
+            .collect::<Vec<_>>()
+            .join("、");
+        if self.registered.is_empty() {
+            crate::i18n::format_ui!(
+                "已加入“打开方式”列表，但全部默认关联设置失败：{failed_detail}",
+                "Added to Open With, but setting default app failed for all types: {failed_detail}",
+            )
+        } else {
+            let ok = fmt_exts(&self.registered);
+            crate::i18n::format_ui!(
+                "部分默认关联已登记（{ok}，Windows 可能仍需确认），以下类型失败：{failed_detail}",
+                "Partially registered as default ({ok}; Windows may still ask to confirm). Failed: {failed_detail}",
+            )
+        }
+    }
+}
+
+fn run_reg_command(args: &[&str]) -> std::io::Result<()> {
+    let out = crate::hidden_console_cmd("reg").args(args).output()?;
+    if !out.status.success() {
+        let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+        let detail = if stderr.is_empty() {
+            format!("reg exit status: {}", out.status)
+        } else {
+            stderr
+        };
+        return Err(std::io::Error::other(detail));
+    }
+    Ok(())
+}
+
+fn refresh_shell_associations() {
+    let _ = std::process::Command::new("ie4uinit.exe").arg("-show").spawn();
+}
+
+pub(crate) fn register_association_with(
+    exe: &std::path::Path,
+    run_reg: &mut impl FnMut(&[&str]) -> std::io::Result<()>,
+    refresh_shell: impl FnOnce(),
+) -> std::io::Result<()> {
     let exe = exe.display().to_string();
     let exe_name = exe
         .rsplit(['\\', '/'])
@@ -385,49 +464,57 @@ pub fn register_association(exe: &std::path::Path) -> std::io::Result<()> {
         .filter(|s| !s.is_empty())
         .unwrap_or("CELLAN.exe");
     let prog_id = "CELLAN.Workbook";
-    let run = |args: &[&str]| -> std::io::Result<()> {
-        let out = crate::hidden_console_cmd("reg")
-            .args(args)
-            .output()?;
-        if !out.status.success() {
-            return Err(std::io::Error::other(
-                String::from_utf8_lossy(&out.stderr).to_string(),
-            ));
-        }
-        Ok(())
-    };
     // ProgID：说明这是什么样的文件、用什么命令打开
-    run(&["add", &format!("HKCU\\Software\\Classes\\{prog_id}"), "/ve", "/d", "电子表格工作簿（CELLAN）", "/f"])?;
-    run(&["add", &format!("HKCU\\Software\\Classes\\{prog_id}\\DefaultIcon"), "/ve", "/d", &format!("{exe},0"), "/f"])?;
-    run(&["add", &format!("HKCU\\Software\\Classes\\{prog_id}\\shell\\open\\command"), "/ve", "/d", &format!("\"{exe}\" \"%1\""), "/f"])?;
+    run_reg(&["add", &format!("HKCU\\Software\\Classes\\{prog_id}"), "/ve", "/d", "电子表格工作簿（CELLAN）", "/f"])?;
+    run_reg(&["add", &format!("HKCU\\Software\\Classes\\{prog_id}\\DefaultIcon"), "/ve", "/d", &format!("{exe},0"), "/f"])?;
+    run_reg(&["add", &format!("HKCU\\Software\\Classes\\{prog_id}\\shell\\open\\command"), "/ve", "/d", &format!("\"{exe}\" \"%1\""), "/f"])?;
     // 挂到常见表格扩展名上：出现在"打开方式"列表里
-    for ext in ["xlsx", "xlsm", "xls", "csv"] {
-        run(&["add", &format!("HKCU\\Software\\Classes\\.{ext}\\OpenWithProgids"), "/v", prog_id, "/t", "REG_NONE", "/d", "", "/f"])?;
-        run(&["add", &format!("HKCU\\Software\\Classes\\Applications\\{exe_name}\\shell\\open\\command"), "/ve", "/d", &format!("\"{exe}\" \"%1\""), "/f"])?;
+    for ext in ASSOCIATED_EXTENSIONS {
+        run_reg(&["add", &format!("HKCU\\Software\\Classes\\.{ext}\\OpenWithProgids"), "/v", prog_id, "/t", "REG_NONE", "/d", "", "/f"])?;
+        run_reg(&["add", &format!("HKCU\\Software\\Classes\\Applications\\{exe_name}\\shell\\open\\command"), "/ve", "/d", &format!("\"{exe}\" \"%1\""), "/f"])?;
     }
-    // 让资源管理器立刻认到新关联
-    let _ = std::process::Command::new("ie4uinit.exe").arg("-show").spawn();
+    refresh_shell();
     Ok(())
 }
 
-/// 把 .xlsx/.xlsm/.xls/.csv 直接指到我们（Windows 10 起系统仍会要求用户确认一次默认应用）
-pub fn set_default(exe: &std::path::Path) -> std::io::Result<()> {
-    register_association(exe)?;
+/// 注册为 .xlsx/.xlsm/.xls/.csv 的打开方式（当前用户，不需要管理员）
+pub fn register_association(exe: &std::path::Path) -> std::io::Result<()> {
+    register_association_with(exe, &mut run_reg_command, refresh_shell_associations)
+}
+
+pub(crate) fn set_default_with(
+    exe: &std::path::Path,
+    run_reg: &mut impl FnMut(&[&str]) -> std::io::Result<()>,
+    refresh_shell: impl FnOnce(),
+) -> std::io::Result<DefaultAssociationReport> {
+    register_association_with(exe, run_reg, || {})?;
     let prog_id = "CELLAN.Workbook";
-    for ext in ["xlsx", "xlsm", "xls", "csv"] {
-        let _ = crate::hidden_console_cmd("reg")
-            .args([
-                "add",
-                &format!("HKCU\\Software\\Classes\\.{ext}"),
-                "/ve",
-                "/d",
-                prog_id,
-                "/f",
-            ])
-            .output();
+    let mut report = DefaultAssociationReport {
+        registered: Vec::with_capacity(ASSOCIATED_EXTENSIONS.len()),
+        failed: Vec::new(),
+    };
+    for ext in ASSOCIATED_EXTENSIONS {
+        match run_reg(&[
+            "add",
+            &format!("HKCU\\Software\\Classes\\.{ext}"),
+            "/ve",
+            "/d",
+            prog_id,
+            "/f",
+        ]) {
+            Ok(()) => report.registered.push(ext),
+            Err(err) => report.failed.push((ext, err.to_string())),
+        }
     }
-    let _ = std::process::Command::new("ie4uinit.exe").arg("-show").spawn();
-    Ok(())
+    if !report.registered.is_empty() {
+        refresh_shell();
+    }
+    Ok(report)
+}
+
+/// 把 .xlsx/.xlsm/.xls/.csv 直接指到我们（Windows 10 起系统仍会要求用户确认一次默认应用）
+pub fn set_default(exe: &std::path::Path) -> std::io::Result<DefaultAssociationReport> {
+    set_default_with(exe, &mut run_reg_command, refresh_shell_associations)
 }
 
 #[cfg(test)]

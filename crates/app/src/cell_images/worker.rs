@@ -667,6 +667,15 @@ pub(crate) struct PreparedConvertCommit {
     pub(crate) failed_items: Vec<(String, String)>,
 }
 
+fn format_convert_failure_target(label: &str, coord: (u32, u32)) -> String {
+    let loc = sheetcore::model::cell_name(coord.0, coord.1);
+    if label.trim().is_empty() {
+        loc
+    } else {
+        format!("{label} ({loc})")
+    }
+}
+
 /// Spawn background preparation job for Tool 2 (Floating <-> Embedded).
 ///
 /// Opens `Workbook::open_media_zip_source()` AT MOST ONCE for lazy disk-backed pictures,
@@ -734,7 +743,10 @@ pub(crate) fn spawn_convert_prepare_job(
                             .and_then(|src| src.read_part(&pic.part, MAX_SINGLE_IMAGE_BYTES as usize))
                     };
                     let Some(raw) = raw_opt else {
-                        failed_items.push((item.label.clone(), "无法读取原浮动图片数据".into()));
+                        failed_items.push((
+                            format_convert_failure_target(&item.label, item.cell_coord),
+                            "无法读取原浮动图片数据".into(),
+                        ));
                         ctl.step();
                         continue;
                     };
@@ -774,7 +786,10 @@ pub(crate) fn spawn_convert_prepare_job(
                             }
                         }
                         Err(e) => {
-                            failed_items.push((item.label.clone(), format!("{e:#}")));
+                            failed_items.push((
+                                format_convert_failure_target(&item.label, item.cell_coord),
+                                format!("{e:#}"),
+                            ));
                         }
                     }
                     ctl.step();
@@ -855,14 +870,20 @@ pub(crate) fn spawn_convert_prepare_job(
                         continue;
                     };
                     let Some(asset) = snapshot.cell_images.get(id) else {
-                        failed_items.push((item.label.clone(), "未找到对应内嵌图片字节".into()));
+                        failed_items.push((
+                            format_convert_failure_target(&item.label, item.cell_coord),
+                            "未找到对应内嵌图片字节".into(),
+                        ));
                         ctl.step();
                         continue;
                     };
                     match float(sh, item.cell_coord, asset, opts.fit_to_cell_bounds) {
                         Ok(pic) => new_pics.push(pic),
                         Err(e) => {
-                            failed_items.push((item.label.clone(), format!("{e:#}")));
+                            failed_items.push((
+                                format_convert_failure_target(&item.label, item.cell_coord),
+                                format!("{e:#}"),
+                            ));
                             ctl.step();
                             continue;
                         }
@@ -1127,7 +1148,7 @@ pub(crate) fn spawn_export_run_job(
         ctl.begin(total);
         let mut zip_source = snapshot.open_media_zip_source();
         let mut exported_count = 0usize;
-        let mut skipped_count = 0usize;
+        let skipped_count = 0usize;
         let mut failed_items = Vec::new();
         let mut cancelled = false;
 
@@ -1158,7 +1179,6 @@ pub(crate) fn spawn_export_run_job(
                 }
             };
             let Some(raw) = raw_bytes else {
-                skipped_count += 1;
                 failed_items.push((item.file_name.clone(), "图片原始数据缺失或尚未下载".into()));
                 ctl.step();
                 continue;

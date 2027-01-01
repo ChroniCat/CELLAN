@@ -1297,6 +1297,11 @@ impl StructureHistory {
     pub(crate) fn snapshots(&self) -> Option<(&StructureSnapshot, &StructureSnapshot)> {
         self.inner.snapshots()
     }
+
+    #[cfg(test)]
+    pub(crate) fn wait_worker_done(&self) {
+        self.inner.wait_worker_done();
+    }
 }
 
 impl fmt::Debug for StructureHistory {

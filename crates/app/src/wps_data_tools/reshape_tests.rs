@@ -508,21 +508,6 @@ fn reshape_small_screen_pivot_three_row_keys_join_text_keeps_footer_visible() {
     }
 
     // 2. 小屏高缩放（1366x768 @ 125% = 1092x614 与 1280x720 @ 150% = 853x480）+ 3 行标签 + JoinText + 错误条
-    app.dialogs.data.wps_data_dialog = None;
-    app.ribbon_action("TableReshape", &ctx);
-    let mut d = app.dialogs.data.wps_data_dialog.take().unwrap();
-    {
-        let p = d.reshape.as_mut().unwrap();
-        p.mode = ReshapeMode::PivotExpand;
-        p.row_keys = vec![0, 1, 2];
-        p.col_field = Some(3);
-        p.value_field = Some(4);
-        p.agg = AggFunc::JoinText;
-        p.error = "示例错误提示，验证小屏高缩放时底部按钮不被裁切".into();
-        p.settle(&app.split_view());
-    }
-    app.dialogs.data.wps_data_dialog = Some(d);
-
     fn find_label(shape: &egui::epaint::Shape, label: &str) -> Option<egui::Pos2> {
         match shape {
             egui::epaint::Shape::Text(t) if t.galley.text() == label => {
@@ -532,20 +517,82 @@ fn reshape_small_screen_pivot_three_row_keys_join_text_keeps_footer_visible() {
             _ => None,
         }
     }
-    for (w, h) in [(1092.0f32, 614.0f32), (853.0, 480.0)] {
-        let small_frame = |app: &mut SheetApp| {
-            let input = egui::RawInput {
-                screen_rect: Some(egui::Rect::from_min_size(
-                    egui::Pos2::ZERO,
-                    egui::vec2(w, h),
-                )),
-                ..Default::default()
-            };
-            ctx.run(input, |ctx| app.show_wps_data_tools(ctx))
+
+    let open_three_row_pivot = |app: &mut SheetApp| {
+        app.dialogs.data.wps_data_dialog = None;
+        // Complete initial schema detection first so subsequent settle/render cannot overwrite row_keys/col_field.
+        let mut d = open_reshape(app, &ctx);
+        {
+            let p = d.reshape.as_mut().unwrap();
+            p.mode = ReshapeMode::PivotExpand;
+            p.row_keys = vec![0, 1, 2];
+            p.col_field = Some(3);
+            p.value_field = Some(4);
+            p.agg = AggFunc::JoinText;
+            p.error = "示例错误提示，验证小屏高缩放时底部按钮不被裁切".into();
+            p.settle(&app.split_view());
+            assert_eq!(p.row_keys, vec![0, 1, 2]);
+            assert_eq!(p.col_field, Some(3));
+            assert_eq!(p.value_field, Some(4));
+            assert!(p.preview_ready(&app.split_view()));
+        }
+        app.dialogs.data.wps_data_dialog = Some(d);
+    };
+
+    let small_frame = |app: &mut SheetApp, w: f32, h: f32, events: Vec<egui::Event>| {
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(w, h),
+            )),
+            events,
+            ..Default::default()
         };
-        let _ = small_frame(&mut app);
-        let _ = small_frame(&mut app);
-        let out = small_frame(&mut app);
+        ctx.run(input, |ctx| app.show_wps_data_tools(ctx))
+    };
+
+    let click_small = |app: &mut SheetApp, w: f32, h: f32, out: &egui::FullOutput, btn: &str| {
+        let (pos, clip) = out
+            .shapes
+            .iter()
+            .find_map(|s| find_label(&s.shape, btn).map(|p| (p, s.clip_rect)))
+            .unwrap_or_else(|| panic!("{w}x{h} 未找到按钮「{btn}」"));
+        assert!(
+            clip.contains(pos) && pos.y < h && pos.x < w,
+            "按钮「{btn}」在 {w}x{h} 下被裁切：pos={pos:?}, clip={clip:?}"
+        );
+        let press = |pressed| egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: Default::default(),
+        };
+        let _ = small_frame(app, w, h, vec![egui::Event::PointerMoved(pos)]);
+        let _ = small_frame(app, w, h, vec![press(true)]);
+        let _ = small_frame(app, w, h, vec![press(false)]);
+    };
+
+    app.dialogs.data.wps_data_dialog = None;
+    let _ = small_frame(&mut app, 1280.0, 800.0, vec![egui::Event::PointerGone]);
+
+    for (w, h) in [(1092.0f32, 614.0f32), (853.0, 480.0)] {
+        // 2a. Configure 3 row keys + col_field=3 after initial detection, verify before & after render, click Cancel.
+        open_three_row_pivot(&mut app);
+        assert_eq!(panel(&app).row_keys, vec![0, 1, 2]);
+        assert_eq!(panel(&app).col_field, Some(3));
+        let _ = small_frame(&mut app, w, h, vec![]);
+        let _ = small_frame(&mut app, w, h, vec![]);
+        let out = small_frame(&mut app, w, h, vec![]);
+        assert_eq!(
+            panel(&app).row_keys,
+            vec![0, 1, 2],
+            "{w}x{h} 渲染后 3 个行标签不得被自动识别覆盖"
+        );
+        assert_eq!(
+            panel(&app).col_field,
+            Some(3),
+            "{w}x{h} 渲染后列标题列不得被自动识别覆盖"
+        );
         for btn in ["生成交叉表", "取消"] {
             let (pos, clip) = out
                 .shapes
@@ -557,6 +604,52 @@ fn reshape_small_screen_pivot_three_row_keys_join_text_keeps_footer_visible() {
                 "按钮「{btn}」在 {w}x{h} 下被裁切：pos={pos:?}, clip={clip:?}"
             );
         }
+        click_small(&mut app, w, h, &out, "取消");
+        assert!(
+            app.dialogs.data.wps_data_dialog.is_none(),
+            "{w}x{h} 真实指针点击「取消」应关闭弹窗"
+        );
+        assert_eq!(app.wb.sheets.len(), 1);
+        let _ = small_frame(&mut app, w, h, vec![egui::Event::PointerGone]);
+
+        // 2b. Reopen 3-row-key JoinText config, verify before & after render, click Generate and verify output.
+        open_three_row_pivot(&mut app);
+        assert_eq!(panel(&app).row_keys, vec![0, 1, 2]);
+        assert_eq!(panel(&app).col_field, Some(3));
+        let _ = small_frame(&mut app, w, h, vec![]);
+        let _ = small_frame(&mut app, w, h, vec![]);
+        let out = small_frame(&mut app, w, h, vec![]);
+        assert_eq!(panel(&app).row_keys, vec![0, 1, 2]);
+        assert_eq!(panel(&app).col_field, Some(3));
+        click_small(&mut app, w, h, &out, "生成交叉表");
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        while app.dialogs.data.wps_data_dialog.is_some() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "{w}x{h} 点击「生成交叉表」后等待提交超时：{}",
+                app.status
+            );
+            let _ = small_frame(&mut app, w, h, vec![]);
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert_eq!(
+            app.wb.sheets.len(),
+            2,
+            "{w}x{h} 真实指针点击「生成交叉表」应生成新交叉表"
+        );
+        let generated = &app.wb.sheets[1];
+        assert_eq!(generated.value(0, 0), Value::text("大区"));
+        assert_eq!(generated.value(0, 1), Value::text("部门"));
+        assert_eq!(generated.value(0, 2), Value::text("城市"));
+        assert_eq!(generated.value(0, 3), Value::text("差旅"));
+        assert_eq!(generated.value(0, 4), Value::text("办公"));
+        assert_eq!(generated.value(1, 3), Value::text("张三、李四"));
+        assert_eq!(generated.value(2, 4), Value::text("王五"));
+
+        app.do_undo(false);
+        assert_eq!(app.wb.sheets.len(), 1);
+        app.switch_sheet_view(0);
+        let _ = small_frame(&mut app, w, h, vec![egui::Event::PointerGone]);
     }
 }
 

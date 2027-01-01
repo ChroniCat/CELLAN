@@ -187,24 +187,97 @@ fn today_is_offset_by_1462_in_the_1904_system() {
     let a = Workbook::new_blank();
     let mut b = a.clone();
     b.date_system = DateSystem::D1904;
-    for (wb, label) in [(&a, "1900"), (&b, "1904")] {
-        let v = sheetcore::formula::eval_formula(wb, 0, "=TODAY()");
-        let sheetcore::formula::FValue::Number(n) = v else { panic!("{label}: TODAY 应返回数字") };
-        let today = format_value_in(wb.date_system, &Value::Number(n), "yyyy-mm-dd");
-        // 本机今天（UTC+08）—— 与 Excel 的 TODAY 同一天
-        let want = today_from_system_clock();
-        assert_eq!(today, want, "{label} 体系的 TODAY 应显示同一日历日");
+
+    // Fixed UTC instants crossing midnight boundaries in UTC+08 (18:30 UTC -> next day)
+    // and UTC-05 (02:15 UTC -> previous day), independent of host local timezone.
+    const FEB29_2024_UTC_DAY: i64 = 19_782; // 2024-02-29 00:00:00 UTC (1900 serial 45351)
+    let utc_evening = FEB29_2024_UTC_DAY * 86_400 + 18 * 3600 + 30 * 60;
+    let utc_early = (FEB29_2024_UTC_DAY + 1) * 86_400 + 2 * 3600 + 15 * 60;
+
+    let cases = [
+        ("UTC evening", utc_evening, 0, "2024-02-29", 45_351.0),
+        ("UTC+8 crosses midnight", utc_evening, 8 * 3600, "2024-03-01", 45_352.0),
+        ("UTC-5 evening", utc_evening, -5 * 3600, "2024-02-29", 45_351.0),
+        ("UTC early morning", utc_early, 0, "2024-03-01", 45_352.0),
+        ("UTC+8 morning", utc_early, 8 * 3600, "2024-03-01", 45_352.0),
+        ("UTC-5 stays previous day", utc_early, -5 * 3600, "2024-02-29", 45_351.0),
+    ];
+
+    for (case_label, utc_secs, offset_secs, want_date, want_1900_serial) in cases {
+        assert_eq!(
+            today_from_utc_offset(utc_secs, offset_secs),
+            want_date,
+            "{case_label}: independent calendar oracle mismatch"
+        );
+        sheetcore::formula::functions::with_clock_at(utc_secs, offset_secs, || {
+            let v1900 = sheetcore::formula::eval_formula(&a, 0, "=TODAY()");
+            let v1904 = sheetcore::formula::eval_formula(&b, 0, "=TODAY()");
+            let sheetcore::formula::FValue::Number(n1900) = v1900 else {
+                panic!("{case_label} 1900: TODAY 应返回数字");
+            };
+            let sheetcore::formula::FValue::Number(n1904) = v1904 else {
+                panic!("{case_label} 1904: TODAY 应返回数字");
+            };
+            assert_eq!(
+                n1900, want_1900_serial,
+                "{case_label}: 1900 体系 TODAY 序列不对"
+            );
+            assert_eq!(
+                n1900 - n1904,
+                DateSystem::OFFSET,
+                "{case_label}: 1900 与 1904 体系 TODAY 序列必须精确相差 1462 天"
+            );
+            assert_eq!(
+                format_value_in(a.date_system, &Value::Number(n1900), "yyyy-mm-dd"),
+                want_date,
+                "{case_label}: 1900 体系显示日历日不对"
+            );
+            assert_eq!(
+                format_value_in(b.date_system, &Value::Number(n1904), "yyyy-mm-dd"),
+                want_date,
+                "{case_label}: 1904 体系显示日历日不对"
+            );
+        });
     }
 }
 
-fn today_from_system_clock() -> String {
-    // 用本机时钟拼 yyyy-mm-dd（不引入 chrono）
-    let secs = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap()
-        .as_secs() as i64
-        + 8 * 3600; // 本地是 UTC+08
-    let days = secs.div_euclid(86_400);
+#[test]
+fn m5p3d1_36_today_1900_vs_1904_fixed_timezones_and_recalc() {
+    const FEB29_2024_UTC_DAY: i64 = 19_782;
+    let utc_1930 = FEB29_2024_UTC_DAY * 86_400 + 19 * 3600 + 30 * 60;
+    let cases = [
+        (0, "2024-02-29", 45_351.0),
+        (8 * 3600, "2024-03-01", 45_352.0),
+        (-5 * 3600, "2024-02-29", 45_351.0),
+    ];
+    for (offset_secs, want_date, want_1900) in cases {
+        let mut wb1900 = Workbook::new_blank();
+        wb1900.sheets[0].set(0, 0, Cell { value: Value::Empty, formula: Some("=TODAY()".into()) });
+        wb1900.sheets[0].set(0, 1, Cell { value: Value::Empty, formula: Some("=NOW()".into()) });
+        let mut wb1904 = wb1900.clone();
+        wb1904.date_system = DateSystem::D1904;
+
+        sheetcore::formula::functions::with_clock_at(utc_1930, offset_secs, || {
+            sheetcore::formula::recalc_all(&mut wb1900);
+            sheetcore::formula::recalc_all(&mut wb1904);
+        });
+
+        let Value::Number(t1900) = wb1900.sheets[0].value(0, 0) else { panic!("expected 1900 TODAY") };
+        let Value::Number(t1904) = wb1904.sheets[0].value(0, 0) else { panic!("expected 1904 TODAY") };
+        let Value::Number(now1900) = wb1900.sheets[0].value(0, 1) else { panic!("expected 1900 NOW") };
+        let Value::Number(now1904) = wb1904.sheets[0].value(0, 1) else { panic!("expected 1904 NOW") };
+
+        assert_eq!(t1900, want_1900, "offset={offset_secs}");
+        assert_eq!(t1900 - t1904, DateSystem::OFFSET, "offset={offset_secs} TODAY diff");
+        assert!(((now1900 - now1904) - DateSystem::OFFSET).abs() < 1e-9, "offset={offset_secs} NOW diff");
+        assert_eq!(format_value_in(DateSystem::D1900, &Value::Number(t1900), "yyyy-mm-dd"), want_date);
+        assert_eq!(format_value_in(DateSystem::D1904, &Value::Number(t1904), "yyyy-mm-dd"), want_date);
+    }
+}
+
+fn today_from_utc_offset(utc_secs: i64, offset_secs: i32) -> String {
+    let local_secs = utc_secs + i64::from(offset_secs);
+    let days = local_secs.div_euclid(86_400);
     let (y, m, d) = civil(days);
     format!("{y:04}-{m:02}-{d:02}")
 }

@@ -518,6 +518,354 @@ fn blindspot_pivot_multilevel_subtotals_and_filter_pages() {
 }
 
 #[test]
+fn m5p3d1_1613_pivot_40_pages_subtotal_hidden_items_exercises_hidden_branch_and_per_page_keys() {
+    use sheetcore::pivot::member_caption;
+    use sheetcore::pivot_engine::PivotRowKind;
+
+    const PAGE_COUNT: usize = 40;
+    let regions = ["R0", "R1"];
+    let cities = ["C0", "C1", "C2"]; // "C2" hidden on row level 1
+    let stores = ["S0", "S1", "S2"]; // "S1" hidden on row level 2
+    let years = ["Y2024", "Y2025"];
+    let quarters = ["Q1", "Q2", "Q3"]; // "Q3" hidden on col level 1
+
+    let mut wb = Workbook::new_blank();
+    let mut page_total_all = [0.0f64; PAGE_COUNT];
+    let mut page_total_vis = [0.0f64; PAGE_COUNT];
+    let mut page_region_all = [[0.0f64; 2]; PAGE_COUNT];
+    let mut page_region_vis = [[0.0f64; 2]; PAGE_COUNT];
+    let mut page_region_y2024_all = [[0.0f64; 2]; PAGE_COUNT];
+    let mut page_region_y2024_vis = [[0.0f64; 2]; PAGE_COUNT];
+    let mut page_city_all = [[[0.0f64; 3]; 2]; PAGE_COUNT];
+    let mut page_city_vis = [[[0.0f64; 3]; 2]; PAGE_COUNT];
+
+    let mut row_idx = 0u32;
+    {
+        let sh = wb.sheet_mut(0);
+        sh.set(0, 0, text("Page"));
+        sh.set(0, 1, text("Region"));
+        sh.set(0, 2, text("City"));
+        sh.set(0, 3, text("Store"));
+        sh.set(0, 4, text("Year"));
+        sh.set(0, 5, text("Quarter"));
+        sh.set(0, 6, text("Sales"));
+        for p in 0..PAGE_COUNT {
+            let page_key = format!("P{p:02}");
+            for (ri, &reg) in regions.iter().enumerate() {
+                for (ci, &city) in cities.iter().enumerate() {
+                    for (si, &store) in stores.iter().enumerate() {
+                        for (yi, &year) in years.iter().enumerate() {
+                            for (qi, &qtr) in quarters.iter().enumerate() {
+                                row_idx += 1;
+                                let amt = ((p + 1) * 1000
+                                    + (ri + 1) * 100
+                                    + (ci + 1) * 10
+                                    + (si + 1) * 3
+                                    + (yi + 1) * 2
+                                    + (qi + 1)) as f64;
+                                sh.set(row_idx, 0, text(page_key.clone()));
+                                sh.set(row_idx, 1, text(reg));
+                                sh.set(row_idx, 2, text(city));
+                                sh.set(row_idx, 3, text(store));
+                                sh.set(row_idx, 4, text(year));
+                                sh.set(row_idx, 5, text(qtr));
+                                sh.set(row_idx, 6, num(amt));
+
+                                let vis = city != "C2" && store != "S1" && qtr != "Q3";
+                                page_total_all[p] += amt;
+                                page_region_all[p][ri] += amt;
+                                page_city_all[p][ri][ci] += amt;
+                                if yi == 0 {
+                                    page_region_y2024_all[p][ri] += amt;
+                                }
+                                if vis {
+                                    page_total_vis[p] += amt;
+                                    page_region_vis[p][ri] += amt;
+                                    page_city_vis[p][ri][ci] += amt;
+                                    if yi == 0 {
+                                        page_region_y2024_vis[p][ri] += amt;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let make_model = |subtotal_hidden_items: bool| {
+        let mut opts = PivotTableOptions::default();
+        opts.subtotal_pos = SubtotalPos::Bottom;
+        opts.subtotal_hidden_items = subtotal_hidden_items;
+        opts.row_grand_totals = true;
+        opts.col_grand_totals = true;
+        opts.row_ext = vec![
+            AxisFieldExt {
+                show_subtotal: true,
+                ..Default::default()
+            },
+            AxisFieldExt {
+                show_subtotal: true,
+                hidden_items: vec!["C2".into()],
+                ..Default::default()
+            },
+            AxisFieldExt {
+                show_subtotal: false,
+                hidden_items: vec!["S1".into()],
+                ..Default::default()
+            },
+        ];
+        opts.col_ext = vec![
+            AxisFieldExt {
+                show_subtotal: true,
+                ..Default::default()
+            },
+            AxisFieldExt {
+                show_subtotal: false,
+                hidden_items: vec!["Q3".into()],
+                ..Default::default()
+            },
+        ];
+        let spec = PivotSpec2 {
+            source: (0, 0, row_idx, 6),
+            rows: vec![AxisField::plain(1), AxisField::plain(2), AxisField::plain(3)],
+            cols: vec![AxisField::plain(4), AxisField::plain(5)],
+            values: vec![ValueField {
+                col: 6,
+                agg: Agg::Sum,
+                label: Some("Sum of Sales".into()),
+                show_as: ShowAs::Normal,
+                base: None,
+            }],
+            filters: vec![FilterField {
+                col: 0,
+                keep: Vec::new(),
+            }],
+            layout: Default::default(),
+        };
+        let mut model = PivotTableModel::new(
+            "BlindspotHiddenPivot".into(),
+            "Sheet1".into(),
+            Some(wb.sheet(0).identity),
+            0,
+            (0, 0),
+            spec,
+        );
+        model.options = opts;
+        model
+    };
+
+    let model_inc = make_model(true);
+    let model_exc = make_model(false);
+
+    let base_inc = compute_table_with_styles(wb.sheet(0), &wb.styles, &model_inc);
+    let base_exc = compute_table_with_styles(wb.sheet(0), &wb.styles, &model_exc);
+    let all_total: f64 = page_total_all.iter().sum();
+    let vis_total: f64 = page_total_vis.iter().sum();
+    assert!(all_total > vis_total);
+    assert_approx(
+        as_num(base_inc.grid.rows.last().unwrap().last().unwrap()),
+        all_total,
+        "base subtotal_hidden_items=true grand total",
+    );
+    assert_approx(
+        as_num(base_exc.grid.rows.last().unwrap().last().unwrap()),
+        vis_total,
+        "base subtotal_hidden_items=false grand total",
+    );
+
+    let make_page_models = |base: &PivotTableModel| -> Vec<PivotTableModel> {
+        (0..PAGE_COUNT)
+            .map(|p| {
+                let mut m = base.clone();
+                m.name = format!("Page_{p:02}");
+                m.spec.filters = vec![FilterField {
+                    col: 0,
+                    keep: vec![format!("P{p:02}")],
+                }];
+                m
+            })
+            .collect()
+    };
+    let page_models_inc = make_page_models(&model_inc);
+    let page_models_exc = make_page_models(&model_exc);
+
+    let pages_inc = compute_filter_pages_with_styles(
+        wb.sheet(0),
+        Some(&wb.styles),
+        &model_inc,
+        0,
+        &page_models_inc,
+    );
+    let pages_exc = compute_filter_pages_with_styles(
+        wb.sheet(0),
+        Some(&wb.styles),
+        &model_exc,
+        0,
+        &page_models_exc,
+    );
+    assert_eq!(pages_inc.len(), PAGE_COUNT);
+    assert_eq!(pages_exc.len(), PAGE_COUNT);
+
+    let inspect_page = |cp: &sheetcore::pivot_engine::ComputedPivot,
+                        p: usize,
+                        include_hidden: bool,
+                        want_grand: f64,
+                        want_reg: &[f64; 2],
+                        want_reg_y2024: &[f64; 2],
+                        want_city: &[[f64; 3]; 2]| {
+        let mode = if include_hidden { "inc_hidden" } else { "exc_hidden" };
+        assert_eq!(
+            cp.grid.page_filters,
+            vec![("Page".to_owned(), format!("P{p:02}"))],
+            "page {p} ({mode}): filter key mismatch (pages swapped?)"
+        );
+
+        // Q3 must be hidden from visible column headers while Q1 and Q2 remain visible.
+        let hdr_flat: Vec<&str> = cp
+            .grid
+            .headers
+            .iter()
+            .flat_map(|r| r.iter().map(String::as_str))
+            .collect();
+        assert!(hdr_flat.contains(&"Q1") && hdr_flat.contains(&"Q2"));
+        assert!(!hdr_flat.contains(&"Q3"), "page {p} ({mode}): Q3 must be hidden");
+
+        let grand_col = cp
+            .meta
+            .col_is_grand_total
+            .iter()
+            .position(|&b| b)
+            .expect("grand total col");
+        let y2024_sub_col = cp
+            .meta
+            .col_is_subtotal
+            .iter()
+            .enumerate()
+            .find_map(|(c, &is_sub)| {
+                if !is_sub {
+                    return None;
+                }
+                let path = cp.meta.col_paths_by_grid_col.get(c)?.as_ref()?;
+                let caps: Vec<String> = path.iter().map(|k| member_caption(k).into_owned()).collect();
+                (caps == ["Y2024"]).then_some(c)
+            })
+            .expect("Y2024 subtotal col");
+
+        let data_offset = (cp.meta.page_filter_rows + cp.meta.header_rows) as usize;
+        assert_eq!(cp.row_kinds_data.len(), cp.grid.rows.len());
+        assert_eq!(cp.meta.row_paths_by_grid_row.len(), data_offset + cp.grid.rows.len());
+
+        let mut detail_count = 0usize;
+        let mut seen_regions = [false; 2];
+        let mut seen_cities = [[false; 2]; 2];
+        let mut seen_grand = false;
+
+        for (ri, row) in cp.grid.rows.iter().enumerate() {
+            let caps: Vec<String> = cp.meta.row_paths_by_grid_row[data_offset + ri]
+                .as_ref()
+                .map(|path| path.iter().map(|k| member_caption(k).into_owned()).collect())
+                .unwrap_or_default();
+            match cp.row_kinds_data[ri] {
+                PivotRowKind::Detail => {
+                    detail_count += 1;
+                    assert_eq!(caps.len(), 3, "page {p} ({mode}): detail path depth");
+                    assert_ne!(caps[1], "C2", "page {p} ({mode}): hidden C2 leaked into detail");
+                    assert_ne!(caps[2], "S1", "page {p} ({mode}): hidden S1 leaked into detail");
+                }
+                PivotRowKind::Subtotal(0) => {
+                    let reg_idx = match caps.first().map(String::as_str) {
+                        Some("R0") => 0,
+                        Some("R1") => 1,
+                        other => panic!("page {p} ({mode}): unexpected region subtotal path {other:?}"),
+                    };
+                    seen_regions[reg_idx] = true;
+                    assert_approx(
+                        as_num(&row[grand_col]),
+                        want_reg[reg_idx],
+                        &format!("page {p} ({mode}) region R{reg_idx} grand subtotal"),
+                    );
+                    assert_approx(
+                        as_num(&row[y2024_sub_col]),
+                        want_reg_y2024[reg_idx],
+                        &format!("page {p} ({mode}) region R{reg_idx} Y2024 subtotal"),
+                    );
+                }
+                PivotRowKind::Subtotal(1) => {
+                    let reg_idx = if caps.first().map(String::as_str) == Some("R0") { 0 } else { 1 };
+                    let city_idx = match caps.get(1).map(String::as_str) {
+                        Some("C0") => 0,
+                        Some("C1") => 1,
+                        other => panic!("page {p} ({mode}): unexpected city subtotal path {other:?}"),
+                    };
+                    seen_cities[reg_idx][city_idx] = true;
+                    assert_approx(
+                        as_num(&row[grand_col]),
+                        want_city[reg_idx][city_idx],
+                        &format!("page {p} ({mode}) R{reg_idx}/C{city_idx} subtotal"),
+                    );
+                }
+                PivotRowKind::GrandTotal => {
+                    seen_grand = true;
+                    assert_approx(
+                        as_num(&row[grand_col]),
+                        want_grand,
+                        &format!("page {p} ({mode}) grand total"),
+                    );
+                }
+                _ => {}
+            }
+        }
+
+        // 2 regions * 2 visible cities (C0, C1) * 2 visible stores (S0, S2) = 8 visible detail rows.
+        assert_eq!(detail_count, 8, "page {p} ({mode}): visible detail row count");
+        assert_eq!(seen_regions, [true, true], "page {p} ({mode}): missing region subtotal");
+        assert_eq!(seen_cities, [[true, true], [true, true]], "page {p} ({mode}): missing city subtotal");
+        assert!(seen_grand, "page {p} ({mode}): missing grand total row");
+    };
+
+    for p in 0..PAGE_COUNT {
+        assert!(page_total_all[p] > page_total_vis[p]);
+        inspect_page(
+            &pages_inc[p],
+            p,
+            true,
+            page_total_all[p],
+            &page_region_all[p],
+            &page_region_y2024_all[p],
+            &page_city_all[p],
+        );
+        inspect_page(
+            &pages_exc[p],
+            p,
+            false,
+            page_total_vis[p],
+            &page_region_vis[p],
+            &page_region_y2024_vis[p],
+            &page_city_vis[p],
+        );
+    }
+
+    // Spot-check batch filter-page path parity against standalone compute_table_with_styles.
+    for p in [0usize, 19, 39] {
+        let single = compute_table_with_styles(wb.sheet(0), &wb.styles, &page_models_inc[p]);
+        assert_eq!(pages_inc[p].grid.rows.len(), single.grid.rows.len(), "page {p} parity rows");
+        for (ri, (br, sr)) in pages_inc[p].grid.rows.iter().zip(&single.grid.rows).enumerate() {
+            assert_eq!(br.len(), sr.len(), "page {p} row {ri} col count");
+            for (ci, (bv, sv)) in br.iter().zip(sr).enumerate() {
+                match (bv, sv) {
+                    (Value::Number(a), Value::Number(b)) => {
+                        assert_approx(*a, *b, &format!("page {p} parity ({ri},{ci})"));
+                    }
+                    _ => assert_eq!(bv, sv, "page {p} parity ({ri},{ci})"),
+                }
+            }
+        }
+    }
+}
+
+#[test]
 fn blindspot_dynamic_watch_bfs_axis_span_wire_and_journal() {
     // (a) 5,000 INDIRECT watches + 2,000-cell formula chain dirty BFS.
     let mut wb = Workbook::new_blank();

@@ -2164,6 +2164,7 @@ impl SheetApp {
 
     /// 打开工作簿完成后执行完整防篡改核验，并建立 CoW 基线与告警横幅
     pub(crate) fn on_workbook_loaded_audit(&mut self) {
+        self.dialogs.review.rev_msg.clear();
         self.dialogs.review.audit_archive_msg = None;
 
         let my_pk = self
@@ -2195,6 +2196,7 @@ impl SheetApp {
             RECOVERY_GAP_NOTE
         };
         self.doc.audit.audit_state = DocAuditState::default();
+        self.dialogs.review.rev_msg.clear();
         self.dialogs.review.audit_archive_msg = None;
 
         let Some(log) = self.wb.audit.log.as_ref().cloned() else {
@@ -6598,21 +6600,19 @@ impl SheetApp {
                 });
             });
 
-        if !self.dialogs.review.rev_msg.is_empty() {
-            let ok = self.dialogs.review.rev_msg.starts_with("已撤回") || self.dialogs.review.rev_msg.starts_with("已导出");
-            ui.add_space(3.0);
-            ui.label(
-                RichText::new(&self.dialogs.review.rev_msg)
-                    .size(12.0)
-                    .color(if ok { pal.accent } else { pal.err_fg }),
-            );
-        }
         if let Some((ok, ref msg)) = self.dialogs.review.audit_archive_msg {
             ui.add_space(3.0);
             ui.label(
                 RichText::new(msg)
                     .size(12.0)
                     .color(if ok { pal.accent } else { pal.err_fg }),
+            );
+        } else if !self.dialogs.review.rev_msg.is_empty() {
+            ui.add_space(3.0);
+            ui.label(
+                RichText::new(&self.dialogs.review.rev_msg)
+                    .size(12.0)
+                    .color(pal.err_fg),
             );
         }
 
@@ -6679,7 +6679,32 @@ impl SheetApp {
                     if filtered_indices.is_empty() && !has_rollups {
                         ui.add_space(12.0);
                         let empty_txt = if all_rows.is_empty() {
-                            crate::i18n::pick("尚无编辑修改记录。修改单元格后会实时记录，按 Ctrl+S 保存 .xlsx 时自动签名保护。", "No edits yet. Cell changes appear here as you work. Press Ctrl+S to sign and save in .xlsx.")
+                            if self.wb.audit.log.is_some() {
+                                crate::i18n::pick(
+                                    "尚无编辑修改记录。修改单元格后会实时记录，按 Ctrl+S 保存 .xlsx 时自动签名保护。",
+                                    "No edits yet. Cell changes appear here as you work. Press Ctrl+S to sign and save in .xlsx.",
+                                )
+                            } else if self.doc.audit.audit_state.auto_enable_active(&self.wb) {
+                                crate::i18n::pick(
+                                    "尚无编辑修改记录。已勾选开启编辑审计，修改单元格后会实时记录，按 Ctrl+S 保存 .xlsx 后生成签名审计链。",
+                                    "No edits yet. Edit audit is pending; cell changes appear here as you work, and pressing Ctrl+S to save as .xlsx will create the signed audit chain.",
+                                )
+                            } else if self.doc.audit.audit_state.can_opt_in(&self.wb) {
+                                crate::i18n::pick(
+                                    "尚无编辑修改记录。当前未开启编辑审计，修改单元格后仅展示本次会话记录，按 Ctrl+S 保存不会写入审计签名；如需留存防篡改历史，请先点击上方开启编辑审计。",
+                                    "No edits yet. Edit audit is currently off: cell changes appear for this session only and Ctrl+S will not embed a signed audit chain. Enable edit audit above to save tamper-evident history.",
+                                )
+                            } else if is_ooxml_audit_unsupported_path(self.wb.path.as_deref()) {
+                                crate::i18n::pick(
+                                    "尚无编辑修改记录。当前文件格式不支持内嵌审计签名链，修改单元格后仅展示本次会话记录；如需开启请先另存为 .xlsx。",
+                                    "No edits yet. This file format does not support an embedded signed audit chain; cell changes appear for this session only. Save as .xlsx to enable edit audit.",
+                                )
+                            } else {
+                                crate::i18n::pick(
+                                    "尚无编辑修改记录。修改单元格后将在此展示本次会话记录。",
+                                    "No edits yet. Cell changes in this session will appear here.",
+                                )
+                            }
                         } else {
                             crate::i18n::pick("没有匹配的编辑记录。", "No matching edits.")
                         };

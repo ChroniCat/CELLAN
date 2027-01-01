@@ -36,7 +36,7 @@ fn photos(env: &TestEnv, count: usize) -> Vec<MountSpec> {
     mount_specs_from_paths(&[dir])
 }
 
-fn stage(app: &SheetApp, mounts: &[MountSpec], count: usize) -> WorkbookBridge {
+fn stage_images_only(app: &SheetApp, mounts: &[MountSpec], count: usize) -> WorkbookBridge {
     let mut bridge = WorkbookBridge::from_app(app, mounts, None).unwrap();
     let items: Vec<_> = (0..count)
         .map(|i| {
@@ -52,6 +52,11 @@ fn stage(app: &SheetApp, mounts: &[MountSpec], count: usize) -> WorkbookBridge {
         json!({"fit":"embed"}),
     );
     assert_eq!(result["inserted"], count);
+    bridge
+}
+
+fn stage(app: &SheetApp, mounts: &[MountSpec], count: usize) -> WorkbookBridge {
+    let mut bridge = stage_images_only(app, mounts, count);
     call(
         &mut bridge,
         "wb_set_cell",
@@ -266,37 +271,101 @@ fn embedded_batch_room_sync_undo_redo_and_guest_rejection() {
         h.wb.cell_images.is_empty() && g.wb.cell_images.is_empty()
     });
 
-    // 2) Clean rejections still enforced for guest:
-    //    (a) Protected sheet (edit_objects = false)
+    // 2) Isolated permission rejections enforced for guest (without unrelated B1 fill/lock overlap):
+    let orig_styles = guest.wb.styles.clone();
+    let orig_b1_style = guest.wb.sheet(0).style_of(0, 1);
+    let guest_undo_before = guest.undo.depth();
+    let host_undo_before = host.undo.depth();
+    let unlocked_sid = guest.wb.styles.intern(sheetcore::style::CellStyle {
+        locked: false,
+        ..Default::default()
+    });
+
+    //    (a) Protected sheet with EditObjects denied ONLY (B1 unlocked, FormatCells allowed, no fill write)
+    guest.wb.sheet_mut(0).set_style(0, 1, unlocked_sid);
     let mut prot_no_obj = sheetcore::protection::SheetProtection::new_with_password("");
     prot_no_obj.perms.edit_objects = false;
     prot_no_obj.objects = true;
+    prot_no_obj.perms.format_cells = true;
     guest.wb.sheet_mut(0).protection = Some(prot_no_obj);
+    let no_obj_err = stage_images_only(&guest, &mounts, 1)
+        .into_patch()
+        .commit_to_app(&mut guest)
+        .unwrap_err();
     assert!(
-        stage(&guest, &mounts, 1)
-            .into_patch()
-            .commit_to_app(&mut guest)
-            .is_err(),
-        "protected sheet without EditObjects must reject guest embedded batch"
+        no_obj_err.contains("受保护")
+            && no_obj_err.contains("AI Python 插入图片")
+            && !no_obj_err.contains("锁定单元格")
+            && !no_obj_err.contains("AI Python 脚本写入"),
+        "expected EditObjects-only rejection, got: {no_obj_err}"
     );
-    //    (b) Protected sheet with EditObjects allowed, but target cell B1 is locked
+    assert!(guest.wb.cell_images.is_empty() && host.wb.cell_images.is_empty());
+    assert!(guest.wb.sheet(0).get(0, 1).is_none());
+    assert_eq!(guest.wb.sheet(0).style_of(0, 1), unlocked_sid);
+    assert_eq!(guest.undo.depth(), guest_undo_before);
+    assert_eq!(host.undo.depth(), host_undo_before);
+    assert!(guest.doc.collab.shift_intro.conditional_queue.is_empty());
+
+    //    (b) Protected sheet with locked target cell B1 ONLY (EditObjects + FormatCells allowed, no fill write)
+    guest.wb.sheet_mut(0).set_style(0, 1, 0);
     let mut prot_locked_cell = sheetcore::protection::SheetProtection::new_with_password("");
     prot_locked_cell.perms.edit_objects = true;
     prot_locked_cell.objects = false;
+    prot_locked_cell.perms.format_cells = true;
     guest.wb.sheet_mut(0).protection = Some(prot_locked_cell);
+    let locked_err = stage_images_only(&guest, &mounts, 1)
+        .into_patch()
+        .commit_to_app(&mut guest)
+        .unwrap_err();
     assert!(
-        stage(&guest, &mounts, 1)
-            .into_patch()
-            .commit_to_app(&mut guest)
-            .is_err(),
-        "locked cell on protected sheet must reject guest embedded batch"
+        locked_err.contains("受保护")
+            && locked_err.contains("锁定单元格")
+            && locked_err.contains("AI Python 脚本写入")
+            && !locked_err.contains("AI Python 插入图片"),
+        "expected locked-cell content rejection, got: {locked_err}"
     );
+    assert!(guest.wb.cell_images.is_empty() && host.wb.cell_images.is_empty());
+    assert!(guest.wb.sheet(0).get(0, 1).is_none());
+    assert_eq!(guest.wb.sheet(0).style_of(0, 1), 0);
+    assert_eq!(guest.undo.depth(), guest_undo_before);
+    assert_eq!(host.undo.depth(), host_undo_before);
+    assert!(guest.doc.collab.shift_intro.conditional_queue.is_empty());
+
+    //    (c) Protected sheet with FormatCells denied ONLY (EditObjects allowed, B1 unlocked, fill write present)
+    guest.wb.sheet_mut(0).set_style(0, 1, unlocked_sid);
+    let mut prot_no_fmt = sheetcore::protection::SheetProtection::new_with_password("");
+    prot_no_fmt.perms.edit_objects = true;
+    prot_no_fmt.objects = false;
+    prot_no_fmt.perms.format_cells = false;
+    guest.wb.sheet_mut(0).protection = Some(prot_no_fmt);
+    let fmt_err = stage(&guest, &mounts, 1)
+        .into_patch()
+        .commit_to_app(&mut guest)
+        .unwrap_err();
+    assert!(
+        fmt_err.contains("受保护")
+            && fmt_err.contains("没有AI Python 脚本写入的权限")
+            && !fmt_err.contains("锁定单元格")
+            && !fmt_err.contains("AI Python 插入图片"),
+        "expected FormatCells-only rejection, got: {fmt_err}"
+    );
+    assert!(guest.wb.cell_images.is_empty() && host.wb.cell_images.is_empty());
+    assert!(guest.wb.sheet(0).get(0, 1).is_none());
+    assert_eq!(guest.wb.sheet(0).style_of(0, 1), unlocked_sid);
+    assert!(guest.wb.styles.get(unlocked_sid).fill.is_none());
+    assert_eq!(guest.undo.depth(), guest_undo_before);
+    assert_eq!(host.undo.depth(), host_undo_before);
+    assert!(guest.doc.collab.shift_intro.conditional_queue.is_empty());
+
+    guest.wb.styles = orig_styles;
+    guest.wb.sheet_mut(0).set_style(0, 1, orig_b1_style);
     guest.wb.sheet_mut(0).protection = None;
-    //    (c) Gen 6 (retired) host negotiation cleanly rejects guest embedded batch with upgrade guidance
+
+    //    (d) Gen 6 (retired) host negotiation cleanly rejects guest embedded batch with upgrade guidance
     guest.net.as_ref().unwrap().set_protocol_negotiation_for_test(Some(
         sheetcore::sync::negotiate_with_current(6, 5),
     ));
-    let gen5_err = stage(&guest, &mounts, 1)
+    let gen5_err = stage_images_only(&guest, &mounts, 1)
         .into_patch()
         .commit_to_app(&mut guest)
         .unwrap_err();
@@ -307,6 +376,8 @@ fn embedded_batch_room_sync_undo_redo_and_guest_rejection() {
         .unwrap()
         .set_protocol_negotiation_for_test(saved_neg);
     assert!(host.wb.cell_images.is_empty() && guest.wb.cell_images.is_empty());
+    assert!(guest.wb.sheet(0).get(0, 1).is_none());
+    assert_eq!(guest.undo.depth(), guest_undo_before);
 
     // 3) Mixed unsupported host edit + full 201-image host batch & undo/redo
     let mut unsupported = stage(&host, &mounts, 2);
@@ -551,4 +622,159 @@ fn floating_image_batch_room_sync_host_and_guest_undo_redo_and_mixed_split() {
         h.wb.sheet(0).pictures.len() == 1 && g.wb.sheet(0).pictures.len() == 1
     });
     assert_eq!(host.wb.sheet(0).pictures[0].name, "0.png");
+}
+
+#[test]
+fn m5p3d2_887_embedded_image_protection_guards_isolated_with_positive_control() {
+    let env = TestEnv::new("m5p3d2-887-img-perm");
+    let mounts = photos(&env, 2);
+
+    // 1) All-allowed positive controls on a protected sheet in a live collaboration room:
+    //    (1a) Image-only batch succeeds when EditObjects=true, B1 is unlocked, even with FormatCells=false.
+    let (mut host, mut guest) = sort_apps_with_baseline(&env, |wb| {
+        let unlocked = wb.styles.intern(sheetcore::style::CellStyle {
+            locked: false,
+            ..Default::default()
+        });
+        wb.sheet_mut(0).set_style(0, 1, unlocked);
+        let mut prot = sheetcore::protection::SheetProtection::new_with_password("");
+        prot.perms.edit_objects = true;
+        prot.objects = false;
+        prot.perms.format_cells = false;
+        wb.sheet_mut(0).protection = Some(prot);
+    });
+    let unlocked_sid = guest.wb.sheet(0).style_of(0, 1);
+    assert!(!guest.wb.styles.get(unlocked_sid).locked);
+
+    let ok_img_receipt = stage_images_only(&guest, &mounts, 1)
+        .into_patch()
+        .commit_to_app(&mut guest)
+        .expect("all-allowed image-only batch on protected sheet must succeed");
+    let ok_img_tx = ok_img_receipt.pending_room_tx.unwrap();
+    until(&mut host, &mut guest, |h, g| {
+        h.wb.cell_images.len() == 1 && h.wb.cell_images == g.wb.cell_images
+    });
+    assert!(guest.poll_sandbox_image_receipt(ok_img_tx).unwrap().is_ok());
+    for app in [&host, &guest] {
+        assert_eq!(app.wb.cell_images.len(), 1);
+        assert!(app.wb.sheet(0).formula_of(0, 1).is_some_and(|f| f.contains("DISPIMG")));
+        assert!(app.wb.styles.get(app.wb.sheet(0).style_of(0, 1)).fill.is_none());
+    }
+    assert_eq!(guest.undo.depth(), (1, 0));
+    assert!(guest.apply_undo(false), "{}", guest.status);
+    until(&mut host, &mut guest, |h, g| {
+        h.wb.cell_images.is_empty() && g.wb.cell_images.is_empty()
+    });
+    assert!(guest.wb.sheet(0).get(0, 1).is_none());
+    assert_eq!(guest.undo.depth(), (0, 1));
+
+    //    (1b) Image + B1 fill batch succeeds when EditObjects=true, B1 is unlocked, and FormatCells=true.
+    for app in [&mut host, &mut guest] {
+        app.wb.sheet_mut(0).protection.as_mut().unwrap().perms.format_cells = true;
+    }
+    let ok_styled_receipt = stage(&guest, &mounts, 1)
+        .into_patch()
+        .commit_to_app(&mut guest)
+        .expect("all-allowed image+fill batch on protected sheet must succeed");
+    let ok_styled_tx = ok_styled_receipt.pending_room_tx.unwrap();
+    until(&mut host, &mut guest, |h, g| {
+        h.wb.cell_images.len() == 1 && h.wb.cell_images == g.wb.cell_images
+    });
+    assert!(guest.poll_sandbox_image_receipt(ok_styled_tx).unwrap().is_ok());
+    for app in [&host, &guest] {
+        assert_embedded(&app.wb, 1);
+    }
+    assert!(guest.apply_undo(false), "{}", guest.status);
+    until(&mut host, &mut guest, |h, g| {
+        h.wb.cell_images.is_empty() && g.wb.cell_images.is_empty()
+    });
+
+    // 2) Local single-user positive control + isolated verification of all 3 protection guards:
+    let mut local = SheetApp::new_with_context(&egui::Context::default(), None);
+    let local_unlocked = local.wb.styles.intern(sheetcore::style::CellStyle {
+        locked: false,
+        ..Default::default()
+    });
+    local.wb.sheet_mut(0).set_style(0, 1, local_unlocked);
+    let mut prot = sheetcore::protection::SheetProtection::new_with_password("");
+    prot.perms.edit_objects = true;
+    prot.objects = false;
+    prot.perms.format_cells = true;
+    local.wb.sheet_mut(0).protection = Some(prot.clone());
+
+    //    (2a) Positive control: all 3 permissions satisfied -> commits & undoes cleanly.
+    let receipt = stage(&local, &mounts, 1)
+        .into_patch()
+        .commit_to_app(&mut local)
+        .expect("local protected sheet with all permissions allowed must succeed");
+    assert_eq!(receipt.undo_ids.len(), 1);
+    assert_embedded(&local.wb, 1);
+    assert_eq!(local.undo.depth(), (1, 0));
+    assert!(local.apply_undo(false), "{}", local.status);
+    assert!(local.wb.cell_images.is_empty());
+    assert!(local.wb.sheet(0).get(0, 1).is_none());
+    assert_eq!(local.wb.sheet(0).style_of(0, 1), local_unlocked);
+    let undo_baseline = local.undo.depth();
+
+    //    (2b) Guard 1 isolated: EditObjects=false ONLY (B1 unlocked, FormatCells=true, image-only).
+    let mut p_no_obj = prot.clone();
+    p_no_obj.perms.edit_objects = false;
+    p_no_obj.objects = true;
+    local.wb.sheet_mut(0).protection = Some(p_no_obj);
+    let err_obj = stage_images_only(&local, &mounts, 1)
+        .into_patch()
+        .commit_to_app(&mut local)
+        .unwrap_err();
+    assert!(
+        err_obj.contains("受保护")
+            && err_obj.contains("AI Python 插入图片")
+            && !err_obj.contains("锁定单元格")
+            && !err_obj.contains("AI Python 脚本写入"),
+        "guard 1 must reject solely on EditObjects: {err_obj}"
+    );
+    assert!(local.wb.cell_images.is_empty());
+    assert!(local.wb.sheet(0).get(0, 1).is_none());
+    assert_eq!(local.wb.sheet(0).style_of(0, 1), local_unlocked);
+    assert_eq!(local.undo.depth(), undo_baseline);
+
+    //    (2c) Guard 2 isolated: locked target cell B1 ONLY (EditObjects=true, FormatCells=true, image-only).
+    local.wb.sheet_mut(0).set_style(0, 1, 0);
+    local.wb.sheet_mut(0).protection = Some(prot.clone());
+    let err_locked = stage_images_only(&local, &mounts, 1)
+        .into_patch()
+        .commit_to_app(&mut local)
+        .unwrap_err();
+    assert!(
+        err_locked.contains("受保护")
+            && err_locked.contains("锁定单元格")
+            && err_locked.contains("AI Python 脚本写入")
+            && !err_locked.contains("AI Python 插入图片"),
+        "guard 2 must reject solely on locked target cell: {err_locked}"
+    );
+    assert!(local.wb.cell_images.is_empty());
+    assert!(local.wb.sheet(0).get(0, 1).is_none());
+    assert_eq!(local.wb.sheet(0).style_of(0, 1), 0);
+    assert_eq!(local.undo.depth(), undo_baseline);
+
+    //    (2d) Guard 3 isolated: FormatCells=false ONLY (EditObjects=true, B1 unlocked, image + fill).
+    local.wb.sheet_mut(0).set_style(0, 1, local_unlocked);
+    let mut p_no_fmt = prot;
+    p_no_fmt.perms.format_cells = false;
+    local.wb.sheet_mut(0).protection = Some(p_no_fmt);
+    let err_fmt = stage(&local, &mounts, 1)
+        .into_patch()
+        .commit_to_app(&mut local)
+        .unwrap_err();
+    assert!(
+        err_fmt.contains("受保护")
+            && err_fmt.contains("没有AI Python 脚本写入的权限")
+            && !err_fmt.contains("锁定单元格")
+            && !err_fmt.contains("AI Python 插入图片"),
+        "guard 3 must reject solely on FormatCells: {err_fmt}"
+    );
+    assert!(local.wb.cell_images.is_empty());
+    assert!(local.wb.sheet(0).get(0, 1).is_none());
+    assert_eq!(local.wb.sheet(0).style_of(0, 1), local_unlocked);
+    assert!(local.wb.styles.get(local_unlocked).fill.is_none());
+    assert_eq!(local.undo.depth(), undo_baseline);
 }

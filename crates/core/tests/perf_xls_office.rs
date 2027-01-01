@@ -380,12 +380,22 @@ fn private_attachment_roundtrip_and_midflight_cancel() {
     // 2. Mid-flight cancellation while Excel COM is active must terminate cleanly via Job Object.
     let ctrl = Arc::new(xlsx::LoadControl::new());
     let ctrl_bg = Arc::clone(&ctrl);
+    let cancel_fired_before_finish = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let load_finished = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let cancel_fired_bg = Arc::clone(&cancel_fired_before_finish);
+    let load_finished_bg = Arc::clone(&load_finished);
     let cancel_thread = std::thread::spawn(move || {
         let start = Instant::now();
         while start.elapsed() < std::time::Duration::from_secs(5) {
+            if load_finished_bg.load(std::sync::atomic::Ordering::Acquire) {
+                break;
+            }
             if ctrl_bg.stage() == xlsx::LOAD_STAGE_OFFICE_CONVERT {
                 std::thread::sleep(std::time::Duration::from_millis(80));
-                ctrl_bg.cancel();
+                if !load_finished_bg.load(std::sync::atomic::Ordering::Acquire) {
+                    cancel_fired_bg.store(true, std::sync::atomic::Ordering::Release);
+                    ctrl_bg.cancel();
+                }
                 break;
             }
             std::thread::sleep(std::time::Duration::from_millis(5));
@@ -393,21 +403,145 @@ fn private_attachment_roundtrip_and_midflight_cancel() {
     });
     let t_cancel = Instant::now();
     let res = xlsx::load_diag_with_control(&path, Some(ctrl));
+    load_finished.store(true, std::sync::atomic::Ordering::Release);
     let cancel_ms = t_cancel.elapsed().as_millis();
     let _ = cancel_thread.join();
+    let fired_before_finish =
+        cancel_fired_before_finish.load(std::sync::atomic::Ordering::Acquire);
     match res {
         Err(e) => {
             assert!(
                 xlsx::is_load_cancelled_err(&e),
                 "expected LOAD_CANCELLED, got: {e:#}"
             );
-            eprintln!("[perf_xls_office] mid-flight COM cancel completed in {cancel_ms}ms");
+            assert!(
+                fired_before_finish,
+                "LOAD_CANCELLED returned even though cancel was not triggered before finish"
+            );
+            assert!(
+                cancel_ms < 10_000,
+                "mid-flight COM cancel took too long: {cancel_ms}ms"
+            );
+            eprintln!("[perf_xls_office] mid-flight COM cancel fired before completion and exited in {cancel_ms}ms");
         }
         Ok(_) => {
-            // If COM somehow completed before the 80ms cancel fired, that's also fine.
-            eprintln!("[perf_xls_office] COM completed before cancel fired in {cancel_ms}ms");
+            // Distinguish genuine early completion (COM finished before the 80ms cancel fired)
+            // from ignored cancellation!
+            assert!(
+                !fired_before_finish,
+                "cancel fired before COM completion yet load_diag_with_control still returned Ok in {cancel_ms}ms"
+            );
+            eprintln!(
+                "[perf_xls_office] COM completed before 80ms cancel armed ({cancel_ms}ms; deterministic cancel is covered by m5p3d2_1606_*)"
+            );
         }
     }
+}
+
+#[test]
+fn m5p3d2_1606_office_mid_conversion_cancel_fires_before_completion_and_exits_bounded() {
+    use std::sync::Barrier;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::Duration;
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("controlled_cancel_probe.et");
+    build_clean_xls(&path, 50);
+
+    // 1. Deterministic mid-conversion cancel: hook blocks on a barrier inside LOAD_STAGE_OFFICE_CONVERT,
+    //    guarantees cancel() fires while conversion is in-flight, and verifies LOAD_CANCELLED + bounded exit.
+    let entered = Arc::new(Barrier::new(2));
+    let saw_cancel = Arc::new(AtomicBool::new(false));
+    let finished_without_cancel = Arc::new(AtomicBool::new(false));
+    let entered_hook = Arc::clone(&entered);
+    let saw_cancel_hook = Arc::clone(&saw_cancel);
+    let finished_hook = Arc::clone(&finished_without_cancel);
+
+    let _hook_guard = xlsx::install_office_convert_hook(&path, move |_input, _norm, ctrl| {
+        let ctrl = ctrl.expect("LoadControl must reach office conversion stage");
+        assert_eq!(
+            ctrl.stage(),
+            xlsx::LOAD_STAGE_OFFICE_CONVERT,
+            "hook must execute while LoadControl stage is LOAD_STAGE_OFFICE_CONVERT"
+        );
+        entered_hook.wait();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline {
+            if ctrl.is_cancelled() {
+                saw_cancel_hook.store(true, Ordering::Release);
+                return Err(xlsx::LOAD_CANCELLED_ERR.to_string());
+            }
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        finished_hook.store(true, Ordering::Release);
+        Ok(())
+    });
+
+    let ctrl = Arc::new(xlsx::LoadControl::new());
+    let ctrl_bg = Arc::clone(&ctrl);
+    let entered_bg = Arc::clone(&entered);
+    let cancel_t0 = Arc::new(std::sync::Mutex::new(None::<Instant>));
+    let cancel_t0_bg = Arc::clone(&cancel_t0);
+
+    let canceller = std::thread::spawn(move || {
+        entered_bg.wait();
+        assert_eq!(ctrl_bg.stage(), xlsx::LOAD_STAGE_OFFICE_CONVERT);
+        *cancel_t0_bg.lock().unwrap() = Some(Instant::now());
+        ctrl_bg.cancel();
+    });
+
+    let res = xlsx::load_diag_with_control(&path, Some(Arc::clone(&ctrl)));
+    let cancel_exit = cancel_t0
+        .lock()
+        .unwrap()
+        .expect("canceller must have fired")
+        .elapsed();
+    canceller.join().unwrap();
+
+    assert!(
+        saw_cancel.load(Ordering::Acquire),
+        "cancellation MUST fire while conversion is still in-flight"
+    );
+    assert!(
+        !finished_without_cancel.load(Ordering::Acquire),
+        "conversion must not complete without observing cancel"
+    );
+    let err = res.expect_err("mid-conversion cancel must return Err, never Ok");
+    assert!(
+        xlsx::is_load_cancelled_err(&err),
+        "expected LOAD_CANCELLED error, got: {err:#}"
+    );
+    assert!(
+        cancel_exit < Duration::from_secs(2),
+        "cancelled conversion must exit in bounded time, took {cancel_exit:?}"
+    );
+    drop(_hook_guard);
+
+    // 2. Positive control through the exact same hook path: without cancel, a valid converted xlsx loads cleanly.
+    let mut converted_wb = Workbook::new_blank();
+    converted_wb.sheet_mut(0).name = "Data".into();
+    converted_wb.sheet_mut(0).set(
+        0,
+        0,
+        Cell {
+            value: Value::Text("ConvertedOK".into()),
+            formula: None,
+        },
+    );
+    let converted_template = dir.path().join("converted_template.xlsx");
+    xlsx::save_atomic(&converted_template, &converted_wb).unwrap();
+    let converted_bytes = std::fs::read(&converted_template).unwrap();
+    let _ok_guard = xlsx::install_office_convert_hook(&path, move |_input, norm, ctrl| {
+        assert_eq!(ctrl.unwrap().stage(), xlsx::LOAD_STAGE_OFFICE_CONVERT);
+        std::fs::write(norm, &converted_bytes).map_err(|e| format!("{e}"))
+    });
+    let ctrl_ok = Arc::new(xlsx::LoadControl::new());
+    let (loaded_wb, diag) = xlsx::load_diag_with_control(&path, Some(ctrl_ok)).unwrap();
+    assert!(!diag.has_fatal(), "positive control fatal: {}", diag.summary());
+    assert_eq!(
+        loaded_wb.sheet(0).value(0, 0),
+        Value::Text("ConvertedOK".into())
+    );
 }
 
 #[cfg(windows)]

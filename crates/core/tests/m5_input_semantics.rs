@@ -664,6 +664,11 @@ fn run_spill_edit_scenario(
     }
     let s1_immediate = snapshot_semantics(&wb.sheets[0], &focus_coords);
 
+    // Clone & recalc S1 BEFORE the first Undo so we have a true independent S1 oracle!
+    let mut wb_s1_check = wb.clone();
+    recalc_all_force(&mut wb_s1_check);
+    let s1_recalced = snapshot_semantics(&wb_s1_check.sheets[0], &focus_coords);
+
     // 验证 S1 后的手动模式即时状态：所有被写入非空值的原尾格均已转为 authored，不再是 SpillTail。
     for (r, c, cell) in writes {
         if !cell.is_blank() {
@@ -713,19 +718,40 @@ fn run_spill_edit_scenario(
     }
     let s3_immediate = snapshot_semantics(&wb.sheets[0], &focus_coords);
 
-    let mut wb_s1_check = wb.clone();
-    recalc_all_force(&mut wb_s1_check);
-    let s3_recalced = snapshot_semantics(&wb_s1_check.sheets[0], &focus_coords);
+    let mut wb_s3_check = wb.clone();
+    recalc_all_force(&mut wb_s3_check);
+    let s3_recalced = snapshot_semantics(&wb_s3_check.sheets[0], &focus_coords);
+
+    // 无论自动/手动模式，全部 4 种引擎在重算后均必须严格满足 S3 ≡ S1（对拍 Undo 前克隆的真实 S1）！
+    assert_eq!(
+        s3_recalced, s1_recalced,
+        "mode={mode:?} dyn={declared_dynamic} manual={manual_calc}: S3 (after recalc) must equal pre-Undo S1 (after recalc)"
+    );
 
     // 在自动模式下立即满足 S3 ≡ S1；在手动模式下对 CowSnapshot / Tx 立即满足 S3 ≡ S1，
-    // 对全部 4 种引擎在重算后均满足 S0→S1→S2≡S0→S3≡S1。
+    // 对 Cells / CowCompressedAction 在手动模式未重算前也校验 authored_input / declared_dynamic / style 与 S1 一致。
     if !manual_calc || matches!(mode, HistoryMode::Tx | HistoryMode::CowSnapshot) {
         assert_eq!(
             s3_immediate, s1_immediate,
             "mode={mode:?} dyn={declared_dynamic} manual={manual_calc}: immediate S3 must equal S1"
         );
+    } else {
+        for (idx, (s3c, s1c)) in s3_immediate.iter().zip(&s1_immediate).enumerate() {
+            assert_eq!(
+                s3c.authored_input, s1c.authored_input,
+                "mode={mode:?} dyn={declared_dynamic} manual={manual_calc}: immediate S3 authored_input != S1 at coord[{idx}]"
+            );
+            assert_eq!(
+                s3c.declared_dynamic, s1c.declared_dynamic,
+                "mode={mode:?} dyn={declared_dynamic} manual={manual_calc}: immediate S3 declared_dynamic != S1 at coord[{idx}]"
+            );
+            assert_eq!(
+                s3c.style, s1c.style,
+                "mode={mode:?} dyn={declared_dynamic} manual={manual_calc}: immediate S3 style != S1 at coord[{idx}]"
+            );
+        }
     }
-    (s0, s1_immediate, s2_recalced, s3_recalced)
+    (s0, s1_recalced, s2_recalced, s3_recalced)
 }
 
 /// 3) 普通历史（`Entry::Tx` / `Entry::Cells`）与压缩历史（`Entry::CowBatch` 快照 & `>16,384` 压缩动作）
@@ -748,20 +774,25 @@ fn ordinary_and_compressed_history_strict_equivalence_on_dynamic_spill_edits() {
     for &(name, ref writes) in scenarios {
         for declared_dynamic in [false, true] {
             for manual_calc in [false, true] {
-                let (ref_s0, _, ref_s2, ref_s3) =
+                let (ref_s0, ref_s1, ref_s2, ref_s3) =
                     run_spill_edit_scenario(HistoryMode::Tx, declared_dynamic, manual_calc, writes);
                 assert_eq!(ref_s2, ref_s0);
+                assert_eq!(ref_s3, ref_s1);
 
                 for mode in [
                     HistoryMode::Cells,
                     HistoryMode::CowSnapshot,
                     HistoryMode::CowCompressedAction,
                 ] {
-                    let (s0, _, s2, s3) =
+                    let (s0, s1, s2, s3) =
                         run_spill_edit_scenario(mode, declared_dynamic, manual_calc, writes);
                     assert_eq!(
                         s0, ref_s0,
                         "scenario={name} mode={mode:?} dyn={declared_dynamic} manual={manual_calc} S0 mismatch"
+                    );
+                    assert_eq!(
+                        s1, ref_s1,
+                        "scenario={name} mode={mode:?} dyn={declared_dynamic} manual={manual_calc} S1 mismatch vs Entry::Tx"
                     );
                     assert_eq!(
                         s2, ref_s2,

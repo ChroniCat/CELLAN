@@ -130,6 +130,134 @@ fn open_and_join(path: &std::path::Path, host: &mut Box<SheetApp>, name: &str) -
     g
 }
 
+fn peer_is_connected(a: &SheetApp) -> bool {
+    a.net
+        .as_ref()
+        .is_some_and(|n| n.hosting || (a.doc.collab.joined_doc && !a.doc.collab.room_lost))
+}
+
+fn peer_has_conflict_drafts(a: &SheetApp) -> bool {
+    !a.doc.collab.cancelled_offline_drafts.is_empty()
+        || a.doc.collab.cancelled_offline_drafts_dropped > 0
+}
+
+fn peer_is_quiet(a: &SheetApp) -> bool {
+    a.doc.collab.outbox.is_empty()
+        && a.tasks.saving.is_none()
+        && !a.doc.collab.in_snapshot
+        && !a.net.as_ref().is_some_and(|n| n.pending_structure())
+}
+
+fn peer_is_save_clean(a: &SheetApp) -> bool {
+    !a.wb.dirty
+        && a.doc.collab.delegated_save_pending.is_none()
+        && a.host_receipt_covers_workbook()
+}
+
+fn peer_diag(idx: usize, a: &SheetApp) -> String {
+    let role = match a.net.as_ref() {
+        Some(n) if n.hosting => "host",
+        Some(_) => "guest",
+        None => "detached",
+    };
+    format!(
+        "app{idx}({role}, connected={}, room_lost={}, joined={}, conflict_drafts={}, dirty={}, pending={}, covers={}, out={}, saving={}, snap={}, struct_pend={}, st={}, clock={:?}, asked={:?}, net={:?})",
+        peer_is_connected(a),
+        a.doc.collab.room_lost,
+        a.doc.collab.joined_doc,
+        peer_has_conflict_drafts(a),
+        a.wb.dirty,
+        a.doc.collab.delegated_save_pending.is_some(),
+        a.host_receipt_covers_workbook(),
+        a.doc.collab.outbox.pending_ops(),
+        a.tasks.saving.is_some(),
+        a.doc.collab.in_snapshot,
+        a.net.as_ref().is_some_and(|n| n.pending_structure()),
+        a.status,
+        a.doc.collab.peer.as_ref().map(|p| p.clock),
+        a.doc.collab.delegated_save_covers,
+        a.net.as_ref().map(|n| (n.needed_save_watermark(), n.current_watermark_cursor())),
+    )
+}
+
+fn settle_room(apps: &mut [Box<SheetApp>], need_clean: bool, timeout_secs: u64) -> bool {
+    let deadline = Instant::now() + Duration::from_secs(timeout_secs);
+    let mut calm = 0;
+    loop {
+        pump(apps);
+        let quiet = apps.iter().all(|a| {
+            peer_is_connected(a)
+                && peer_is_quiet(a)
+                && (!need_clean || peer_is_save_clean(a))
+        });
+        calm = if quiet { calm + 1 } else { 0 };
+        if calm > 25 {
+            return true;
+        }
+        if Instant::now() > deadline {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(6));
+    }
+}
+
+/// Separate disconnected / conflict-draft states from online pending saves and fail loudly
+/// whenever any connected peer stays dirty, uncovered, or unsettled.
+fn verify_connected_peers_clean(apps: &[Box<SheetApp>]) -> Result<(), String> {
+    let disconnected: Vec<String> = apps
+        .iter()
+        .enumerate()
+        .filter(|(_, a)| !peer_is_connected(a))
+        .map(|(i, a)| peer_diag(i, a))
+        .collect();
+    if !disconnected.is_empty() {
+        return Err(format!("disconnected peer(s): {disconnected:#?}"));
+    }
+    if !peer_is_quiet(&apps[0]) || !peer_is_save_clean(&apps[0]) {
+        let all: Vec<_> = apps.iter().enumerate().map(|(i, a)| peer_diag(i, a)).collect();
+        return Err(format!("host stays unsaved: {all:#?}"));
+    }
+    let conflict_dirty: Vec<String> = apps
+        .iter()
+        .enumerate()
+        .filter(|(_, a)| peer_has_conflict_drafts(a) && (!peer_is_quiet(a) || !peer_is_save_clean(a)))
+        .map(|(i, a)| peer_diag(i, a))
+        .collect();
+    let online_unclean: Vec<String> = apps
+        .iter()
+        .enumerate()
+        .filter(|(_, a)| !peer_has_conflict_drafts(a) && (!peer_is_quiet(a) || !peer_is_save_clean(a)))
+        .map(|(i, a)| peer_diag(i, a))
+        .collect();
+    if !conflict_dirty.is_empty() || !online_unclean.is_empty() {
+        return Err(format!(
+            "connected peer save/convergence failed (conflict_draft_peers={conflict_dirty:#?}, online_pending_peers={online_unclean:#?})"
+        ));
+    }
+    Ok(())
+}
+
+fn wait_views_converged(apps: &mut [Box<SheetApp>], timeout_secs: u64) -> Result<Vec<String>, String> {
+    let same = |apps: &[Box<SheetApp>]| {
+        let first = describe(&apps[0].wb);
+        apps[1..].iter().all(|a| describe(&a.wb) == first)
+    };
+    let wait = Instant::now() + Duration::from_secs(timeout_secs);
+    while !same(apps) && Instant::now() < wait {
+        for _ in 0..20 {
+            pump(apps);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+    let views: Vec<_> = apps.iter().map(|a| describe(&a.wb)).collect();
+    for g in 1..apps.len() {
+        if views[g] != views[0] {
+            return Err(format!("host and app{g} differ {}", diff(&views[0], &views[g])));
+        }
+    }
+    Ok(views.into_iter().next().unwrap())
+}
+
 fn run_seed(seed: u64, autosave: bool, handover: bool) -> Result<(), String> {
     let env = crate::test_env::TestEnv::new(&format!("collab-save-fuzz-{seed}"));
     env.sc("SC_HOST_ADDR", "127.0.0.1");
@@ -154,81 +282,82 @@ fn run_seed(seed: u64, autosave: bool, handover: bool) -> Result<(), String> {
     let mut rng = Rng(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1);
     let mut log: Vec<String> = Vec::new();
     for round in 0..6 {
-        apps[0].app.autosave = autosave;
+        for a in &mut apps {
+            a.app.autosave = autosave;
+        }
+        let autosave_only_round = autosave && round % 2 == 1;
+        let dispatches_before = crate::document_tasks::save_dispatches_for_test();
         for i in 0..(3 + rng.below(6)) {
             let who = rng.below(3) as usize;
             let done = random_op(&mut apps[who], &mut rng, &pic, round * 100 + i as usize);
             log.push(format!("r{round} app{who}: {done}"));
             if rng.below(6) == 0 {
                 let who = rng.below(3) as usize;
-                apps[who].save(false);
-                log.push(format!("r{round} app{who} SAVE [{}]", apps[who].status));
+                if !autosave_only_round {
+                    apps[who].save(false);
+                    log.push(format!("r{round} app{who} SAVE [{}]", apps[who].status));
+                }
             }
             for _ in 0..rng.below(8) {
                 pump(&mut apps);
                 std::thread::sleep(Duration::from_millis(rng.below(6)));
             }
         }
-        // Settle, then save by a random member.
-        let settle = |apps: &mut Vec<Box<SheetApp>>, need_clean: bool| {
-            let deadline = Instant::now() + Duration::from_secs(if need_clean { 15 } else { 8 });
-            let mut calm = 0;
-            loop {
-                pump(apps);
-                let quiet = apps.iter().all(|a| a.doc.collab.outbox.is_empty() && a.tasks.saving.is_none() && !a.doc.collab.in_snapshot && !a.net.as_ref().is_some_and(|n| n.pending_structure()))
-                    && (!need_clean || apps.iter().all(|a| !a.wb.dirty && a.doc.collab.delegated_save_pending.is_none()));
-                calm = if quiet { calm + 1 } else { 0 };
-                if calm > 25 { return true; }
-                if Instant::now() > deadline { return false; }
-                std::thread::sleep(Duration::from_millis(6));
-            }
-        };
         let fail = |what: String, log: &[String]| Err(format!("round {round}: {what}\n{}", log.iter().rev().take(60).rev().cloned().collect::<Vec<_>>().join("\n")));
-        if !settle(&mut apps, false) {
-            let st: Vec<_> = apps.iter().map(|a| format!("out={} saving={} snap={} st={}", a.doc.collab.outbox.pending_ops(), a.tasks.saving.is_some(), a.doc.collab.in_snapshot, a.status)).collect();
-            return fail(format!("never settles {st:?}"), &log);
+        if !settle_room(&mut apps, false, 8) {
+            let st: Vec<_> = apps.iter().enumerate().map(|(i, a)| peer_diag(i, a)).collect();
+            return fail(format!("never settles {st:#?}"), &log);
         }
-        // Give late corrections plenty of time before calling a difference real.
-        let same = |apps: &[Box<SheetApp>]| {
-            let first = describe(&apps[0].wb);
-            apps[1..].iter().all(|a| describe(&a.wb) == first)
-        };
-        let wait = Instant::now() + Duration::from_secs(5);
-        while !same(&apps) && Instant::now() < wait {
-            for _ in 0..20 { pump(&mut apps); std::thread::sleep(Duration::from_millis(5)); }
-        }
-        let views: Vec<_> = apps.iter().map(|a| describe(&a.wb)).collect();
-        for g in 1..apps.len() {
-            if views[g] != views[0] {
-                return fail(format!("host and app{g} differ {}", diff(&views[0], &views[g])), &log);
-            }
+        if let Err(msg) = wait_views_converged(&mut apps, 5) {
+            return fail(msg, &log);
         }
         let who = rng.below(3) as usize;
         let who = if apps[who].wb.dirty { who } else { 0 };
         let drafts: Vec<_> = apps.iter().map(|a| a.export_cancelled_offline_drafts_tsv()).collect();
-        apps[who].save(false);
-        log.push(format!("r{round} app{who} FINAL SAVE [{}]", apps[who].status));
-        if !settle(&mut apps, true) {
-            let st: Vec<_> = apps.iter().map(|a| format!("dirty={} pending={} covers={} saving={} st={} clock={:?} asked={:?} net={:?}", a.wb.dirty, a.doc.collab.delegated_save_pending.is_some(), a.host_receipt_covers_workbook(), a.tasks.saving.is_some(), a.status, a.doc.collab.peer.as_ref().map(|p| p.clock), a.doc.collab.delegated_save_covers, a.net.as_ref().map(|n| (n.needed_save_watermark(), n.current_watermark_cursor())))).collect();
-            if !st[0].starts_with("dirty=false") {
-                return fail(format!("host stays unsaved {st:#?}"), &log);
+        if autosave_only_round {
+            if crate::document_tasks::save_dispatches_for_test() == dispatches_before && !apps[0].wb.dirty {
+                edit(&mut apps[1], 25, 9, &format!("auto_{seed}_{round}"));
+                log.push(format!("r{round} app1 AUTOSAVE_SEED_EDIT [{}]", apps[1].status));
             }
-            if apps.iter().any(|a| a.wb.dirty && !a.doc.collab.cancelled_offline_drafts.is_empty())
-                || st.iter().any(|s| s.contains("covers=false") || s.contains("pending=true")) {
-                return fail(format!("save never finishes {st:#?}"), &log);
-            }
+            log.push(format!("r{round} AUTOSAVE_ONLY wait"));
+        } else {
+            apps[who].save(false);
+            log.push(format!("r{round} app{who} FINAL SAVE [{}]", apps[who].status));
+        }
+        if !settle_room(&mut apps, true, 15) {
+            let reason = match verify_connected_peers_clean(&apps) {
+                Err(detail) => detail,
+                Ok(()) => {
+                    let st: Vec<_> = apps.iter().enumerate().map(|(i, a)| peer_diag(i, a)).collect();
+                    format!("save settle timed out without steady quiet window: {st:#?}")
+                }
+            };
+            return fail(reason, &log);
+        }
+        if let Err(detail) = verify_connected_peers_clean(&apps) {
+            return fail(detail, &log);
+        }
+        if autosave_only_round && crate::document_tasks::save_dispatches_for_test() <= dispatches_before {
+            return fail("autosave-only round did not dispatch any silent autosave".into(), &log);
         }
         for (app, before) in apps.iter().zip(drafts) {
             if !app.doc.collab.cancelled_offline_drafts.is_empty() || !before.is_empty() {
                 assert_eq!(app.export_cancelled_offline_drafts_tsv(), before, "local drafts changed on save");
             }
         }
-        let host_now = describe(&apps[0].wb);
+        let host_now = match wait_views_converged(&mut apps, 5) {
+            Ok(v) => v,
+            Err(msg) => return fail(format!("post-save divergence: {msg}"), &log),
+        };
         let mut disk = match sheetcore::xlsx::load(&path) { Ok(w) => w, Err(e) => return fail(format!("file cannot be read: {e:#}"), &log) };
+        let disk_pre_recalc = describe(&disk);
+        if disk_pre_recalc != host_now {
+            return fail(format!("file (pre-recalc) differs from host {}", diff(&host_now, &disk_pre_recalc)), &log);
+        }
         sheetcore::formula::recalc_all(&mut disk);
-        let disk = describe(&disk);
-        if disk != host_now {
-            return fail(format!("file differs from host {}", diff(&host_now, &disk)), &log);
+        let disk_post_recalc = describe(&disk);
+        if disk_post_recalc != host_now {
+            return fail(format!("file (post-recalc) differs from host {}", diff(&host_now, &disk_post_recalc)), &log);
         }
         if handover && rng.below(2) == 0 {
             let mut old = apps.remove(0);
@@ -241,7 +370,9 @@ fn run_seed(seed: u64, autosave: bool, handover: bool) -> Result<(), String> {
             }
             apps[0].promote_to_host();
             if !apps[0].net.as_ref().is_some_and(|n| n.hosting) { return fail(format!("no promotion {}", apps[0].status), &log); }
-            apps.truncate(1);
+            while apps.len() > 1 {
+                apps.pop().unwrap().leave_session();
+            }
             log.push(format!("r{round} HANDOVER [{}]", apps[0].status));
             // The new host edits before anyone else is back.
             for i in 0..rng.below(3) {
@@ -252,6 +383,16 @@ fn run_seed(seed: u64, autosave: bool, handover: bool) -> Result<(), String> {
             let a = open_and_join(&path, &mut h, "A");
             let b = open_and_join(&path, &mut h, "B");
             apps = vec![h, a, b];
+            for p in &mut apps {
+                p.app.autosave = autosave;
+            }
+            if !settle_room(&mut apps, false, 8) {
+                let st: Vec<_> = apps.iter().enumerate().map(|(i, a)| peer_diag(i, a)).collect();
+                return fail(format!("post-handover room never settles {st:#?}"), &log);
+            }
+            if let Err(msg) = wait_views_converged(&mut apps, 5) {
+                return fail(format!("post-handover divergence: {msg}"), &log);
+            }
         }
     }
     for a in apps.iter_mut().rev() { a.leave_session(); }
@@ -259,18 +400,187 @@ fn run_seed(seed: u64, autosave: bool, handover: bool) -> Result<(), String> {
 }
 
 /// Set `FUZZ_FROM` and `FUZZ_N` to try other seeds. These two once lost a member's right to save
-/// after a reconnect, and left a merge of the host out of a member's copy.
+/// after a reconnect, and left a merge of the host out of a member's copy; seed `202` adds a
+/// default even (autosave-ON + handover-ON) run.
 #[test]
 fn random_edits_saves_and_handovers_keep_every_copy_and_the_file_equal() {
     let get = |k: &str| std::env::var(k).ok().and_then(|v| v.parse::<u64>().ok());
     let seeds: Vec<u64> = match get("FUZZ_FROM") {
         Some(from) => (from..from + get("FUZZ_N").unwrap_or(1)).collect(),
-        None => vec![101, 517],
+        None => vec![101, 517, 202],
     };
     for seed in seeds {
         if let Err(e) = run_seed(seed, seed % 2 == 0, seed % 3 != 0) {
             panic!("seed {seed}: {e}");
         }
+    }
+}
+
+#[test]
+fn m5p3d2_714_silent_autosave_only_control_convergence_and_handover() {
+    let env = crate::test_env::TestEnv::new("m5p3d2-714-silent-autosave-control");
+    env.sc("SC_HOST_ADDR", "127.0.0.1");
+    let path = env.path("autosave_only.xlsx");
+    let mut wb = Workbook::new_blank();
+    wb.sheets[0].set(0, 0, Cell { value: Value::Number(10.0), formula: None });
+    wb.sheets[0].set(0, 1, Cell { value: Value::Number(20.0), formula: None });
+    wb.sheets[0].set(0, 2, Cell { value: Value::Number(30.0), formula: Some("=A1+B1".into()) });
+    wb.sheets.push(sheetcore::model::Sheet::new("Sheet2"));
+    sheetcore::xlsx::save_atomic(&path, &wb).unwrap();
+
+    let mut host = app();
+    host.workspace.show_start = false;
+    host.workspace.has_open_workbook = true;
+    host.app.my_name = "H".into();
+    host.wb = sheetcore::xlsx::load(&path).unwrap();
+    host.start_host_auto(&path);
+    let g1 = open_and_join(&path, &mut host, "G1");
+    let g2 = open_and_join(&path, &mut host, "G2");
+    let mut apps = vec![host, g1, g2];
+
+    // 1. Autosave-OFF control: edits sync across all connected peers, stay dirty, and do NOT write disk.
+    for a in &mut apps {
+        a.app.autosave = false;
+    }
+    let dispatches_off = crate::document_tasks::save_dispatches_for_test();
+    edit(&mut apps[1], 0, 0, "40");
+    edit(&mut apps[2], 1, 0, "guest2_val");
+    assert!(settle_room(&mut apps, false, 8), "autosave-OFF edits must settle");
+    wait_views_converged(&mut apps, 5).expect("all peers must converge on edits");
+
+    let control_until = Instant::now() + Duration::from_millis(650);
+    while Instant::now() < control_until {
+        pump(&mut apps);
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(
+        crate::document_tasks::save_dispatches_for_test(),
+        dispatches_off,
+        "autosave-OFF control must not dispatch any silent save"
+    );
+    assert!(
+        apps.iter().all(|a| a.wb.dirty),
+        "all connected peers must remain dirty while autosave is OFF"
+    );
+    assert!(
+        verify_connected_peers_clean(&apps).is_err(),
+        "dirty connected peers must fail explicit save-clean verification loudly"
+    );
+    let disk_off = sheetcore::xlsx::load(&path).unwrap();
+    assert_eq!(disk_off.sheet(0).value(0, 0), Value::Number(10.0));
+    assert_eq!(disk_off.sheet(0).value(0, 2), Value::Number(30.0));
+    assert_eq!(disk_off.sheet(0).value(1, 0), Value::Empty);
+
+    // 2. Autosave-ON without ANY manual save(): silent autosave dispatches, lands receipt,
+    //    clears dirty on ALL connected peers, and matches disk BOTH pre- and post-recalc.
+    let dispatches_on = crate::document_tasks::save_dispatches_for_test();
+    for a in &mut apps {
+        a.app.autosave = true;
+    }
+    assert!(
+        settle_room(&mut apps, true, 12),
+        "silent autosave must dispatch and clear dirty across all connected peers: {:#?}",
+        apps.iter().enumerate().map(|(i, a)| peer_diag(i, a)).collect::<Vec<_>>()
+    );
+    verify_connected_peers_clean(&apps).expect("all connected peers must be clean after silent autosave");
+    assert!(
+        crate::document_tasks::save_dispatches_for_test() > dispatches_on,
+        "silent autosave must actually dispatch without manual save()"
+    );
+    let host_view = wait_views_converged(&mut apps, 5).expect("peers must match host after autosave");
+    assert_eq!(apps[0].wb.sheet(0).value(0, 2), Value::Number(60.0));
+    let mut disk_on = sheetcore::xlsx::load(&path).unwrap();
+    let disk_pre = describe(&disk_on);
+    assert_eq!(
+        disk_pre,
+        host_view,
+        "disk (pre-recalc) must match host after silent autosave: {}",
+        diff(&host_view, &disk_pre)
+    );
+    sheetcore::formula::recalc_all(&mut disk_on);
+    let disk_post = describe(&disk_on);
+    assert_eq!(
+        disk_post,
+        host_view,
+        "disk (post-recalc) must match host after silent autosave: {}",
+        diff(&host_view, &disk_post)
+    );
+
+    // 3. Surviving-peer promotion + post-promotion edits + silent autosave without manual save().
+    let mut old_host = apps.remove(0);
+    old_host.leave_session();
+    let lost_deadline = Instant::now() + Duration::from_secs(8);
+    while !apps.iter().all(|a| a.doc.collab.room_lost) {
+        for a in &mut apps {
+            a.poll_net();
+        }
+        assert!(
+            Instant::now() < lost_deadline,
+            "surviving guests must observe host departure"
+        );
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(
+        !peer_is_connected(&apps[0]),
+        "disconnected surviving guest must be classified separately from online connected peers"
+    );
+    assert!(
+        verify_connected_peers_clean(&apps).is_err(),
+        "disconnected peer must fail online convergence check separately"
+    );
+
+    apps[0].promote_to_host();
+    assert!(
+        apps[0].net.as_ref().is_some_and(|n| n.hosting),
+        "surviving peer G1 must promote to host: {}",
+        apps[0].status
+    );
+    while apps.len() > 1 {
+        apps.pop().unwrap().leave_session();
+    }
+    apps[0].app.autosave = true;
+
+    let dispatches_promo = crate::document_tasks::save_dispatches_for_test();
+    edit(&mut apps[0], 0, 1, "125");
+    edit(&mut apps[0], 2, 0, "post_promo_host");
+
+    let mut promoted = apps.remove(0);
+    let mut rejoined = open_and_join(&path, &mut promoted, "R1");
+    rejoined.app.autosave = true;
+    apps = vec![promoted, rejoined];
+
+    edit(&mut apps[1], 2, 1, "post_promo_guest");
+    assert!(
+        settle_room(&mut apps, true, 12),
+        "post-promotion silent autosave must clear dirty on promoted host and joined peer: {:#?}",
+        apps.iter().enumerate().map(|(i, a)| peer_diag(i, a)).collect::<Vec<_>>()
+    );
+    verify_connected_peers_clean(&apps).expect("promoted room must settle cleanly");
+    assert!(
+        crate::document_tasks::save_dispatches_for_test() > dispatches_promo,
+        "promoted host must dispatch silent autosave for post-promotion edits"
+    );
+    let promo_view = wait_views_converged(&mut apps, 5).expect("promoted host and guest must match");
+    assert_eq!(apps[0].wb.sheet(0).value(0, 2), Value::Number(165.0));
+    let mut disk_promo = sheetcore::xlsx::load(&path).unwrap();
+    let disk_promo_pre = describe(&disk_promo);
+    assert_eq!(
+        disk_promo_pre,
+        promo_view,
+        "post-promotion disk (pre-recalc) must match host: {}",
+        diff(&promo_view, &disk_promo_pre)
+    );
+    sheetcore::formula::recalc_all(&mut disk_promo);
+    let disk_promo_post = describe(&disk_promo);
+    assert_eq!(
+        disk_promo_post,
+        promo_view,
+        "post-promotion disk (post-recalc) must match host: {}",
+        diff(&promo_view, &disk_promo_post)
+    );
+
+    for a in apps.iter_mut().rev() {
+        a.leave_session();
     }
 }
 

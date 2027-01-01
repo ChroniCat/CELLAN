@@ -456,6 +456,28 @@ impl SheetApp {
         fail_prefix: &str,
         summary: String,
     ) -> Result<()> {
+        self.commit_settled_tool_sheets_with_level(
+            sheets,
+            styles,
+            images,
+            label,
+            fail_prefix,
+            summary,
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn commit_settled_tool_sheets_with_level(
+        &mut self,
+        sheets: Vec<Sheet>,
+        styles: &sheetcore::style::StyleTable,
+        images: sheetcore::cell_images::Assets,
+        label: &str,
+        fail_prefix: &str,
+        summary: String,
+        status_level: Option<crate::app_state::StatusLevel>,
+    ) -> Result<()> {
         ensure!(self.can_change_sheets(), "{}", self.status);
         let sheets = if self.net.is_some() {
             ensure!(sheets.iter().all(|s| s.rich_vm.is_empty()),
@@ -507,7 +529,10 @@ impl SheetApp {
                         self.wb.cell_images.remove(&id);
                     }
                 } else if self.net.is_none() {
-                    self.status = summary;
+                    match status_level {
+                        Some(level) => self.set_status_with_level(level, summary),
+                        None => self.status = summary,
+                    }
                 }
                 Ok(())
             }
@@ -1595,12 +1620,27 @@ impl SheetApp {
                 panel.error = panel.start(Some(asker)).err().unwrap_or_default();
                 ctx.request_repaint();
             }
-            ConvertEvent::Finished { counts, cancelled, output_dir } => {
-                self.status = if cancelled {
+            ConvertEvent::Finished {
+                counts,
+                cancelled,
+                status_level,
+                output_dir,
+            } => {
+                let msg = if crate::i18n::is_en() {
+                    if cancelled {
+                        format!("Stopped batch conversion ({counts})")
+                    } else {
+                        format!(
+                            "Batch conversion complete: {counts} ({})",
+                            output_dir.display()
+                        )
+                    }
+                } else if cancelled {
                     format!("已停止批量转换（{counts}）")
                 } else {
                     format!("批量转换完成 {counts}（{}）", output_dir.display())
                 };
+                self.set_status_with_level(status_level, msg);
             }
             ConvertEvent::CommitReport(output) => {
                 match self.commit_convert_report(d.document, output) {
@@ -1614,13 +1654,14 @@ impl SheetApp {
 
     fn commit_convert_report(&mut self, doc_uid: u64, output: ConvertOutput) -> Result<()> {
         ensure!(doc_uid == self.doc_uid, "操作所属工作簿已切换");
-        self.commit_settled_tool_sheets(
+        self.commit_settled_tool_sheets_with_level(
             output.sheets,
             &output.styles,
             Default::default(),
             "批量转换报告",
             "未能插入转换报告表",
             output.summary,
+            Some(output.status_level),
         )
     }
 
@@ -2902,3 +2943,127 @@ mod tests {
 
 #[cfg(test)]
 mod m5p2b_s_view;
+
+#[cfg(test)]
+mod m5p3b_tests {
+    use super::*;
+    use crate::app_state::StatusLevel;
+    use crate::i18n::{self, AppLang};
+    use crate::test_env::TestEnv;
+    use sheetcore::batch_convert::{
+        BatchResult, BatchSummary, ConvertFormat, ConvertInput, FileRecord, FileStatus,
+    };
+
+    struct LangGuard(AppLang);
+
+    impl LangGuard {
+        fn set(lang: AppLang) -> Self {
+            let prev = i18n::current_lang();
+            i18n::set_current_lang(lang);
+            Self(prev)
+        }
+    }
+
+    impl Drop for LangGuard {
+        fn drop(&mut self) {
+            i18n::set_current_lang(self.0);
+        }
+    }
+
+    #[test]
+    fn m5p3b_1180_batch_convert_report_status_level_follows_counts_in_zh_and_en() {
+        let env = TestEnv::new("m5p3b-1180-convert-report-level");
+        env.sc("SC_AUTO_SHARE", "0");
+
+        for lang in [AppLang::ZhCn, AppLang::EnUs] {
+            for (case, succeeded, failed, cancelled, expected_level, expected_notice) in [
+                ("zero_fail", 2usize, 0usize, false, StatusLevel::Info, None),
+                (
+                    "has_fail",
+                    1usize,
+                    1usize,
+                    false,
+                    StatusLevel::Warn,
+                    Some(StatusLevel::Warn),
+                ),
+                (
+                    "cancelled",
+                    1usize,
+                    0usize,
+                    true,
+                    StatusLevel::Warn,
+                    Some(StatusLevel::Warn),
+                ),
+            ] {
+                let ctx = egui::Context::default();
+                let mut app = SheetApp::new_with_context(&ctx, None);
+                let _lang_guard = LangGuard::set(lang);
+                app.app.prefs.lang = lang as u8;
+                app.workspace.show_start = false;
+                app.workspace.has_open_workbook = true;
+                app.app.autosave = false;
+                app.doc.collab.auto_share = false;
+
+                let out_dir = env.path(&format!("out_{lang:?}_{case}"));
+                let mut records = Vec::new();
+                for i in 0..succeeded {
+                    records.push(FileRecord {
+                        input: ConvertInput::from_path(
+                            PathBuf::from(format!("ok_{i}.csv")),
+                            PathBuf::new(),
+                        ),
+                        status: FileStatus::Done {
+                            outputs: vec![out_dir.join(format!("ok_{i}.xlsx"))],
+                            elapsed_ms: 5,
+                        },
+                    });
+                }
+                for i in 0..failed {
+                    records.push(FileRecord {
+                        input: ConvertInput::from_path(
+                            PathBuf::from(format!("bad_{i}.xlsx")),
+                            PathBuf::new(),
+                        ),
+                        status: FileStatus::Failed("文件已损坏".into()),
+                    });
+                }
+
+                let mut panel = ConvertPanel::new(Some(out_dir.clone()));
+                panel.set_result_for_test(BatchResult {
+                    records,
+                    summary: BatchSummary {
+                        total: succeeded + failed,
+                        succeeded,
+                        skipped: 0,
+                        failed,
+                        pending: 0,
+                        output_files: succeeded,
+                        total_elapsed_ms: 12,
+                        cancelled,
+                    },
+                    output_dir: out_dir,
+                    format: ConvertFormat::Xlsx,
+                });
+
+                let output = panel.build_report_output().expect("report output");
+                app.app.feedback.note_input(10.0_f64);
+                app.commit_convert_report(app.doc_uid, output)
+                    .expect("report sheet commit must succeed");
+                assert_eq!(app.wb.sheets.len(), 2, "report sheet must be inserted");
+
+                let notice = app.app.take_action_notice(&app.status, 10.1_f64);
+                assert_eq!(
+                    app.app.status_level, expected_level,
+                    "lang={lang:?} case={case} status={}",
+                    app.status
+                );
+                assert_eq!(
+                    notice.as_ref().map(|n| n.level),
+                    expected_notice,
+                    "lang={lang:?} case={case} status={}",
+                    app.status
+                );
+            }
+        }
+    }
+}

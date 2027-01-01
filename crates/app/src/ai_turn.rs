@@ -282,6 +282,138 @@ impl Drop for FillFormulaPrepJob {
     }
 }
 
+#[cfg(test)]
+mod fill_formula_prep_test_gate {
+    use std::cell::RefCell;
+    use std::sync::{Arc, Condvar, Mutex, mpsc};
+    use std::time::{Duration, Instant};
+
+    struct GateState {
+        paused: bool,
+        released: bool,
+        delivered: bool,
+    }
+
+    struct Gate {
+        state: Mutex<GateState>,
+        cvar: Condvar,
+    }
+
+    pub(super) struct Guard {
+        gate: Arc<Gate>,
+    }
+
+    thread_local! {
+        static ACTIVE: RefCell<Option<Arc<Gate>>> = const { RefCell::new(None) };
+    }
+
+    pub(super) fn install() -> Guard {
+        let gate = Arc::new(Gate {
+            state: Mutex::new(GateState {
+                paused: false,
+                released: false,
+                delivered: false,
+            }),
+            cvar: Condvar::new(),
+        });
+        ACTIVE.with(|slot| {
+            *slot.borrow_mut() = Some(Arc::clone(&gate));
+        });
+        Guard { gate }
+    }
+
+    impl Guard {
+        pub(super) fn wait_paused(&self, timeout: Duration) -> bool {
+            let mut st = self.gate.state.lock().unwrap_or_else(|e| e.into_inner());
+            let deadline = Instant::now() + timeout;
+            while !st.paused {
+                let Some(rem) = deadline.checked_duration_since(Instant::now()) else {
+                    return false;
+                };
+                let (next, res) = self
+                    .gate
+                    .cvar
+                    .wait_timeout(st, rem)
+                    .unwrap_or_else(|e| e.into_inner());
+                st = next;
+                if res.timed_out() && !st.paused {
+                    return false;
+                }
+            }
+            true
+        }
+
+        pub(super) fn release_and_wait_delivered(&self, timeout: Duration) -> bool {
+            let mut st = self.gate.state.lock().unwrap_or_else(|e| e.into_inner());
+            st.released = true;
+            self.gate.cvar.notify_all();
+            let deadline = Instant::now() + timeout;
+            while !st.delivered {
+                let Some(rem) = deadline.checked_duration_since(Instant::now()) else {
+                    return false;
+                };
+                let (next, res) = self
+                    .gate
+                    .cvar
+                    .wait_timeout(st, rem)
+                    .unwrap_or_else(|e| e.into_inner());
+                st = next;
+                if res.timed_out() && !st.delivered {
+                    return false;
+                }
+            }
+            true
+        }
+    }
+
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            ACTIVE.with(|slot| {
+                let mut cur = slot.borrow_mut();
+                if cur.as_ref().is_some_and(|g| Arc::ptr_eq(g, &self.gate)) {
+                    *cur = None;
+                }
+            });
+            let mut st = self.gate.state.lock().unwrap_or_else(|e| e.into_inner());
+            st.released = true;
+            self.gate.cvar.notify_all();
+        }
+    }
+
+    pub(super) fn wrap_rx(
+        raw_rx: mpsc::Receiver<Option<super::sheet_results::PreparedFillFormulaRange>>,
+        wake: eframe::egui::Context,
+    ) -> mpsc::Receiver<Option<super::sheet_results::PreparedFillFormulaRange>> {
+        let gate = ACTIVE.with(|slot| slot.borrow().clone());
+        let Some(gate) = gate else {
+            return raw_rx;
+        };
+        let (gated_tx, gated_rx) = mpsc::channel();
+        let _ = std::thread::Builder::new()
+            .name("ai-fill-formula-prep-test-gate".into())
+            .spawn(move || {
+                let prepared = raw_rx.recv().ok().flatten();
+                {
+                    let mut st = gate.state.lock().unwrap_or_else(|e| e.into_inner());
+                    st.paused = true;
+                    gate.cvar.notify_all();
+                    while !st.released {
+                        st = gate
+                            .cvar
+                            .wait(st)
+                            .unwrap_or_else(|e| e.into_inner());
+                    }
+                }
+                let _ = gated_tx.send(prepared);
+                wake.request_repaint();
+                let mut st = gate.state.lock().unwrap_or_else(|e| e.into_inner());
+                st.delivered = true;
+                gate.cvar.notify_all();
+            });
+        gated_rx
+    }
+}
+
 pub(super) struct StyleRangePrepJob {
     rx: mpsc::Receiver<Option<sheet_results::PreparedStyleRange>>,
     cancel: Arc<std::sync::atomic::AtomicBool>,
@@ -3920,9 +4052,14 @@ impl SheetApp {
                 if let Some(last) = self.ai.messages.last_mut()
                     && last.role == AiRole::Assistant
                 {
-                    last.tool_logs.push(format!("用户插话：{trimmed}"));
+                    last.tool_logs.push(format!("{STEER_TOOL_LOG_PREFIX}{trimmed}"));
                 }
-                self.ai.status_hint = "已发送插话纠偏，将在当前步骤后生效…".into();
+                invalidate_last_card_height(&mut self.ai);
+                self.ai.status_hint = crate::i18n::pick(
+                    "已发送插话纠偏，将在当前步骤后生效…",
+                    "Steer sent; will take effect after the current step…",
+                )
+                .into();
                 self.ai.scroll_bottom = true;
                 self.ai.stick_bottom_active = true;
             }
@@ -10296,6 +10433,8 @@ impl SheetApp {
                     if Self::fill_formula_range_needs_async(&spec.arguments) {
                         match self.start_ai_fill_formula_prep(&spec.arguments, ctx) {
                             Ok((rx, prep_cancel, sheet_id)) => {
+                                #[cfg(test)]
+                                let rx = fill_formula_prep_test_gate::wrap_rx(rx, ctx.clone());
                                 self.ai.status_hint = "正在后台准备批量公式…".into();
                                 self.ai.runtime_pending_host_ops.push(
                                     PendingHostOp::FillFormulaPrep {
@@ -14202,6 +14341,7 @@ mod tests {
             for r in 0..2_500u32 {
                 app.wb.sheet_mut(0).set(r, 0, number(f64::from(r + 1)));
             }
+            let gate = fill_formula_prep_test_gate::install();
             let harness = RuntimeToolHarness::attach(&mut app, &ctx);
             let mut flight = harness.spawn_tool(
                 &app,
@@ -14213,28 +14353,49 @@ mod tests {
                     "format": "#,##0"
                 }),
             );
-            let mut saw_async_prep = false;
             let deadline = Instant::now() + Duration::from_secs(15);
-            let res = loop {
+            while !app
+                .ai
+                .runtime_pending_host_ops
+                .iter()
+                .any(|op| matches!(op, PendingHostOp::FillFormulaPrep { .. }))
+            {
                 if let Some(done) = flight.pump_once(&mut app, &ctx) {
-                    break done;
+                    panic!(
+                        "large fill_formula_range completed synchronously without entering PendingHostOp::FillFormulaPrep: {:?}",
+                        done.output
+                    );
                 }
-                if app
-                    .ai
+                assert!(Instant::now() < deadline, "timed out waiting for async FillFormulaPrep");
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            assert!(
+                gate.wait_paused(Duration::from_secs(10)),
+                "background fill prep worker must pause at test gate while FillFormulaPrep is pending"
+            );
+            assert!(
+                flight.pump_once(&mut app, &ctx).is_none(),
+                "FillFormulaPrep must remain in flight while worker gate is held"
+            );
+            assert!(
+                app.ai
                     .runtime_pending_host_ops
                     .iter()
-                    .any(|op| matches!(op, PendingHostOp::FillFormulaPrep { .. }))
-                {
-                    saw_async_prep = true;
-                }
-                assert!(Instant::now() < deadline);
-                std::thread::sleep(Duration::from_millis(2));
-            };
-            assert!(res.ok, "{:?}", res.output);
-            assert!(
-                saw_async_prep || app.wb.sheet(0).formula_of(2_499, 1) == Some("A2500*10"),
-                "large fill_formula_range must prepare asynchronously and commit cleanly"
+                    .any(|op| matches!(op, PendingHostOp::FillFormulaPrep { .. })),
+                "PendingHostOp::FillFormulaPrep must remain queued while paused"
             );
+            assert_eq!(
+                app.wb.sheet(0).formula_of(0, 1),
+                None,
+                "cells must stay uncommitted while FillFormulaPrep is pending"
+            );
+            assert!(
+                gate.release_and_wait_delivered(Duration::from_secs(5)),
+                "fill prep gate must deliver prepared writes to UI receiver"
+            );
+            drop(gate);
+            let res = flight.wait(&mut app, &ctx);
+            assert!(res.ok, "{:?}", res.output);
             assert_eq!(app.wb.sheet(0).formula_of(0, 1), Some("A1*10"));
             assert_eq!(app.wb.sheet(0).formula_of(2_499, 1), Some("A2500*10"));
             assert_eq!(app.wb.sheet(0).value(0, 1), Value::Number(10.0));
@@ -14250,10 +14411,13 @@ mod tests {
         }
 
         // 3) Stale-revision guard: mutating the workbook while FillFormulaPrep is in flight
-        //    aborts commit cleanly with zero cells modified and zero undo entries.
+        //    aborts commit cleanly with zero cells modified and intact undo history.
         {
             let mut app = SheetApp::new_with_context(&ctx, None);
             app.ai.cfg.execution_mode = AiExecutionMode::Turbo;
+            let styles_before = app.wb.styles.len();
+            let undo_before = app.undo.depth();
+            let gate = fill_formula_prep_test_gate::install();
             let harness = RuntimeToolHarness::attach(&mut app, &ctx);
             let mut flight = harness.spawn_tool(
                 &app,
@@ -14271,24 +14435,50 @@ mod tests {
                 .iter()
                 .any(|op| matches!(op, PendingHostOp::FillFormulaPrep { .. }))
             {
-                if flight.pump_once(&mut app, &ctx).is_some() {
-                    break;
+                if let Some(done) = flight.pump_once(&mut app, &ctx) {
+                    panic!(
+                        "25,000-cell fill_formula_range completed without entering PendingHostOp::FillFormulaPrep: {:?}",
+                        done.output
+                    );
                 }
-                assert!(Instant::now() < deadline);
+                assert!(Instant::now() < deadline, "timed out waiting for stale FillFormulaPrep");
                 std::thread::sleep(Duration::from_millis(1));
             }
-            if app
-                .ai
-                .runtime_pending_host_ops
-                .iter()
-                .any(|op| matches!(op, PendingHostOp::FillFormulaPrep { .. }))
-            {
-                app.doc_gen = app.doc_gen.wrapping_add(1);
-                let res = flight.wait(&mut app, &ctx);
-                assert!(!res.ok, "stale FillFormulaPrep must fail cleanly: {:?}", res.output);
-                assert_eq!(app.wb.sheet(0).formula_of(0, 1), None);
-                assert!(!app.undo.can_undo());
-            }
+            assert!(
+                gate.wait_paused(Duration::from_secs(10)),
+                "25,000-cell fill prep worker must reach pause gate while FillFormulaPrep is pending"
+            );
+            assert!(
+                flight.pump_once(&mut app, &ctx).is_none(),
+                "FillFormulaPrep must stay pending before doc_gen mutation"
+            );
+            assert!(
+                app.ai
+                    .runtime_pending_host_ops
+                    .iter()
+                    .any(|op| matches!(op, PendingHostOp::FillFormulaPrep { .. })),
+                "PendingHostOp::FillFormulaPrep must still be active before stale doc_gen bump"
+            );
+            app.doc_gen = app.doc_gen.wrapping_add(1);
+            assert!(
+                gate.release_and_wait_delivered(Duration::from_secs(5)),
+                "fill prep gate must deliver prepared writes before stale rejection check"
+            );
+            drop(gate);
+            let res = flight.wait(&mut app, &ctx);
+            assert!(!res.ok, "stale FillFormulaPrep must fail cleanly: {:?}", res.output);
+            let err_txt = res.output.to_string();
+            assert!(
+                err_txt.contains("已变更") || err_txt.contains("stale"),
+                "expected stale-revision rejection error, got: {err_txt}"
+            );
+            assert_eq!(app.wb.sheet(0).formula_of(0, 1), None);
+            assert_eq!(app.wb.sheet(0).formula_of(24_999, 1), None);
+            assert_eq!(app.wb.styles.len(), styles_before);
+            assert!(!app.undo.can_undo());
+            assert_eq!(app.undo.depth(), undo_before);
+            assert!(app.ai.messages.last().unwrap().undo_ids.is_empty());
+            assert!(app.ai.runtime_pending_host_ops.is_empty());
         }
     }
 

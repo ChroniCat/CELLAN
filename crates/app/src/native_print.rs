@@ -1774,6 +1774,24 @@ fn src_over_rgba(dst: &mut [u8], src: [u8; 4]) {
 }
 
 #[cfg(windows)]
+fn src_over_rgb(dst: &mut [u8], src: [u8; 4]) {
+    let sa = src[3] as u32;
+    if sa == 0 {
+        return;
+    }
+    if sa == 255 {
+        dst[0] = src[0];
+        dst[1] = src[1];
+        dst[2] = src[2];
+        return;
+    }
+    let inv_sa = 255 - sa;
+    for ch in 0..3 {
+        dst[ch] = ((src[ch] as u32 * sa + dst[ch] as u32 * inv_sa + 127) / 255).min(255) as u8;
+    }
+}
+
+#[cfg(windows)]
 struct DibBand {
     hdc: win_gdi::HDC,
     hbmp: win_gdi::HBITMAP,
@@ -1900,7 +1918,7 @@ fn rasterize_out_banded_raw(
             .with_context(|| format!("图像缓冲内存分配失败（{px_w}×{px_h}）"))?;
 
         let white_band = DibBand::new(px_w, band_max_h)?;
-        let black_band = if transparent_bg {
+        let black_band = if transparent_bg || !out.watermarks.is_empty() {
             Some(DibBand::new(px_w, band_max_h)?)
         } else {
             None
@@ -2020,6 +2038,7 @@ fn rasterize_out_banded_raw(
                     }
                 }
             } else {
+                let has_wm = !out.watermarks.is_empty();
                 unsafe {
                     win_gdi::render_out_to_hdc_ex(
                         white_band.hdc,
@@ -2035,12 +2054,13 @@ fn rasterize_out_banded_raw(
                         Some(cur_h_i32),
                         win_gdi::CLEARTYPE_QUALITY,
                         monochrome,
-                        true,
+                        false,
                         false,
                         Some(&white_band),
                     );
                     win_gdi::GdiFlush();
                 }
+                let band_start = out_buf.len();
                 if want_rgba {
                     for chunk in white_band.bytes(cur_h).chunks_exact(4) {
                         out_buf.extend_from_slice(&[chunk[2], chunk[1], chunk[0], 255]);
@@ -2048,6 +2068,70 @@ fn rasterize_out_banded_raw(
                 } else {
                     for chunk in white_band.bytes(cur_h).chunks_exact(4) {
                         out_buf.extend_from_slice(&[chunk[2], chunk[1], chunk[0]]);
+                    }
+                }
+                // 白底 PNG / JPEG 叠加半透明水印时走双底色通道提取 + SRC_OVER 合成，
+                // 确保覆盖深色/彩色填充单元格时与已绘像素真实混色，而非按白纸预混发白。
+                if has_wm {
+                    let black = black_band.as_ref().expect("black band allocated for watermark");
+                    unsafe {
+                        win_gdi::render_out_to_hdc_ex(
+                            black.hdc,
+                            width_pt,
+                            height_pt,
+                            dpi,
+                            dpi,
+                            0,
+                            off_y,
+                            out,
+                            Some([0, 0, 0]),
+                            Some(px_w_i32),
+                            Some(cur_h_i32),
+                            win_gdi::ANTIALIASED_QUALITY,
+                            monochrome,
+                            true,
+                            true,
+                            None,
+                        );
+                        win_gdi::render_out_to_hdc_ex(
+                            white_band.hdc,
+                            width_pt,
+                            height_pt,
+                            dpi,
+                            dpi,
+                            0,
+                            off_y,
+                            out,
+                            Some([255, 255, 255]),
+                            Some(px_w_i32),
+                            Some(cur_h_i32),
+                            win_gdi::ANTIALIASED_QUALITY,
+                            monochrome,
+                            true,
+                            true,
+                            None,
+                        );
+                        win_gdi::GdiFlush();
+                    }
+                    let dst_slice = &mut out_buf[band_start..];
+                    if want_rgba {
+                        for ((dst, b_px), w_px) in dst_slice
+                            .chunks_exact_mut(4)
+                            .zip(black.bytes(cur_h).chunks_exact(4))
+                            .zip(white_band.bytes(cur_h).chunks_exact(4))
+                        {
+                            let wm_px = recover_dual_bg_rgba(b_px, w_px);
+                            src_over_rgba(dst, wm_px);
+                        }
+                    } else {
+                        for ((dst, b_px), w_px) in dst_slice
+                            .chunks_exact_mut(3)
+                            .zip(black.bytes(cur_h).chunks_exact(4))
+                            .zip(white_band.bytes(cur_h).chunks_exact(4))
+                        {
+                            let wm_px = recover_dual_bg_rgba(b_px, w_px);
+                            src_over_rgb(dst, wm_px);
+                        }
                     }
                 }
             }

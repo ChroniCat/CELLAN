@@ -20752,6 +20752,7 @@ mod array_edit_tests {
         assert_eq!(stack.undone.len(), 1);
 
         // 5) poll_compaction settling a pending structural entry while `undone` is populated.
+        //    Test BOTH deterministic schedules (settle-after-push via pause barrier AND settle-before-push).
         let mut struct_wb = Workbook::new_blank();
         for row in 0..=16_500u32 {
             struct_wb.sheets[0].set(
@@ -20764,21 +20765,56 @@ mod array_edit_tests {
         let snap_before = snapshot_structure(&struct_wb, 0, &op);
         crate::structural::apply_structural_wb(&mut struct_wb, 0, &op);
         let snap_after = snap_before.capture_after(&struct_wb);
-        let mut comp_stack = UndoStack::new();
-        comp_stack.push_structure("del", snap_before, snap_after, (0, 0, 0));
-        // Simulate an already-populated `undone` stack near the 256 MiB budget when compaction finishes.
-        comp_stack.undone.push(dummy_entry(HISTORY_PAYLOAD_BUDGET - 64, "u_old"));
-        comp_stack.undone.push(dummy_entry(HISTORY_PAYLOAD_BUDGET - 64, "u_near"));
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
-        while comp_stack.poll_compaction() {
-            assert!(std::time::Instant::now() < deadline, "compaction timed out");
-            std::thread::yield_now();
+
+        // 5a) Schedule A (settle-after-push): hold background worker via CompactionPauseGuard so
+        //     `push_structure` deterministically returns with `pending_compaction == true`.
+        {
+            let pause = structural_history::CompactionPauseGuard::arm();
+            let mut comp_stack = UndoStack::new();
+            comp_stack.push_structure("del", snap_before.clone(), snap_after.clone(), (0, 0, 0));
+            pause.wait_worker_entered();
+            assert!(
+                comp_stack.pending_compaction,
+                "pause barrier must guarantee pending_compaction == true after push_structure"
+            );
+            // Simulate an already-populated `undone` stack near the 256 MiB budget before compaction settles.
+            comp_stack.undone.push(dummy_entry(HISTORY_PAYLOAD_BUDGET - 64, "u_old"));
+            comp_stack.undone.push(dummy_entry(HISTORY_PAYLOAD_BUDGET - 64, "u_near"));
+            assert!(
+                comp_stack.poll_compaction(),
+                "poll_compaction must remain pending while worker is paused"
+            );
+            pause.release();
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+            while comp_stack.poll_compaction() {
+                assert!(std::time::Instant::now() < deadline, "compaction timed out");
+                std::thread::yield_now();
+            }
+            assert!(
+                comp_stack.total_payload_bytes() <= HISTORY_PAYLOAD_BUDGET,
+                "poll_compaction must enforce done+undone <= 256 MiB, got {}",
+                comp_stack.total_payload_bytes()
+            );
         }
-        assert!(
-            comp_stack.total_payload_bytes() <= HISTORY_PAYLOAD_BUDGET,
-            "poll_compaction must enforce done+undone <= 256 MiB, got {}",
-            comp_stack.total_payload_bytes()
-        );
+
+        // 5b) Schedule B (settle-before-push): worker finishes BEFORE `push_tx_delta` runs;
+        //     push settles eagerly inside `trim_history` and still enforces the 256 MiB budget.
+        {
+            let h = crate::tx::StructureHistory::record(snap_before, snap_after);
+            h.wait_worker_done();
+            let mut comp_stack = UndoStack::new();
+            comp_stack.done.push(dummy_entry(HISTORY_PAYLOAD_BUDGET - 64, "d_old"));
+            comp_stack.push_tx_delta("del".into(), (0, 0, 0), crate::tx::TxDelta::Structure(h));
+            assert!(
+                !comp_stack.pending_compaction,
+                "already-finished worker job must settle synchronously during push_tx_delta"
+            );
+            assert!(
+                comp_stack.total_payload_bytes() <= HISTORY_PAYLOAD_BUDGET,
+                "settle-before-push must enforce budget <= 256 MiB, got {}",
+                comp_stack.total_payload_bytes()
+            );
+        }
 
         // 6) CowBatch `excluded` growth during partial undo when done+undone approaches 256 MiB.
         let mut cow_wb = Workbook::new_blank();
@@ -21312,6 +21348,7 @@ mod array_edit_tests {
         // A) Redo with pending compaction on `done[0]` + near-budget entry on `undone[0]`:
         // `settle_before_replay(BudgetAnchor::UndoneTop)` must evict `done[0]` and keep `undone[0]`
         // so `redo_workbook` replays it instead of returning `None`.
+        // Deterministically exercise BOTH settle-after-push (paused worker) and settle-before-push!
         let mut struct_wb = Workbook::new_blank();
         for row in 0..=16_500u32 {
             struct_wb.sheets[0].set(
@@ -21325,20 +21362,53 @@ mod array_edit_tests {
         crate::structural::apply_structural_wb(&mut struct_wb, 0, &op);
         let snap_after = snap_before.capture_after(&struct_wb);
 
-        let mut stack = UndoStack::new();
-        stack.push_structure("del-rows", snap_before, snap_after, (0, 0, 0));
-        assert!(stack.pending_compaction, "expected background compaction to be pending");
-        let redo_row = 20_000u32;
-        stack.undone.push(dummy_cell_entry(HISTORY_PAYLOAD_BUDGET - 64, "u_redo", redo_row, 777.0));
-        let applied = stack
-            .redo_workbook(&mut struct_wb, |_, _, _, _| true)
-            .expect("redo_workbook must preserve undone top when settling compaction");
-        assert_eq!(applied.label, "u_redo");
-        assert_eq!(
-            struct_wb.sheets[0].get(redo_row, 0).expect("redone cell").value,
-            Value::Number(777.0)
-        );
-        assert!(stack.total_payload_bytes() <= HISTORY_PAYLOAD_BUDGET);
+        // A1: Schedule settle-after-push (worker blocked until right before `redo_workbook`,
+        //     guaranteeing `stack.pending_compaction == true` entering `settle_before_replay`).
+        {
+            let pause = structural_history::CompactionPauseGuard::arm();
+            let mut stack = UndoStack::new();
+            stack.push_structure("del-rows", snap_before.clone(), snap_after.clone(), (0, 0, 0));
+            pause.wait_worker_entered();
+            assert!(stack.pending_compaction, "expected background compaction to be pending");
+            let redo_row = 20_000u32;
+            stack
+                .undone
+                .push(dummy_cell_entry(HISTORY_PAYLOAD_BUDGET - 64, "u_redo", redo_row, 777.0));
+            pause.release();
+            let mut wb_a1 = struct_wb.clone();
+            let applied = stack
+                .redo_workbook(&mut wb_a1, |_, _, _, _| true)
+                .expect("redo_workbook must preserve undone top when settling compaction");
+            assert_eq!(applied.label, "u_redo");
+            assert_eq!(
+                wb_a1.sheets[0].get(redo_row, 0).expect("redone cell").value,
+                Value::Number(777.0)
+            );
+            assert!(!stack.pending_compaction);
+            assert!(stack.total_payload_bytes() <= HISTORY_PAYLOAD_BUDGET);
+        }
+
+        // A2: Schedule settle-before-push (worker finishes before `push_tx_delta`; redo still preserves undone top).
+        {
+            let h = crate::tx::StructureHistory::record(snap_before, snap_after);
+            h.wait_worker_done();
+            let mut stack = UndoStack::new();
+            stack.push_tx_delta("del-rows".into(), (0, 0, 0), crate::tx::TxDelta::Structure(h));
+            assert!(!stack.pending_compaction, "pre-finished job must settle during push_tx_delta");
+            let redo_row = 20_000u32;
+            stack
+                .undone
+                .push(dummy_cell_entry(HISTORY_PAYLOAD_BUDGET - 64, "u_redo_fast", redo_row, 888.0));
+            let applied = stack
+                .redo_workbook(&mut struct_wb, |_, _, _, _| true)
+                .expect("redo_workbook must replay undone top cleanly when already settled");
+            assert_eq!(applied.label, "u_redo_fast");
+            assert_eq!(
+                struct_wb.sheets[0].get(redo_row, 0).expect("redone cell").value,
+                Value::Number(888.0)
+            );
+            assert!(stack.total_payload_bytes() <= HISTORY_PAYLOAD_BUDGET);
+        }
 
         // B) `reject_sort` removing a `sort_created` entry from `undone` under budget pressure
         // must anchor on `BudgetAnchor::UndoneTop` (evicting `done`, preserving surviving `undone` top).

@@ -30,7 +30,7 @@ const SLOW_OPEN: Duration = Duration::from_millis(400);
 
 enum Msg {
     Presets(Result<PresetVisibility, String>),
-    Listed(Vec<Item>),
+    Listed { refresh_gen: Option<u64>, items: Vec<Item> },
     Toast(String, ToastLevel),
     Converted,
     Opened { file: String, name: String, book: Result<Box<Workbook>, String> },
@@ -53,6 +53,12 @@ struct Opening {
 pub(crate) struct MyTemplates {
     items: Vec<Item>,
     listed: bool,
+    #[allow(dead_code)]
+    list_requested_gen: u64,
+    #[allow(dead_code)]
+    list_completed_gen: u64,
+    #[allow(dead_code)]
+    list_in_flight: usize,
     tx: Sender<Msg>,
     rx: Receiver<Msg>,
     /// 正在打开的模板。连点两次也只新建一份。
@@ -72,6 +78,9 @@ impl Default for MyTemplates {
         Self {
             items: Vec::new(),
             listed: false,
+            list_requested_gen: 0,
+            list_completed_gen: 0,
+            list_in_flight: 0,
             tx,
             rx,
             opening: None,
@@ -101,6 +110,37 @@ impl PresetVisibility {
 }
 
 impl MyTemplates {
+    fn begin_list_refresh(&mut self) -> u64 {
+        self.list_requested_gen = self.list_requested_gen.wrapping_add(1);
+        self.list_in_flight = self.list_in_flight.saturating_add(1);
+        self.list_requested_gen
+    }
+
+    fn finish_list_refresh(&mut self, refresh_gen: u64) {
+        self.list_in_flight = self.list_in_flight.saturating_sub(1);
+        if self.list_completed_gen < refresh_gen {
+            self.list_completed_gen = refresh_gen;
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn list_refresh_settled(&self) -> bool {
+        self.listed
+            && self.list_in_flight == 0
+            && self.list_completed_gen >= self.list_requested_gen
+            && !self.busy()
+    }
+
+    #[cfg(test)]
+    pub(super) fn list_requested_gen(&self) -> u64 {
+        self.list_requested_gen
+    }
+
+    #[cfg(test)]
+    pub(super) fn list_completed_gen(&self) -> u64 {
+        self.list_completed_gen
+    }
+
     /// 首次需要显示时在后台读取列表。
     pub(crate) fn ensure_listed(&mut self, ctx: &egui::Context) {
         if !std::mem::replace(&mut self.listed, true) {
@@ -109,7 +149,9 @@ impl MyTemplates {
     }
 
     fn refresh(&mut self, ctx: &egui::Context) {
+        let refresh_gen = self.begin_list_refresh();
         let Some(dir) = store::dir() else {
+            self.finish_list_refresh(refresh_gen);
             PresetVisibility::default().publish(ctx);
             return;
         };
@@ -120,8 +162,9 @@ impl MyTemplates {
             let presets = store::presets::read(&dir);
             let items = store::list(&dir);
             let _ = tx.send(Msg::Presets(presets));
-            let _ = tx.send(Msg::Listed(items));
+            let _ = tx.send(Msg::Listed { refresh_gen: Some(refresh_gen), items });
         }) {
+            self.finish_list_refresh(refresh_gen);
             PresetVisibility::default().publish(ctx);
         }
     }
@@ -262,6 +305,7 @@ impl MyTemplates {
         let Some(dir) = store::dir() else { return };
         let (file, name) = (item.file.clone(), item.name.clone());
         let opening = Opening { file: file.clone(), name: name.clone(), since: Instant::now(), told: false };
+        let refresh_gen = self.begin_list_refresh();
         let started = self.spawn(ctx, move |tx| {
             let guard = store::lock();
             // 读取异常也要回话，否则「正在打开」会一直挡住下一次新建。
@@ -271,9 +315,12 @@ impl MyTemplates {
                 store::touch(&dir, &file, store::preview(book));
             }
             let _ = tx.send(Msg::Opened { file, name, book });
-            let _ = tx.send(Msg::Listed(store::list(&dir)));
+            let _ = tx.send(Msg::Listed { refresh_gen: Some(refresh_gen), items: store::list(&dir) });
             drop(guard);
         });
+        if !started {
+            self.finish_list_refresh(refresh_gen);
+        }
         self.opening = started.then_some(opening);
     }
 
@@ -305,7 +352,12 @@ impl MyTemplates {
                     PresetVisibility::default().publish(ctx);
                     push_floating_toast(ctx, reason, ToastLevel::Warn, 6.0);
                 }
-                Msg::Listed(items) => self.items = items,
+                Msg::Listed { refresh_gen, items } => {
+                    self.items = items;
+                    if let Some(refresh_gen) = refresh_gen {
+                        self.finish_list_refresh(refresh_gen);
+                    }
+                }
                 Msg::Converted => self.new_recent = true,
                 Msg::Toast(text, level) => {
                     self.failed |= matches!(level, ToastLevel::Warn);
@@ -377,7 +429,7 @@ fn run_change(
     if let Some((text, level)) = job(dir) {
         let _ = tx.send(Msg::Toast(text, level));
     }
-    let _ = tx.send(Msg::Listed(store::list(dir)));
+    let _ = tx.send(Msg::Listed { refresh_gen: None, items: store::list(dir) });
 }
 
 fn save_message(name: &str, result: Result<store::TemplateSave, String>) -> (String, ToastLevel) {

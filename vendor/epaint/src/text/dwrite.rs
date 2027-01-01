@@ -1289,6 +1289,26 @@ mod win_impl {
             pixels_per_point: f32,
             subpixel: bool,
         ) -> Option<RasterizedGlyph> {
+            let sys = dwrite_system()?;
+            self.rasterize_glyph_with_geometry(
+                sys,
+                glyph_id,
+                em_size_dips,
+                pixels_per_point,
+                subpixel,
+                sys.params.pixel_geometry,
+            )
+        }
+
+        fn rasterize_glyph_with_geometry(
+            &self,
+            sys: &DWriteSystem,
+            glyph_id: u16,
+            em_size_dips: f32,
+            pixels_per_point: f32,
+            subpixel: bool,
+            pixel_geometry: u32,
+        ) -> Option<RasterizedGlyph> {
             if glyph_id == 0 || glyph_id >= self.glyph_count || em_size_dips <= 0.0 {
                 return None;
             }
@@ -1296,7 +1316,6 @@ mod win_impl {
             if em_size_dips * pixels_per_point > 240.0 {
                 return None;
             }
-            let sys = dwrite_system()?;
             let (rendering_mode, measuring_mode) =
                 self.select_modes(sys, em_size_dips, pixels_per_point);
             let (advance_px, lsb_px) =
@@ -1394,7 +1413,7 @@ mod win_impl {
             }
 
             let pixel_count = width.checked_mul(height)?;
-            let bgr = sys.params.pixel_geometry == DWRITE_PIXEL_GEOMETRY_BGR;
+            let bgr = pixel_geometry == DWRITE_PIXEL_GEOMETRY_BGR;
 
             if use_aliased {
                 let mut alpha = vec![0u8; pixel_count];
@@ -1553,9 +1572,11 @@ mod win_impl {
                         }
                     } else {
                         while x0 + 1 < x1 && bounds.left + x0 as i32 <= -1 {
+                            // `raw_rgb` stores DirectWrite's 3x1 ClearType subpixels in physical
+                            // left-to-right order regardless of RGB vs BGR panel geometry, so
+                            // channel 0 is always the outer-left subpixel (R on RGB, B on BGR).
                             let is_filter_tail_only = (y0..y1).all(|y| {
-                                let [r, _g, _b] = px_rgb(x0, y);
-                                r == 0
+                                raw_rgb[(y * width + x0) * 3] == 0
                             });
                             if is_filter_tail_only {
                                 x0 += 1;
@@ -2020,6 +2041,197 @@ mod win_impl {
                     );
                 }
             }
+        }
+
+        #[test]
+        fn m5p3c_970_bgr_low_dpi_filter_tail_matches_rgb_bounds() {
+            let sys = dwrite_system().expect("DirectWrite system");
+
+            // 1. Low-DPI (100% / 125% / 134%) ClearType subpixel parity between RGB and BGR:
+            //    non-overhanging glyphs (notably msyh.ttc '部'/'营', segoeui 'T', arial 'A')
+            //    must trim the same x = -1 filter-tail column and keep identical bounds/advance.
+            let cases: &[(&str, u32, &[char], &[f32], &[f32])] = &[
+                (r"C:\Windows\Fonts\msyh.ttc", 0, &['部', '营', '查'], &[11.0, 12.0, 14.0], &[1.0, 1.25, 1.34]),
+                (r"C:\Windows\Fonts\msyh.ttc", 1, &['部', '营', '查'], &[11.0, 12.0, 14.0], &[1.0, 1.25]),
+                (r"C:\Windows\Fonts\segoeui.ttf", 0, &['T', 'A', 'H', '0'], &[11.0, 12.0], &[1.0]),
+                (r"C:\Windows\Fonts\arial.ttf", 0, &['A', 'H'], &[11.0, 12.0, 14.0], &[1.0, 1.25, 1.34]),
+            ];
+            let mut tested_fonts = 0usize;
+            let mut saw_bgr_channel_swap = false;
+            let mut saw_overhang = false;
+            for &(path, index, chars, sizes, ppps) in cases {
+                let Some(fd) = load_font_file(path, index) else {
+                    continue;
+                };
+                tested_fonts += 1;
+                let face = DWriteFace::from_font_data(&fd).expect("DWriteFace");
+                for &ppp in ppps {
+                    for &em in sizes {
+                        let (_, measure) = face.select_modes(sys, em, ppp);
+                        for &ch in chars {
+                            let gid = face.glyph_index_for_char(ch).expect("glyph index");
+                            assert_ne!(gid, 0);
+                            let (_, lsb_px) = face
+                                .glyph_metrics_px(gid, em, ppp, measure)
+                                .expect("glyph metrics");
+                            let rgb = face
+                                .rasterize_glyph_with_geometry(
+                                    sys,
+                                    gid,
+                                    em,
+                                    ppp,
+                                    true,
+                                    DWRITE_PIXEL_GEOMETRY_RGB,
+                                )
+                                .expect("rgb raster");
+                            let bgr = face
+                                .rasterize_glyph_with_geometry(
+                                    sys,
+                                    gid,
+                                    em,
+                                    ppp,
+                                    true,
+                                    DWRITE_PIXEL_GEOMETRY_BGR,
+                                )
+                                .expect("bgr raster");
+                            if lsb_px >= -0.25 {
+                                assert!(
+                                    rgb.left >= 0,
+                                    "RGB non-overhanging {path}[{index}] {ch:?} @{em}px ppp={ppp} (lsb={lsb_px}) had left={}",
+                                    rgb.left
+                                );
+                            } else if rgb.left < 0 {
+                                saw_overhang = true;
+                            }
+                            assert_eq!(
+                                (bgr.left, bgr.width, bgr.top, bgr.height),
+                                (rgb.left, rgb.width, rgb.top, rgb.height),
+                                "BGR bounds diverged from RGB for {path}[{index}] {ch:?} @{em}px ppp={ppp}"
+                            );
+                            assert!(
+                                (bgr.advance_px - rgb.advance_px).abs() < 1e-4,
+                                "advance changed for {path}[{index}] {ch:?} @{em}px ppp={ppp}"
+                            );
+                            if let (
+                                Some(GlyphPixels::SubpixelRgb(rgb_px)),
+                                Some(GlyphPixels::SubpixelRgb(bgr_px)),
+                            ) = (rgb.pixels, bgr.pixels)
+                            {
+                                assert_eq!(rgb_px.len(), bgr_px.len());
+                                if rgb_px.iter().zip(bgr_px.iter()).any(|(&[rr, _, rb], &[br, _, bb])| {
+                                    (i16::from(rr) - i16::from(rb))
+                                        * (i16::from(br) - i16::from(bb))
+                                        < 0
+                                }) {
+                                    saw_bgr_channel_swap = true;
+                                }
+                            } else {
+                                panic!("expected SubpixelRgb pixels");
+                            }
+                        }
+                    }
+                }
+            }
+            assert!(tested_fonts > 0, "expected at least one Windows system font");
+            assert!(
+                saw_bgr_channel_swap,
+                "BGR rasterization must still swap subpixel channels relative to RGB"
+            );
+
+            // 2. HiDPI neutral (150%) and grayscale (subpixel = false) parity between RGB and BGR.
+            if let Some(msyh) = load_font_file(r"C:\Windows\Fonts\msyh.ttc", 0) {
+                let face = DWriteFace::from_font_data(&msyh).expect("msyh DWriteFace");
+                let gid = face.glyph_index_for_char('部').expect("glyph index for 部");
+                for (ppp, subpixel) in [(1.5_f32, true), (1.0_f32, false)] {
+                    let rgb = face
+                        .rasterize_glyph_with_geometry(
+                            sys,
+                            gid,
+                            12.0,
+                            ppp,
+                            subpixel,
+                            DWRITE_PIXEL_GEOMETRY_RGB,
+                        )
+                        .expect("rgb raster");
+                    let bgr = face
+                        .rasterize_glyph_with_geometry(
+                            sys,
+                            gid,
+                            12.0,
+                            ppp,
+                            subpixel,
+                            DWRITE_PIXEL_GEOMETRY_BGR,
+                        )
+                        .expect("bgr raster");
+                    assert_eq!(
+                        (bgr.left, bgr.width, bgr.top, bgr.height),
+                        (rgb.left, rgb.width, rgb.top, rgb.height)
+                    );
+                    assert!((bgr.advance_px - rgb.advance_px).abs() < 1e-4);
+                }
+            }
+
+            // 3. Real overhanging glyphs (lsb_px < -0.25 with negative left bearing) must keep
+            //    their negative overhang in both RGB and BGR modes.
+            if !saw_overhang {
+                for path in [
+                    r"C:\Windows\Fonts\segoeuii.ttf",
+                    r"C:\Windows\Fonts\ariali.ttf",
+                    r"C:\Windows\Fonts\georgiai.ttf",
+                ] {
+                    let Some(fd) = load_font_file(path, 0) else {
+                        continue;
+                    };
+                    let face = DWriteFace::from_font_data(&fd).expect("italic DWriteFace");
+                    let (_, measure) = face.select_modes(sys, 16.0, 1.0);
+                    for ch in ['f', 'j', 'g', 'p', 'y', 'J', 'A'] {
+                        let Some(gid) = face.glyph_index_for_char(ch) else {
+                            continue;
+                        };
+                        if gid == 0 {
+                            continue;
+                        }
+                        let Some((_, lsb_px)) = face.glyph_metrics_px(gid, 16.0, 1.0, measure)
+                        else {
+                            continue;
+                        };
+                        if lsb_px < -0.25 {
+                            let rgb = face
+                                .rasterize_glyph_with_geometry(
+                                    sys,
+                                    gid,
+                                    16.0,
+                                    1.0,
+                                    true,
+                                    DWRITE_PIXEL_GEOMETRY_RGB,
+                                )
+                                .expect("rgb overhang");
+                            if rgb.left < 0 {
+                                let bgr = face
+                                    .rasterize_glyph_with_geometry(
+                                        sys,
+                                        gid,
+                                        16.0,
+                                        1.0,
+                                        true,
+                                        DWRITE_PIXEL_GEOMETRY_BGR,
+                                    )
+                                    .expect("bgr overhang");
+                                assert_eq!(
+                                    (bgr.left, bgr.width, bgr.top, bgr.height),
+                                    (rgb.left, rgb.width, rgb.top, rgb.height)
+                                );
+                                saw_overhang = true;
+                                break;
+                            }
+                        }
+                    }
+                    if saw_overhang {
+                        break;
+                    }
+                }
+            }
+            assert!(saw_overhang, "expected at least one true overhanging glyph");
         }
     }
 }

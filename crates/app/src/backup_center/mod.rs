@@ -296,6 +296,8 @@ pub(crate) struct BackupCenterState {
     selected_legacy_map: HashMap<String, (PathBuf, timeline::Version)>,
     preview: Option<PreviewGridData>,
     usage: VaultUsageView,
+    /// 已收藏快照的实际去重物理占用字节数（用于随配额调整实时重算 `pinned_exceeds_quota`）。
+    pinned_stored_bytes: Option<u64>,
     status_message: Option<(String, bool)>,
     needs_refresh: bool,
     /// 仅限定于当前已解锁快照 `(doc_id, snap_id, password)` 的临时解密凭证（切换快照/文档或关窗即清）。
@@ -347,6 +349,7 @@ impl Default for BackupCenterState {
             selected_legacy_map: HashMap::new(),
             preview: None,
             usage: VaultUsageView::default(),
+            pinned_stored_bytes: None,
             status_message: None,
             needs_refresh: false,
             unlocked_password: None,
@@ -372,6 +375,34 @@ impl BackupCenterState {
         self.recovered_drafts.remove(&uid);
         self.edit_revisions.remove(&uid);
         self.badges.remove(&uid);
+        self.last_captured_fp.remove(&uid);
+        self.last_timed_attempt_at.remove(&uid);
+        self.pending_pre_slim.remove(&uid);
+        self.pre_slim_outcomes.remove(&uid);
+    }
+
+    fn prune_expired_post_save_cooldowns(&mut self, prefs: &UiPrefs) {
+        const MAX_POST_SAVE_COOLDOWN_ENTRIES: usize = 256;
+        if self.last_post_save_at.is_empty() {
+            return;
+        }
+        let cooldown = self.autosave_post_save_cooldown(prefs);
+        if cooldown.is_zero() {
+            self.last_post_save_at.clear();
+            return;
+        }
+        self.last_post_save_at
+            .retain(|_, ts| ts.elapsed() < cooldown);
+        if self.last_post_save_at.len() > MAX_POST_SAVE_COOLDOWN_ENTRIES {
+            let mut entries: Vec<(String, Instant)> = self
+                .last_post_save_at
+                .iter()
+                .map(|(k, v)| (k.clone(), *v))
+                .collect();
+            entries.sort_by(|a, b| b.1.cmp(&a.1));
+            entries.truncate(MAX_POST_SAVE_COOLDOWN_ENTRIES);
+            self.last_post_save_at = entries.into_iter().collect();
+        }
     }
 
     pub(crate) fn note_edit_revision(&mut self, doc_uid: u64, doc_gen: u64) {
@@ -847,6 +878,7 @@ impl BackupCenterState {
             }
             return;
         }
+        self.prune_expired_post_save_cooldowns(prefs);
         let doc_id = saved_doc_id_for_path(&new_path);
         self.track_badge(doc_uid, &doc_id, Some(&new_path));
         let title = new_path
@@ -1030,7 +1062,7 @@ impl BackupCenterState {
         dest: PathBuf,
     ) -> bool {
         let legacy = if is_legacy_clv {
-            self.find_legacy_version(&doc_id, &snap_id).map(|(_, v)| v)
+            self.find_legacy_version(&doc_id, &snap_id)
         } else {
             None
         };
@@ -1080,6 +1112,7 @@ impl BackupCenterState {
         if !prefs.backup_enabled || !has_open_workbook {
             return;
         }
+        self.prune_expired_post_save_cooldowns(prefs);
         if storage_root().is_none() {
             return;
         }
@@ -1285,6 +1318,7 @@ impl BackupCenterState {
                 w.bind_wake(c);
             }
         }
+        self.prune_expired_post_save_cooldowns(prefs);
         let mut effects = Vec::new();
         let results = match self.worker.as_ref() {
             Some(w) => w.drain_results(),
@@ -1327,7 +1361,9 @@ impl BackupCenterState {
                     });
                     match outcome {
                         Ok(out) => {
-                            self.last_captured_fp.insert(doc_uid, fingerprint);
+                            if self.badges.contains_key(&doc_uid) {
+                                self.last_captured_fp.insert(doc_uid, fingerprint);
+                            }
                             self.last_backup_error = None;
                             let hhmm = format_unix_ms_hhmm(out.meta().created_unix_ms);
                             self.record_badge(doc_uid, &out.meta().doc_id, &hhmm);
@@ -1385,7 +1421,9 @@ impl BackupCenterState {
                     outcome,
                 } => match outcome {
                     Ok(Some(out)) => {
-                        if let Some(fp) = saved_fingerprint {
+                        if let Some(fp) = saved_fingerprint
+                            && self.badges.contains_key(&doc_uid)
+                        {
                             self.last_captured_fp.insert(doc_uid, (fp, None));
                         }
                         self.last_backup_error = None;
@@ -1416,6 +1454,7 @@ impl BackupCenterState {
                     selected_snaps,
                     selected_legacy,
                     usage,
+                    pinned_stored_bytes,
                     error,
                 } => {
                     if self.catalog_generation != generation || current_doc_id != active_doc_id {
@@ -1437,6 +1476,7 @@ impl BackupCenterState {
                             .collect();
                     }
                     self.usage = usage;
+                    self.pinned_stored_bytes = pinned_stored_bytes;
                     if let Some(err) = error {
                         self.set_feedback(err, true);
                     }
@@ -1677,6 +1717,7 @@ impl BackupCenterState {
                             .map(|p| p.display().to_string())
                             .unwrap_or_default();
                         let policy = retention_policy_from_prefs(prefs);
+                        self.pinned_stored_bytes = stats.pinned_stored_bytes;
                         self.usage =
                             map_usage_view(&stats, policy.max_total_bytes, backup_dir_display);
                         let msg = if corrupted == 0 {
@@ -1773,15 +1814,21 @@ impl BackupCenterState {
         active: &ActiveDocContext<'_>,
         active_doc_id: Option<String>,
     ) -> BackupCenterView {
+        let show_crash_details = self.ui_state.active_tab == BackupCenterTab::CrashRecovery;
         let crash_drafts: Vec<CrashDraftItem> = active
             .crash_orphans
             .iter()
             .map(|e| {
-                let p = e.snapshot_path();
-                let size_bytes = std::fs::metadata(&p).map(|m| m.len()).unwrap_or(0);
-                let is_encrypted = p.is_file()
-                    && sheetcore::crypto::needs_password(&p)
-                    && !crate::recovery::draft_has_local_key(&p);
+                let stats = if show_crash_details {
+                    crate::recovery::probe_and_cache_draft_stats(e)
+                } else {
+                    crate::recovery::cached_draft_stats(e).unwrap_or(
+                        crate::recovery::CachedDraftStats {
+                            size_bytes: 0,
+                            is_encrypted: false,
+                        },
+                    )
+                };
                 CrashDraftItem {
                     token: e.token.clone(),
                     backup_draft_id: e.backup_draft_id,
@@ -1790,8 +1837,8 @@ impl BackupCenterState {
                     original_path: e.original_path.clone(),
                     saved_time_label: format_unix_secs_local(e.saved_unix_secs),
                     saved_unix_secs: e.saved_unix_secs,
-                    size_bytes,
-                    is_encrypted,
+                    size_bytes: stats.size_bytes,
+                    is_encrypted: stats.is_encrypted,
                 }
             })
             .collect();
@@ -1803,6 +1850,13 @@ impl BackupCenterState {
                 .unwrap_or_default();
         }
         usage.quota_bytes = u64::from(active.prefs.backup_max_mb.clamp(128, 10_240)) * 1024 * 1024;
+        usage.pinned_exceeds_quota = if usage.quota_bytes == 0 || usage.pinned_count == 0 {
+            false
+        } else if let Some(pinned_bytes) = self.pinned_stored_bytes {
+            pinned_bytes > usage.quota_bytes
+        } else {
+            usage.pinned_exceeds_quota && usage.total_stored_bytes > usage.quota_bytes
+        };
 
         let active_doc_path_ext = active
             .path
@@ -2067,6 +2121,7 @@ impl BackupCenterState {
                     }
                 }
                 BackupCenterAction::Refresh => {
+                    crate::recovery::invalidate_draft_stats_in_current_dir();
                     effects.push(BackupHostEffect::RefreshCrashDrafts);
                     self.ui_state.confirm_clear_all_crash.clear();
                     self.trigger_refresh(
@@ -2850,3 +2905,442 @@ mod stagger_tests {
 #[cfg(test)]
 #[path = "m5p2c_m_backup.rs"]
 mod m5p2c_m;
+
+#[cfg(test)]
+mod m5p3b_tests {
+    use super::*;
+    use crate::SheetApp;
+    use crate::doc_session::TabSlot;
+    use crate::test_env::TestEnv;
+    use sheetcore::backup::vault::{CaptureFileRequest, Vault};
+    use sheetcore::{Cell, Value};
+    use std::io::Write as _;
+
+    fn incompressible_bytes(len: usize, seed: u64) -> Vec<u8> {
+        let mut out = vec![0u8; len];
+        let mut state = seed;
+        for b in &mut out {
+            state = state
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            *b = (state >> 33) as u8;
+        }
+        out
+    }
+
+    fn recv_worker_result(worker: &BackupWorker) -> BackupWorkerResult {
+        let deadline = Instant::now() + Duration::from_secs(20);
+        loop {
+            let mut results = worker.drain_results();
+            if !results.is_empty() {
+                return results.remove(0);
+            }
+            assert!(
+                Instant::now() < deadline,
+                "backup worker result timed out"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    fn wait_for_open(app: &mut SheetApp) {
+        let deadline = Instant::now() + Duration::from_secs(15);
+        while (app.tasks.open_rx.is_some()
+            || app.workspace.tabs.iter().any(|t| {
+                matches!(t, TabSlot::Parked(doc) if doc.core.tasks.open_rx.is_some())
+            }))
+            && Instant::now() < deadline
+        {
+            app.poll_open();
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(app.tasks.open_rx.is_none(), "open did not finish");
+    }
+
+    fn settle_app(app: &mut SheetApp, ctx: &egui::Context) {
+        let deadline = Instant::now() + Duration::from_secs(20);
+        loop {
+            app.poll_save();
+            app.tick_backup_center(ctx);
+            if !app.has_pending_save() && !app.app.backup_center.is_busy() {
+                break;
+            }
+            assert!(Instant::now() < deadline, "app save/backup did not settle");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(
+            app.app.backup_center.last_backup_error.is_none(),
+            "unexpected backup error: {:?}",
+            app.app.backup_center.last_backup_error
+        );
+    }
+
+    // ========================================================================
+    // #836 — Pinned-over-quota warning tracks actual deduplicated pinned bytes
+    //        across quota changes, verify/rebuild, and unpinning
+    // ========================================================================
+
+    #[test]
+    fn m5p3b_836_pinned_over_quota_updates_on_quota_change_and_verify_rebuild() {
+        let env = TestEnv::new("m5p3b-836-pin-quota");
+        let root = storage_root().expect("isolated backup root");
+        let vault = Vault::open(root.clone()).unwrap();
+
+        let low_quota = 64 * 1024u64;
+        let high_quota = 512 * 1024u64;
+
+        let capture_pinned = |name: &str, seed: u64| {
+            let p = env.path(name);
+            std::fs::write(&p, incompressible_bytes(48 * 1024, seed)).unwrap();
+            let meta = vault
+                .capture_file(CaptureFileRequest {
+                    source_path: p.clone(),
+                    doc_key: DocKey::Path(saved_doc_path(&p)),
+                    title: name.into(),
+                    original_path: Some(p),
+                    ext: Some("xls".into()),
+                    trigger: BackupTrigger::Manual,
+                    note: String::new(),
+                    is_unsigned_draft: false,
+                    load_incomplete: false,
+                    sheet_names: Vec::new(),
+                })
+                .unwrap()
+                .meta()
+                .clone();
+            vault.set_pinned(&meta.doc_id, &meta.snap_id, true).unwrap()
+        };
+
+        let m1 = capture_pinned("pinned-1.xls", 0x1111_2222_3333_4444);
+        let m2 = capture_pinned("pinned-2.xls", 0x9999_AAAA_BBBB_CCCC);
+
+        // 1. Enforce retention under low quota (64 KiB < ~96 KiB pinned): over quota.
+        let low_policy = RetentionPolicy {
+            max_versions_per_doc: 50,
+            max_age_days: 30,
+            max_total_bytes: low_quota,
+        };
+        let high_policy = RetentionPolicy {
+            max_versions_per_doc: 50,
+            max_age_days: 30,
+            max_total_bytes: high_quota,
+        };
+        let rep = vault.enforce_retention(&low_policy).unwrap();
+        assert!(rep.pinned_exceeds_quota);
+        assert!(
+            rep.remaining_stored_bytes > low_quota && rep.remaining_stored_bytes < high_quota,
+            "stored={} must lie between low={low_quota} and high={high_quota}",
+            rep.remaining_stored_bytes
+        );
+
+        let worker = BackupWorker::spawn(root, None);
+        let refresh_usage = |generation: u64, policy: RetentionPolicy| -> VaultUsageView {
+            assert!(worker.send(BackupWorkerCmd::RefreshCatalog {
+                generation,
+                active_doc_id: None,
+                active_path: None,
+                selected_doc_id: None,
+                policy,
+            }));
+            match recv_worker_result(&worker) {
+                BackupWorkerResult::CatalogLoaded { usage, .. } => usage,
+                _ => panic!("expected CatalogLoaded"),
+            }
+        };
+
+        // 2. Raising quota above pinned stored bytes must clear `pinned_exceeds_quota`.
+        let usage_high = refresh_usage(1, high_policy);
+        assert_eq!(usage_high.pinned_count, 2);
+        assert!(
+            !usage_high.pinned_exceeds_quota,
+            "raising quota to {high_quota} (> {} stored) must clear pinned_exceeds_quota",
+            usage_high.total_stored_bytes
+        );
+
+        // 3. Running verify & rebuild under low quota must NOT invert `pinned_exceeds_quota` to false.
+        assert!(worker.send(BackupWorkerCmd::VerifyAndRebuildCatalog));
+        match recv_worker_result(&worker) {
+            BackupWorkerResult::VerifyRebuildDone { result } => {
+                assert!(result.is_ok(), "verify/rebuild failed: {result:?}");
+            }
+            _ => panic!("expected VerifyRebuildDone"),
+        }
+        let usage_low_after_verify = refresh_usage(2, low_policy.clone());
+        assert_eq!(usage_low_after_verify.pinned_count, 2);
+        assert!(
+            usage_low_after_verify.pinned_exceeds_quota,
+            "after verify/rebuild under low quota {low_quota} (< {} pinned stored), pinned_exceeds_quota must remain true",
+            usage_low_after_verify.total_stored_bytes
+        );
+
+        // 4. Unpinning one snapshot brings pinned bytes (~48 KiB) below low quota (64 KiB)
+        //    even though total stored bytes (~96 KiB) still exceed 64 KiB.
+        let _ = vault.set_pinned(&m2.doc_id, &m2.snap_id, false).unwrap();
+        let _ = &m1;
+        let usage_mixed = refresh_usage(3, low_policy);
+        assert_eq!(usage_mixed.pinned_count, 1);
+        assert!(
+            !usage_mixed.pinned_exceeds_quota,
+            "unpinning down to ~48 KiB pinned (<= {low_quota}) must clear pinned_exceeds_quota even with ~96 KiB total"
+        );
+    }
+
+    // ========================================================================
+    // #1638 — Backup settings tab and repeated views must not stat/open
+    //         recovery draft files on disk every frame
+    // ========================================================================
+
+    #[test]
+    fn m5p3b_1638_backup_settings_and_cached_views_avoid_per_frame_recovery_disk_io() {
+        let _env = TestEnv::new("m5p3b-1638-settings-io");
+        let prefs = UiPrefs::default();
+
+        // Draft 1: password-encrypted recovery draft.
+        let mut enc_wb = Workbook::new_blank();
+        enc_wb.encryption = Some(sheetcore::crypto::EncryptionSettings {
+            password: "secret-1638".into(),
+            spin: 1000,
+        });
+        enc_wb.sheets[0].set(
+            0,
+            0,
+            Cell {
+                value: Value::Number(1638.0),
+                formula: None,
+            },
+        );
+        let mut enc_entry = crate::recovery::build_entry(1638, "enc-draft.xlsx", None, false);
+        enc_entry.pid = 0;
+        enc_entry.token = crate::recovery::make_token(0, 1638);
+        crate::recovery::write_recovery_snapshot(&enc_entry, &enc_wb).unwrap();
+
+        // Draft 2: plain recovery draft.
+        let mut plain_wb = Workbook::new_blank();
+        plain_wb.sheets[0].set(
+            0,
+            0,
+            Cell {
+                value: Value::Number(42.0),
+                formula: None,
+            },
+        );
+        let mut plain_entry = crate::recovery::build_entry(1639, "plain-draft.xlsx", None, false);
+        plain_entry.pid = 0;
+        plain_entry.token = crate::recovery::make_token(0, 1639);
+        crate::recovery::write_recovery_snapshot(&plain_entry, &plain_wb).unwrap();
+
+        // 1. Background scan populates orphan list (and should cache size & encryption state).
+        let orphans = crate::recovery::scan_orphaned_entries();
+        assert_eq!(orphans.len(), 2);
+        let orig_enc_len = std::fs::metadata(enc_entry.snapshot_path()).unwrap().len();
+        let orig_plain_len = std::fs::metadata(plain_entry.snapshot_path()).unwrap().len();
+
+        // Mutate plain draft size on disk and hold an exclusive handle on the encrypted draft
+        // so any per-frame UI-thread `metadata()` / `needs_password()` disk probe is exposed.
+        std::fs::OpenOptions::new()
+            .append(true)
+            .open(plain_entry.snapshot_path())
+            .unwrap()
+            .write_all(&[0u8; 256])
+            .unwrap();
+        #[cfg(windows)]
+        let _exclusive_enc_lock = {
+            use std::os::windows::fs::OpenOptionsExt;
+            std::fs::OpenOptions::new()
+                .read(true)
+                .share_mode(0)
+                .open(enc_entry.snapshot_path())
+                .unwrap()
+        };
+
+        let mut state = BackupCenterState::default();
+        state.open = true;
+        state.ui_state.active_tab = BackupCenterTab::Settings;
+
+        let active = ActiveDocContext {
+            has_active_doc: false,
+            version: RestoreVersion {
+                doc_uid: 1,
+                wb_epoch: 1,
+                doc_gen: 0,
+            },
+            title: String::new(),
+            path: None,
+            is_collab: false,
+            is_busy: false,
+            is_signed: false,
+            requires_modify_password: false,
+            is_encrypted: false,
+            lacks_local_open_password: false,
+            crash_orphans: &orphans,
+            prefs: &prefs,
+        };
+
+        let settings_view = state.build_view(&active, None);
+        assert_eq!(settings_view.crash_drafts.len(), 2);
+        let settings_plain = settings_view
+            .crash_drafts
+            .iter()
+            .find(|d| d.token == plain_entry.token)
+            .unwrap();
+        assert_ne!(
+            settings_plain.size_bytes,
+            orig_plain_len + 256,
+            "Settings tab build_view must not re-stat recovery draft files on disk every frame"
+        );
+
+        state.ui_state.active_tab = BackupCenterTab::CrashRecovery;
+        let crash_view = state.build_view(&active, None);
+        let crash_enc = crash_view
+            .crash_drafts
+            .iter()
+            .find(|d| d.token == enc_entry.token)
+            .unwrap();
+        assert!(
+            crash_enc.is_encrypted,
+            "CrashRecovery build_view must reuse scan-cached encryption state instead of re-opening file on UI thread"
+        );
+        assert_eq!(crash_enc.size_bytes, orig_enc_len);
+        let crash_plain = crash_view
+            .crash_drafts
+            .iter()
+            .find(|d| d.token == plain_entry.token)
+            .unwrap();
+        assert_eq!(crash_plain.size_bytes, orig_plain_len);
+
+        // 2. Unscanned entry on Settings tab must never trigger synchronous disk stat.
+        let mut unscanned = crate::recovery::build_entry(1640, "unscanned.xlsx", None, false);
+        unscanned.pid = 0;
+        unscanned.token = crate::recovery::make_token(0, 1640);
+        crate::recovery::write_recovery_snapshot(&unscanned, &plain_wb).unwrap();
+        let unscanned_slice = [unscanned];
+        let active_unscanned = ActiveDocContext {
+            crash_orphans: &unscanned_slice,
+            ..active
+        };
+        state.ui_state.active_tab = BackupCenterTab::Settings;
+        let view_unscanned = state.build_view(&active_unscanned, None);
+        assert_eq!(view_unscanned.crash_drafts.len(), 1);
+        assert_eq!(
+            view_unscanned.crash_drafts[0].size_bytes, 0,
+            "Settings tab must not stat an uncached recovery draft synchronously on the UI thread"
+        );
+    }
+
+    // ========================================================================
+    // #1639 — Backup center evicts per-doc UID state on close (without late
+    //         worker resurrection) and prunes expired post-save cooldown keys
+    // ========================================================================
+
+    #[test]
+    fn m5p3b_1639_backup_center_evicts_closed_doc_uids_and_expired_post_save_cooldowns() {
+        let env = TestEnv::new("m5p3b-1639-bc-retain");
+        env.sc("SC_AUTO_SHARE", "0");
+        let ctx = egui::Context::default();
+        let mut app = SheetApp::new_with_context(&ctx, None);
+        app.app.prefs.autorecover = false;
+        app.app.prefs.backup_enabled = true;
+        app.app.prefs.backup_on_save = true;
+        app.app.prefs.backup_interval_secs = 300;
+        app.app.autosave = false;
+        app.doc.collab.auto_share = false;
+
+        let mut saved_doc_ids = Vec::new();
+        for i in 1..=4u32 {
+            let path = env.path(&format!("retain-{i}.xlsx"));
+            let mut wb = Workbook::new_blank();
+            wb.sheets[0].set(
+                0,
+                0,
+                Cell {
+                    value: Value::Number(f64::from(i)),
+                    formula: None,
+                },
+            );
+            sheetcore::xlsx::save_atomic(&path, &wb).unwrap();
+
+            app.open_path(path.clone());
+            wait_for_open(&mut app);
+            settle_app(&mut app, &ctx);
+            assert!(app.workspace.has_open_workbook);
+            let uid = app.doc_uid;
+
+            // Edit, run timed backup (populates `last_timed_attempt_at` & `last_captured_fp`),
+            // then save (populates `last_post_save_at`).
+            app.begin_edit(Some(format!("{}", 100 + i)));
+            assert!(app.commit_edit(None));
+            app.app
+                .backup_center
+                .rewind_timed_tick_for_test(Duration::from_secs(450));
+            settle_app(&mut app, &ctx);
+            assert!(
+                app.app
+                    .backup_center
+                    .last_timed_attempt_at
+                    .contains_key(&uid),
+                "timed backup should record attempt timestamp while doc is open"
+            );
+
+            app.save(false);
+            settle_app(&mut app, &ctx);
+            saved_doc_ids.push(saved_doc_id_for_path(&path));
+
+            let idx = app.workspace.active_tab;
+            app.request_close_tab(idx);
+            settle_app(&mut app, &ctx);
+            assert!(!app.workspace.has_open_workbook);
+        }
+
+        // 1. All closed document UIDs must be evicted from per-doc scheduling maps.
+        assert!(
+            app.app.backup_center.last_captured_fp.is_empty(),
+            "closed doc UIDs must be evicted from last_captured_fp, retained={}",
+            app.app.backup_center.last_captured_fp.len()
+        );
+        assert!(
+            app.app.backup_center.last_timed_attempt_at.is_empty(),
+            "closed doc UIDs must be evicted from last_timed_attempt_at, retained={}",
+            app.app.backup_center.last_timed_attempt_at.len()
+        );
+        assert!(app.app.backup_center.recovered_drafts.is_empty());
+        assert!(app.app.backup_center.edit_revisions.is_empty());
+        assert!(app.app.backup_center.badges.is_empty());
+
+        // 2. Late completion of an in-flight capture after closing its tab must not resurrect UID.
+        let p1 = env.path("retain-1.xlsx");
+        app.open_path(p1);
+        wait_for_open(&mut app);
+        let late_uid = app.doc_uid;
+        app.app
+            .backup_center
+            .set_worker_paused_for_test(Some(&ctx), true);
+        app.trigger_manual_backup_now(String::new());
+        assert!(app.app.backup_center.is_busy());
+        app.force_close_tab(app.workspace.active_tab);
+        assert!(!app.workspace.has_open_workbook);
+        app.app
+            .backup_center
+            .set_worker_paused_for_test(Some(&ctx), false);
+        settle_app(&mut app, &ctx);
+        assert!(
+            !app.app
+                .backup_center
+                .last_captured_fp
+                .contains_key(&late_uid),
+            "late worker completion for an already-closed doc must not resurrect its UID in last_captured_fp"
+        );
+
+        // 3. Expired `last_post_save_at` path cooldown entries must be pruned automatically.
+        for doc_id in &saved_doc_ids {
+            app.app
+                .backup_center
+                .rewind_post_save_cooldown_for_test(doc_id, Duration::from_secs(360));
+        }
+        app.tick_backup_center(&ctx);
+        assert!(
+            app.app.backup_center.last_post_save_at.is_empty(),
+            "expired post-save cooldown keys must be pruned, retained={}",
+            app.app.backup_center.last_post_save_at.len()
+        );
+    }
+}

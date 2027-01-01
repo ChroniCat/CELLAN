@@ -525,21 +525,26 @@ impl MergeCache {
             n_bands += 1;
         }
         if let (Some(&f), Some(&l)) = (body_rows.first(), body_rows.last()) {
-            if n_bands == 1 && f <= bands[0].1.saturating_add(1) {
-                bands[0].1 = bands[0].1.max(l);
-            } else {
-                bands[n_bands] = (f, l);
-                n_bands += 1;
+            bands[n_bands] = (f, l);
+            n_bands += 1;
+        }
+        if n_bands == 2 {
+            if bands[1].0 < bands[0].0 {
+                bands.swap(0, 1);
+            }
+            if bands[1].0 <= bands[0].1.saturating_add(1) {
+                bands[0].1 = bands[0].1.max(bands[1].1);
+                n_bands = 1;
             }
         }
-        let mut last_idx = usize::MAX;
+        let mut visited_end = 0usize;
         for &(r_min, r_max) in &bands[..n_bands] {
-            let start = self.prefix_max_bottom.partition_point(|&end| end < r_min);
+            let start = self
+                .prefix_max_bottom
+                .partition_point(|&end| end < r_min)
+                .max(visited_end);
             let end = self.sorted_by_top.partition_point(|m| m.0 <= r_max);
             for idx in start..end {
-                if last_idx != usize::MAX && idx <= last_idx {
-                    continue;
-                }
                 let m @ (r1, c1, r2, c2) = self.sorted_by_top[idx];
                 if (intersects(body_rows, r1, r2) || intersects(frozen_rows, r1, r2))
                     && (intersects(body_cols, c1, c2) || intersects(frozen_cols, c1, c2))
@@ -547,9 +552,7 @@ impl MergeCache {
                     out.push(m);
                 }
             }
-            if end > 0 {
-                last_idx = last_idx.max(end - 1);
-            }
+            visited_end = visited_end.max(end);
         }
     }
 }
@@ -7863,11 +7866,29 @@ mod tests {
         let _env = crate::test_env::TestEnv::new("split-pane-cache-isolation");
         let ctx = egui::Context::default();
         let mut app = crate::SheetApp::new_with_context(&ctx, None);
+        app.workspace.show_start = false;
         app.workspace.has_open_workbook = true;
         {
             let sh = app.wb.sheet_mut(0);
             for r in 0..40u32 {
-                sh.set(r, 0, sheetcore::Cell { value: sheetcore::Value::Number(f64::from(r)), formula: None });
+                sh.set(
+                    r,
+                    0,
+                    sheetcore::Cell {
+                        value: sheetcore::Value::Number(f64::from(r)),
+                        formula: None,
+                    },
+                );
+                for c in 1..16u32 {
+                    sh.set(
+                        r,
+                        c,
+                        sheetcore::Cell {
+                            value: sheetcore::Value::Text(format!("r{r}c{c}").into()),
+                            formula: None,
+                        },
+                    );
+                }
             }
             sh.cf.dxfs.push(cf::Dxf {
                 fill: Some([255, 220, 220]),
@@ -7890,43 +7911,237 @@ mod tests {
             });
         }
         app.doc.view.split_panes = Some((10, 4));
-        let run_split_frame = |app: &mut crate::SheetApp| {
+        let run_split_frame = |app: &mut crate::SheetApp, events: Vec<egui::Event>| {
             let input = egui::RawInput {
                 screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(900.0, 640.0))),
+                events,
                 ..Default::default()
             };
             ctx.run(input, |ctx| {
                 egui::CentralPanel::default()
                     .frame(egui::Frame::NONE)
-                    .show(ctx, |ui| app.draw_split_grid(ui, ctx, (10, 4)));
+                    .show(ctx, |ui| app.draw_grid(ui, ctx));
             })
         };
-        // 第 1 帧填充全部 4 个拆分象限各自的 viewport 与 cf_cache 槽位
-        let _ = run_split_frame(&mut app);
-        assert!(app.caches.cf_inputs.grid.viewport.key.is_some());
+        fn collect_unique_cell_texts(shapes: &[egui::epaint::ClippedShape]) -> std::collections::HashSet<String> {
+            fn walk(s: &egui::Shape, out: &mut std::collections::HashSet<String>) {
+                match s {
+                    egui::Shape::Text(t) => {
+                        let txt = t.galley.text();
+                        if txt.starts_with('r') && txt.contains('c') {
+                            out.insert(txt.to_owned());
+                        }
+                    }
+                    egui::Shape::Vec(v) => {
+                        for child in v {
+                            walk(child, out);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            let mut out = std::collections::HashSet::new();
+            for cs in shapes {
+                walk(&cs.shape, &mut out);
+            }
+            out
+        }
+
+        // 第 1 帧通过真实 `draw_grid` 入口（自动 `.take()` / 恢复 `split_panes`）渲染全部 4 个拆分象限
+        let out1 = run_split_frame(&mut app, Vec::new());
+        assert_eq!(
+            app.doc.view.split_panes,
+            Some((10, 4)),
+            "draw_grid must restore split_panes after dispatching draw_split_grid"
+        );
+        let active_key_f1 = app
+            .caches
+            .cf_inputs
+            .grid
+            .viewport
+            .key
+            .clone()
+            .expect("active bottom-right quadrant must populate Tier-2 viewport key");
+        assert!(
+            !active_key_f1.is_split && active_key_f1.fx == 0 && active_key_f1.fy == 0,
+            "inner active quadrant must NOT be double-split: is_split={}, fx={}, fy={}",
+            active_key_f1.is_split,
+            active_key_f1.fx,
+            active_key_f1.fy
+        );
         assert!(app.caches.cf_cache.is_some());
         for s in 0..3 {
+            let key = app.caches.cf_inputs.grid.split_viewports[s]
+                .as_ref()
+                .and_then(|v| v.key.as_ref())
+                .unwrap_or_else(|| panic!("split quadrant {s} must retain its own Tier-2 viewport key"));
             assert!(
-                app.caches.cf_inputs.grid.split_viewports[s]
-                    .as_ref()
-                    .and_then(|v| v.key.as_ref())
-                    .is_some(),
-                "split quadrant {s} must retain its own Tier-2 viewport key"
+                !key.is_split && key.fx == 0 && key.fy == 0,
+                "split quadrant {s} must NOT be double-split: is_split={}, fx={}, fy={}",
+                key.is_split,
+                key.fx,
+                key.fy
             );
             assert!(
                 app.caches.cf_inputs.split_cf_caches[s].is_some(),
                 "split quadrant {s} must retain its own cf_cache slot"
             );
         }
+
+        // 校验 4 个象限的滚动锚点（按 (10, 4) 切分）与无二次拆分截断的完整覆盖
+        let split_key = (app.doc_uid, app.wb.sheet(0).identity);
+        let (cols, rows) = app.view_axes();
+        let (active_pane, offsets_f1) = app
+            .workspace
+            .split_grids
+            .get(&split_key)
+            .expect("split grid state must be recorded")
+            .active_and_offsets();
+        assert_eq!(active_pane, 3, "initial active split quadrant must be bottom-right (3)");
+        assert_eq!(offsets_f1[0], Vec2::ZERO, "top-left quadrant anchor must start at (0, 0)");
+        assert!(
+            (offsets_f1[1].x - cols.pos(4)).abs() < 1.0 && offsets_f1[1].y.abs() < 1.0,
+            "top-right quadrant anchor must start at col 4: {:?}",
+            offsets_f1[1]
+        );
+        assert!(
+            offsets_f1[2].x.abs() < 1.0 && (offsets_f1[2].y - rows.pos(10)).abs() < 1.0,
+            "bottom-left quadrant anchor must start at row 10: {:?}",
+            offsets_f1[2]
+        );
+        assert!(
+            (offsets_f1[3].x - cols.pos(4)).abs() < 1.0
+                && (offsets_f1[3].y - rows.pos(10)).abs() < 1.0,
+            "bottom-right quadrant anchor must start at (10, 4): {:?}",
+            offsets_f1[3]
+        );
+
+        let unique_texts = collect_unique_cell_texts(&out1.shapes);
+        for expected in ["r1c1", "r1c5", "r12c1", "r12c5"] {
+            assert!(
+                unique_texts.contains(expected),
+                "all 4 quadrants must render distinct cells without double-split truncation (missing {expected}; count={})",
+                unique_texts.len()
+            );
+        }
+        assert!(
+            unique_texts.len() >= 250,
+            "real draw_grid split rendering must paint full 4-quadrant coverage, got only {} unique cell texts",
+            unique_texts.len()
+        );
+
         let vp_keys_frame1: Vec<_> = (0..3)
             .map(|s| app.caches.cf_inputs.grid.split_viewports[s].as_ref().unwrap().key.clone())
             .collect();
         // 第 2 帧静止重绘：每个象限都应命中各自的 Tier-2 viewport 与 cf_cache，不得互相覆盖
-        let _ = run_split_frame(&mut app);
+        let _ = run_split_frame(&mut app, Vec::new());
         let vp_keys_frame2: Vec<_> = (0..3)
             .map(|s| app.caches.cf_inputs.grid.split_viewports[s].as_ref().unwrap().key.clone())
             .collect();
         assert!(vp_keys_frame1 == vp_keys_frame2, "split pane Tier-2 viewport keys must stay stable across idle frames");
+        assert!(
+            app.caches.cf_inputs.grid.viewport.key.as_ref() == Some(&active_key_f1),
+            "active quadrant Tier-2 viewport key must stay stable across idle frames"
+        );
+
+        // 验证两个象限独立滚动与跨象限命中测试（左上象限 0 vs 右下象限 3）
+        let q0_rect = app
+            .interaction
+            .split_grid_hits
+            .iter()
+            .min_by(|a, b| {
+                (a.rect.min.x + a.rect.min.y)
+                    .partial_cmp(&(b.rect.min.x + b.rect.min.y))
+                    .unwrap_or(std::cmp::Ordering::Equal)
+            })
+            .expect("top-left quadrant hit snapshot must be recorded")
+            .content_rect;
+        let q3_rect = app
+            .interaction
+            .last_grid_hit
+            .as_ref()
+            .expect("bottom-right active quadrant hit snapshot must be recorded")
+            .content_rect;
+        let q0_pt = Pos2::new(q0_rect.left() + 80.0, q0_rect.top() + 30.0);
+        let q3_pt = Pos2::new(q3_rect.left() + 80.0, q3_rect.top() + 30.0);
+
+        // 1) 在左上象限悬停并滚轮向下滚动：仅左上象限垂直偏移增长，右下象限偏移保持不变
+        let (_, offsets_before_wheel) = app.workspace.split_grids[&split_key].active_and_offsets();
+        let _ = run_split_frame(&mut app, vec![egui::Event::PointerMoved(q0_pt)]);
+        let _ = run_split_frame(
+            &mut app,
+            vec![
+                egui::Event::PointerMoved(q0_pt),
+                egui::Event::MouseWheel {
+                    unit: egui::MouseWheelUnit::Point,
+                    delta: Vec2::new(0.0, -80.0),
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ],
+        );
+        let _ = run_split_frame(&mut app, vec![egui::Event::PointerMoved(q0_pt)]);
+        let (_, offsets_after_wheel) = app.workspace.split_grids[&split_key].active_and_offsets();
+        assert!(
+            offsets_after_wheel[0].y > offsets_before_wheel[0].y + 1.0,
+            "scrolling top-left pane must advance pane 0 scroll.y: before={:?}, after={:?}",
+            offsets_before_wheel[0],
+            offsets_after_wheel[0]
+        );
+        assert!(
+            (offsets_after_wheel[3].y - offsets_before_wheel[3].y).abs() < 0.01,
+            "scrolling top-left pane must not move bottom-right pane 3: before={:?}, after={:?}",
+            offsets_before_wheel[3],
+            offsets_after_wheel[3]
+        );
+
+        // 2) 跨象限坐标命中与点击切焦点
+        let q0_hit = app
+            .grid_cell_at_pos(q0_pt)
+            .expect("top-left pane hit test must resolve a cell");
+        let q3_hit = app
+            .grid_cell_at_pos(q3_pt)
+            .expect("bottom-right pane hit test must resolve a cell");
+        assert!(
+            q0_hit.1 < 4 && q0_hit.0 >= 1,
+            "scrolled top-left pane hit must land in left columns (<4) at scrolled row: {q0_hit:?}"
+        );
+        assert!(
+            q3_hit.0 >= 10 && q3_hit.1 >= 4,
+            "bottom-right pane hit must land at row >= 10, col >= 4: {q3_hit:?}"
+        );
+        let mut click_at = |app: &mut SheetApp, pos: Pos2| {
+            let _ = run_split_frame(app, vec![egui::Event::PointerMoved(pos)]);
+            let _ = run_split_frame(
+                app,
+                vec![
+                    egui::Event::PointerMoved(pos),
+                    egui::Event::PointerButton {
+                        pos,
+                        button: egui::PointerButton::Primary,
+                        pressed: true,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ],
+            );
+            let _ = run_split_frame(
+                app,
+                vec![
+                    egui::Event::PointerMoved(pos),
+                    egui::Event::PointerButton {
+                        pos,
+                        button: egui::PointerButton::Primary,
+                        pressed: false,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ],
+            );
+        };
+        click_at(&mut app, q0_pt);
+        assert_eq!(app.workspace.split_grids[&split_key].active_and_offsets().0, 0);
+        assert_eq!(app.sel, q0_hit, "clicking top-left pane must select its hit cell");
+        click_at(&mut app, q3_pt);
+        assert_eq!(app.workspace.split_grids[&split_key].active_and_offsets().0, 3);
+        assert_eq!(app.sel, q3_hit, "clicking bottom-right pane must select its hit cell");
 
         // 验证联合延迟淘汰：两个相距 >128 行的象限在超过 24,576 格时均被保留，不会互相驱逐
         let mut grid = RetainedGridCache::default();

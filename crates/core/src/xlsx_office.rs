@@ -3,6 +3,62 @@ use super::*;
 use crate::office_compat::{self as office, Source};
 use std::sync::Arc;
 
+type TestConvertHook =
+    Box<dyn Fn(&Path, &Path, Option<&LoadControl>) -> std::result::Result<(), String> + Send + Sync>;
+
+static TEST_CONVERT_HOOKS: std::sync::Mutex<Vec<(std::path::PathBuf, Arc<TestConvertHook>)>> =
+    std::sync::Mutex::new(Vec::new());
+
+/// RAII guard unregistering a path-scoped Office conversion hook installed by tests.
+pub struct TestConvertHookGuard {
+    key: std::path::PathBuf,
+    hook: Arc<TestConvertHook>,
+}
+
+impl Drop for TestConvertHookGuard {
+    fn drop(&mut self) {
+        let mut hooks = TEST_CONVERT_HOOKS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        hooks.retain(|(k, h)| !(k == &self.key && Arc::ptr_eq(h, &self.hook)));
+    }
+}
+
+pub(super) fn install_test_convert_hook(
+    path: &Path,
+    hook: impl Fn(&Path, &Path, Option<&LoadControl>) -> std::result::Result<(), String>
+        + Send
+        + Sync
+        + 'static,
+) -> TestConvertHookGuard {
+    let key = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    let hook: Arc<TestConvertHook> = Arc::new(Box::new(hook));
+    TEST_CONVERT_HOOKS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .push((key.clone(), Arc::clone(&hook)));
+    TestConvertHookGuard { key, hook }
+}
+
+pub(super) fn has_test_convert_hook(path: &Path) -> bool {
+    find_test_convert_hook(path).is_some()
+}
+
+fn find_test_convert_hook(path: &Path) -> Option<Arc<TestConvertHook>> {
+    let hooks = TEST_CONVERT_HOOKS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    if hooks.is_empty() {
+        return None;
+    }
+    let key = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    hooks
+        .iter()
+        .rev()
+        .find(|(k, _)| *k == key)
+        .map(|(_, h)| Arc::clone(h))
+}
+
 #[cfg(windows)]
 fn verify_open_report(
     wb: &Workbook,
@@ -152,18 +208,23 @@ pub(super) fn load_preflighted(
     if let Some(c) = ctrl.as_deref() {
         c.set_stage(LOAD_STAGE_OFFICE_CONVERT);
     }
-    let report = office::convert_with_report(
-        &input,
-        &normalized,
-        None,
-        pf.format,
-        if pf.has_vba { 52 } else { 51 },
-        "",
-        pf.calc_manual,
-        pf.has_vba,
-        pf.has_wps_ext,
-        ctrl.as_deref(),
-    )?;
+    let report = if let Some(hook) = find_test_convert_hook(path) {
+        hook(&input, &normalized, ctrl.as_deref()).map_err(anyhow::Error::msg)?;
+        None
+    } else {
+        Some(office::convert_with_report(
+            &input,
+            &normalized,
+            None,
+            pf.format,
+            if pf.has_vba { 52 } else { 51 },
+            "",
+            pf.calc_manual,
+            pf.has_vba,
+            pf.has_wps_ext,
+            ctrl.as_deref(),
+        )?)
+    };
     if let Some(c) = ctrl.as_deref() {
         c.set_stage(LOAD_STAGE_PARSING);
     }
@@ -188,7 +249,9 @@ pub(super) fn load_preflighted(
         diag.open_formula_cache.declared_current = false;
     }
     mark_uncalculated_import(&mut wb, pf.has_uncalced);
-    verify_open_report(&wb, &normalized, pf.has_vba, &report)?;
+    if let Some(report) = &report {
+        verify_open_report(&wb, &normalized, pf.has_vba, report)?;
+    }
     if pf.is_biff8 && pf.has_character_resources {
         let cancelled = || ctrl.as_deref().is_some_and(LoadControl::is_cancelled);
         let source = crate::xls_read::load_biff_fast_stream(path, &pf.wb_stream, pf.has_vba, Some(&cancelled))?;
@@ -270,18 +333,23 @@ pub(super) fn load(
     if let Some(c) = ctrl.as_deref() {
         c.set_stage(LOAD_STAGE_OFFICE_CONVERT);
     }
-    let report = office::convert_with_report(
-        &input,
-        &normalized,
-        None,
-        format,
-        if raw.has_vba { 52 } else { 51 },
-        "",
-        raw.calc_manual,
-        raw.has_vba,
-        wps_origin,
-        ctrl.as_deref(),
-    )?;
+    let report = if let Some(hook) = find_test_convert_hook(path) {
+        hook(&input, &normalized, ctrl.as_deref()).map_err(anyhow::Error::msg)?;
+        None
+    } else {
+        Some(office::convert_with_report(
+            &input,
+            &normalized,
+            None,
+            format,
+            if raw.has_vba { 52 } else { 51 },
+            "",
+            raw.calc_manual,
+            raw.has_vba,
+            wps_origin,
+            ctrl.as_deref(),
+        )?)
+    };
     if let Some(c) = ctrl.as_deref() {
         c.set_stage(LOAD_STAGE_PARSING);
     }
@@ -298,7 +366,9 @@ pub(super) fn load(
     (wb.calc_iterate, wb.calc_max_iterations, wb.calc_max_change) =
         (raw.calc_iterate, raw.calc_max_iterations, raw.calc_max_change);
     mark_uncalculated_import(&mut wb, false);
-    verify_open_report(&wb, &normalized, raw.has_vba, &report)?;
+    if let Some(report) = &report {
+        verify_open_report(&wb, &normalized, raw.has_vba, report)?;
+    }
     biff_text_io::attach(raw, &mut wb)?;
     anyhow::ensure!(
         binary::native::digest(path)? == digest,
@@ -824,6 +894,102 @@ fn equivalent_dv_lists(
     true
 }
 
+/// Verify layout geometry that Office providers must preserve across native roundtrips:
+/// - Outline summary direction (`outline_summary_below` / `outline_summary_right`),
+/// - Representable row/column outline levels (`row_levels` / `col_levels`),
+/// - Representable manual custom row heights and custom column widths, allowing
+///   documented XLS/XLSX unit quantization tolerances:
+///   - Row heights: `±2.0 px` (~1.5 pt) absorbs BIFF8 twip (1/20 pt), Excel 0.25 pt step,
+///     and 96-DPI integer-pixel rounding; Excel max row height is 409.5 pt (546 px).
+///   - Column widths: `±8.0 px` (~1.0 char) for BIFF8 (`.xls`, 1/256 char `COLINFO` +
+///     5 px padding / 7-vs-8 px MDW conversion) and `±4.0 px` (~0.5 char) for XLSB/OOXML;
+///     Excel max column width is 255 chars (2045 px).
+fn verify_sheet_layout(a: &Sheet, b: &Sheet, biff8: bool) -> Result<()> {
+    const ROW_HEIGHT_TOL_PX: f32 = 2.0;
+    const MAX_EXCEL_ROW_H_PX: f32 = 546.0; // 409.5 pt * 96 / 72
+    const MAX_EXCEL_COL_W_PX: f32 = 2045.0; // 255 chars * 8 + 5
+    let col_width_tol_px: f32 = if biff8 { 8.0 } else { 4.0 };
+    let max_row = if biff8 {
+        u16::MAX as u32
+    } else {
+        crate::sync::MAX_ROWS - 1
+    };
+    let max_col = if biff8 {
+        u8::MAX as u32
+    } else {
+        crate::sync::MAX_COLS - 1
+    };
+
+    anyhow::ensure!(
+        a.outline_summary_below == b.outline_summary_below
+            && a.outline_summary_right == b.outline_summary_right,
+        "原生复开工作表分级汇总方向改变：{}",
+        a.name
+    );
+
+    let levels_eq = |la: &crate::model::CellMetadata<u32, u8>,
+                     lb: &crate::model::CellMetadata<u32, u8>,
+                     max_idx: u32|
+     -> bool {
+        la.iter()
+            .filter(|&(&idx, &lv)| idx <= max_idx && lv > 0)
+            .all(|(&idx, &lv)| lb.get(&idx).copied().unwrap_or(0) == lv)
+            && lb
+                .iter()
+                .filter(|&(&idx, &lv)| idx <= max_idx && lv > 0)
+                .all(|(&idx, &lv)| la.get(&idx).copied().unwrap_or(0) == lv)
+    };
+    anyhow::ensure!(
+        levels_eq(&a.row_levels, &b.row_levels, max_row),
+        "原生复开工作表行分级改变：{}",
+        a.name
+    );
+    anyhow::ensure!(
+        levels_eq(&a.col_levels, &b.col_levels, max_col),
+        "原生复开工作表列分级改变：{}",
+        a.name
+    );
+
+    let row_hidden = |r: u32| a.hidden_rows.contains(&r) || a.hidden_rows_user.contains(&r);
+    let row_auto = |r: u32| a.auto_row_heights.contains(&r) || b.auto_row_heights.contains(&r);
+    let mut checked_rows = std::collections::BTreeSet::new();
+    for (r, _) in a.rows.custom_pairs().into_iter().chain(b.rows.custom_pairs()) {
+        if r > max_row || row_hidden(r) || row_auto(r) || !checked_rows.insert(r) {
+            continue;
+        }
+        let exp_h = a.rows.size(r).clamp(0.0, MAX_EXCEL_ROW_H_PX);
+        let act_h = b.rows.size(r).clamp(0.0, MAX_EXCEL_ROW_H_PX);
+        anyhow::ensure!(
+            (exp_h - act_h).abs() <= ROW_HEIGHT_TOL_PX,
+            "原生复开工作表行高改变：{} R{}（期望 {:.1}px，实际 {:.1}px，容差 {:.1}px）",
+            a.name,
+            r + 1,
+            exp_h,
+            act_h,
+            ROW_HEIGHT_TOL_PX
+        );
+    }
+
+    let mut checked_cols = std::collections::BTreeSet::new();
+    for (c, _) in a.cols.custom_pairs().into_iter().chain(b.cols.custom_pairs()) {
+        if c > max_col || a.hidden_cols.contains(&c) || !checked_cols.insert(c) {
+            continue;
+        }
+        let exp_w = a.cols.size(c).clamp(0.0, MAX_EXCEL_COL_W_PX);
+        let act_w = b.cols.size(c).clamp(0.0, MAX_EXCEL_COL_W_PX);
+        anyhow::ensure!(
+            (exp_w - act_w).abs() <= col_width_tol_px,
+            "原生复开工作表列宽改变：{} C{}（期望 {:.1}px，实际 {:.1}px，容差 {:.1}px）",
+            a.name,
+            c + 1,
+            exp_w,
+            act_w,
+            col_width_tol_px
+        );
+    }
+    Ok(())
+}
+
 fn verify_cells(expected: &Workbook, actual: &Workbook, biff8: bool) -> Result<()> {
     anyhow::ensure!(
         expected.sheets.len() == actual.sheets.len()
@@ -847,6 +1013,7 @@ fn verify_cells(expected: &Workbook, actual: &Workbook, biff8: bool) -> Result<(
             "原生复开隐藏行列改变：{}",
             a.name
         );
+        verify_sheet_layout(a, b, biff8)?;
         anyhow::ensure!(
             a.iter().count() == b.iter().count(),
             "原生复开单元格数量改变：{}",
@@ -1557,5 +1724,117 @@ mod tests {
             .is_err(),
             "downgrading cipher strength when password is non-empty must fail"
         );
+    }
+
+    #[test]
+    fn m5p3d2_185_verify_cells_accepts_quantized_layout_within_tolerance() {
+        let mut expected = Workbook::new_blank();
+        {
+            let sh = expected.sheet_mut(0);
+            sh.cols.set(0, 140.0);
+            sh.cols.set(2, 96.0);
+            sh.rows.set(1, 36.0);
+            sh.rows.set(4, 50.0);
+            sh.row_levels.insert(1, 1);
+            sh.row_levels.insert(2, 2);
+            sh.col_levels.insert(1, 1);
+            sh.outline_summary_below = false;
+            sh.outline_summary_right = false;
+            // Beyond BIFF8 grid bounds (255 cols / 65535 rows): ignored for BIFF8, enforced for non-BIFF8.
+            sh.cols.set(300, 160.0);
+            sh.col_levels.insert(300, 1);
+        }
+
+        // 1. Non-BIFF8 (.xlsb): slight unit quantization within tolerance (col <= 4px, row <= 2px) passes.
+        let mut actual_xlsb = expected.clone();
+        actual_xlsb.sheet_mut(0).cols.set(0, 143.5);
+        actual_xlsb.sheet_mut(0).cols.set(2, 93.0);
+        actual_xlsb.sheet_mut(0).rows.set(1, 37.5);
+        actual_xlsb.sheet_mut(0).rows.set(4, 48.5);
+        verify_cells(&expected, &actual_xlsb, false)
+            .expect("non-BIFF8 layout within quantization tolerance must pass");
+
+        // 2. BIFF8 (.xls): larger COLINFO padding quantization (<= 8px) passes and out-of-range col 300 is ignored.
+        let mut actual_biff = expected.clone();
+        actual_biff.sheet_mut(0).cols.set(0, 146.0);
+        actual_biff.sheet_mut(0).rows.set(1, 34.5);
+        actual_biff.sheet_mut(0).cols.set(300, crate::layout::DEFAULT_COL_W);
+        actual_biff.sheet_mut(0).col_levels.remove(&300);
+        verify_cells(&expected, &actual_biff, true)
+            .expect("BIFF8 layout within COLINFO/twip tolerance must pass");
+        // Same dropped col 300 must FAIL for non-BIFF8!
+        assert!(
+            verify_cells(&expected, &actual_biff, false).is_err(),
+            "non-BIFF8 must not ignore dropped col 300 width/outline"
+        );
+    }
+
+    #[test]
+    fn m5p3d2_185_verify_cells_rejects_mutated_col_width_row_height_outlines_and_summary_direction()
+    {
+        let mut expected = Workbook::new_blank();
+        {
+            let sh = expected.sheet_mut(0);
+            sh.cols.set(0, 140.0);
+            sh.rows.set(2, 38.0);
+            sh.row_levels.insert(2, 2);
+            sh.col_levels.insert(1, 1);
+            sh.outline_summary_below = true;
+            sh.outline_summary_right = true;
+        }
+        verify_cells(&expected, &expected, true).unwrap();
+        verify_cells(&expected, &expected, false).unwrap();
+
+        // 1. Mutated / dropped custom column width rejected in both modes.
+        let mut bad_col = expected.clone();
+        bad_col.sheet_mut(0).cols.set(0, 72.0);
+        assert!(verify_cells(&expected, &bad_col, true).is_err());
+        assert!(verify_cells(&expected, &bad_col, false).is_err());
+
+        // 2. Spurious custom column width added on default column rejected.
+        let mut extra_col = expected.clone();
+        extra_col.sheet_mut(0).cols.set(3, 130.0);
+        assert!(verify_cells(&expected, &extra_col, true).is_err());
+        assert!(verify_cells(&expected, &extra_col, false).is_err());
+
+        // 3. Mutated / dropped custom row height rejected in both modes.
+        let mut bad_row = expected.clone();
+        bad_row.sheet_mut(0).rows.set(2, 20.0);
+        assert!(verify_cells(&expected, &bad_row, true).is_err());
+        assert!(verify_cells(&expected, &bad_row, false).is_err());
+
+        let mut drifted_row = expected.clone();
+        drifted_row.sheet_mut(0).rows.set(2, 43.0);
+        assert!(verify_cells(&expected, &drifted_row, true).is_err());
+
+        // 4. Mutated / dropped / spurious row outline level rejected.
+        let mut bad_rlv = expected.clone();
+        bad_rlv.sheet_mut(0).row_levels.insert(2, 1);
+        assert!(verify_cells(&expected, &bad_rlv, true).is_err());
+        let mut drop_rlv = expected.clone();
+        drop_rlv.sheet_mut(0).row_levels.remove(&2);
+        assert!(verify_cells(&expected, &drop_rlv, false).is_err());
+        let mut extra_rlv = expected.clone();
+        extra_rlv.sheet_mut(0).row_levels.insert(5, 1);
+        assert!(verify_cells(&expected, &extra_rlv, true).is_err());
+
+        // 5. Mutated / dropped / spurious column outline level rejected.
+        let mut bad_clv = expected.clone();
+        bad_clv.sheet_mut(0).col_levels.insert(1, 3);
+        assert!(verify_cells(&expected, &bad_clv, true).is_err());
+        let mut drop_clv = expected.clone();
+        drop_clv.sheet_mut(0).col_levels.remove(&1);
+        assert!(verify_cells(&expected, &drop_clv, false).is_err());
+
+        // 6. Mutated outline_summary_below or outline_summary_right rejected.
+        let mut bad_below = expected.clone();
+        bad_below.sheet_mut(0).outline_summary_below = false;
+        assert!(verify_cells(&expected, &bad_below, true).is_err());
+        assert!(verify_cells(&expected, &bad_below, false).is_err());
+
+        let mut bad_right = expected.clone();
+        bad_right.sheet_mut(0).outline_summary_right = false;
+        assert!(verify_cells(&expected, &bad_right, true).is_err());
+        assert!(verify_cells(&expected, &bad_right, false).is_err());
     }
 }

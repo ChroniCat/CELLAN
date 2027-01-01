@@ -1465,13 +1465,17 @@ pub(crate) struct AxisDrag {
     unhiding: bool,
 }
 
-/// SC_SEL_STEP="1500:0,0;1,1;2,2"：启动 1.5s 后每 1.5s 移到下一个单元格，
-/// 仅用于无界面/UI Automation 验收选中事件，正常启动不生效。
-pub(crate) struct A11yStep {
-    t0: std::time::Instant,
-    idx: usize,
-    path: Vec<(u32, u32)>,
-    ms: u64,
+/// SC_SEL_STEP="1500:0,0;1,1;2,2"：立即切到第 0 格，随后每 1.5s 移到下一个单元格，
+/// 完成后停在终态不再重跑。仅用于无界面/UI Automation 验收选中事件，正常启动不生效。
+#[derive(Debug)]
+pub(crate) enum A11yStep {
+    Running {
+        t0: std::time::Instant,
+        idx: usize,
+        path: Vec<(u32, u32)>,
+        ms: u64,
+    },
+    Done,
 }
 
 pub(crate) struct ViewAxesCache {
@@ -3959,6 +3963,60 @@ impl SheetApp {
             self.status = msg;
             return;
         }
+        let ime_active = self.editor.idle_ime_composing
+            || self.editing.as_ref().is_some_and(|ed| ed.ime_composing)
+            || self.caches.ui_ctx.as_ref().is_some_and(|ctx| {
+                ctx.input(|i| {
+                    crate::edit_input::correction_before_press(i)
+                        || i.events.iter().any(crate::edit_input::process_composition)
+                })
+            });
+        if ime_active {
+            if self.editing.is_some() {
+                self.restore_editor_focus_after_popup();
+            }
+            let msg = i18n::pick(
+                "请先完成当前输入法输入后再手动备份",
+                "Finish IME composition before creating a manual backup",
+            )
+            .to_string();
+            self.app.backup_center.set_feedback(msg.clone(), true);
+            self.status = msg;
+            return;
+        }
+        if self.has_shape_text_draft()
+            || self.workbook_draft_window(Some(self.doc_uid)).is_some()
+        {
+            let msg = i18n::pick(
+                "请先确认或取消正在编辑的形状文字或独立窗口中的单元格，再手动备份",
+                "Finish the shape text or the cell in the separate window before creating a manual backup",
+            )
+            .to_string();
+            self.app.backup_center.set_feedback(msg.clone(), true);
+            self.status = msg;
+            return;
+        }
+        if self.editor.dv_alert.is_some() {
+            let msg = i18n::pick(
+                "请先处理当前单元格的数据验证提示后再手动备份",
+                "Resolve the cell validation prompt before creating a manual backup",
+            )
+            .to_string();
+            self.app.backup_center.set_feedback(msg.clone(), true);
+            self.status = msg;
+            return;
+        }
+        let owner = self.doc_uid;
+        if self.editing.is_some() && (!self.finish_pending_edit() || self.doc_uid != owner) {
+            let msg = i18n::pick(
+                "请先完成或取消当前单元格编辑后再手动备份",
+                "Finish or cancel the active cell edit before creating a manual backup",
+            )
+            .to_string();
+            self.app.backup_center.set_feedback(msg.clone(), true);
+            self.status = msg;
+            return;
+        }
         let title = self.tab_title(self.workspace.active_tab);
         self.app.backup_center.note_edit_revision(self.doc_uid, self.doc_gen);
         if self.app.backup_center.trigger_manual_backup(
@@ -4627,10 +4685,20 @@ impl SheetApp {
                     is_legacy_clv,
                     suggested_name,
                 } => {
-                    if let Some(dest) = crate::native_dialog::FileDialog::new()
-                        .set_file_name(&suggested_name)
-                        .save_file()
-                    {
+                    let ext = std::path::Path::new(&suggested_name)
+                        .extension()
+                        .and_then(|e| e.to_str())
+                        .unwrap_or("");
+                    let mut dialog = crate::native_dialog::FileDialog::new()
+                        .set_file_name(&suggested_name);
+                    if !ext.is_empty() {
+                        let filter_name = i18n::format_ui!(
+                            "原始格式副本 (*.{ext})",
+                            "Original format (*.{ext})"
+                        );
+                        dialog = dialog.add_filter(filter_name, &[ext]);
+                    }
+                    if let Some(dest) = dialog.save_file() {
                         self.app.backup_center.dispatch_export_snapshot(
                             Some(ctx),
                             doc_id,
@@ -4654,10 +4722,20 @@ impl SheetApp {
                         self.app.backup_center.set_feedback("未找到对应的异常恢复草稿", true);
                         continue;
                     };
-                    if let Some(dest) = crate::native_dialog::FileDialog::new()
-                        .set_file_name(&suggested_name)
-                        .save_file()
-                    {
+                    let ext = std::path::Path::new(&suggested_name)
+                        .extension()
+                        .and_then(|e| e.to_str())
+                        .unwrap_or("");
+                    let mut dialog = crate::native_dialog::FileDialog::new()
+                        .set_file_name(&suggested_name);
+                    if !ext.is_empty() {
+                        let filter_name = i18n::format_ui!(
+                            "原始格式副本 (*.{ext})",
+                            "Original format (*.{ext})"
+                        );
+                        dialog = dialog.add_filter(filter_name, &[ext]);
+                    }
+                    if let Some(dest) = dialog.save_file() {
                         self.app.backup_center.dispatch_export_crash_draft(
                             Some(ctx),
                             &entry,
@@ -14578,10 +14656,17 @@ impl SheetApp {
                 ) {
                     Ok(summary) => {
                         if summary.is_noop() {
-                            self.status = "未发现需要清理的冗余内容".into();
+                            self.status = crate::i18n::pick(
+                                "未发现需要清理的冗余内容",
+                                "No redundant items found to clean",
+                            )
+                            .into();
                         } else {
-                            self.status =
-                                "工作簿瘦身完成（可 Ctrl+Z 单步撤销，保存后释放磁盘体积）".into();
+                            self.status = crate::i18n::pick(
+                                "工作簿瘦身完成（可 Ctrl+Z 单步撤销，保存后释放磁盘体积）",
+                                "Workbook slimming complete (Ctrl+Z to undo; save to shrink file on disk)",
+                            )
+                            .into();
                         }
                         dlg.on_commit_succeeded(wb_slimmer::SlimCompletionReport {
                             summary,
@@ -17816,6 +17901,10 @@ pub(crate) struct SessionMonitor {
     evt_rx: std::sync::mpsc::Receiver<(SessionMonitorConfig, SessionMonitorEvent)>,
     last_cfg: SessionMonitorConfig,
     last_parked: Vec<SessionMonitorConfig>,
+    #[cfg(test)]
+    cycles: std::sync::Arc<(std::sync::Mutex<usize>, std::sync::Condvar)>,
+    #[cfg(test)]
+    worker: Option<std::thread::JoinHandle<()>>,
 }
 
 impl SessionMonitor {
@@ -17828,7 +17917,14 @@ impl SessionMonitor {
         let (evt_tx, evt_rx) = std::sync::mpsc::channel();
         let worker_cfg = initial.clone();
         let worker_parked = initial_parked.clone();
-        std::thread::spawn(move || {
+        #[cfg(test)]
+        let cycles = std::sync::Arc::new((
+            std::sync::Mutex::new(0usize),
+            std::sync::Condvar::new(),
+        ));
+        #[cfg(test)]
+        let cycles_bg = cycles.clone();
+        let _worker = std::thread::spawn(move || {
             let _heap_guard = crate::recalc_sched::CollectThreadHeapGuard;
             let mut cfg = worker_cfg;
             let mut parked = worker_parked;
@@ -18165,6 +18261,13 @@ impl SessionMonitor {
                     if send_broken {
                         break;
                     }
+                    #[cfg(test)]
+                    {
+                        let (lock, cvar) = &*cycles_bg;
+                        let mut n = lock.lock().unwrap_or_else(|e| e.into_inner());
+                        *n += 1;
+                        cvar.notify_all();
+                    }
 
                     let wait_dur = if any_fast_retry {
                         std::time::Duration::from_millis(150)
@@ -18244,11 +18347,51 @@ impl SessionMonitor {
             evt_rx,
             last_cfg: initial,
             last_parked: initial_parked,
+            #[cfg(test)]
+            cycles,
+            #[cfg(test)]
+            worker: Some(_worker),
         }
     }
 
     fn stop(self) {
         let _ = self.cmd_tx.send(SessionMonitorCmd::Stop);
+    }
+
+    #[cfg(test)]
+    fn completed_cycles(&self) -> usize {
+        *self.cycles.0.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    #[cfg(test)]
+    fn wait_completed_cycles(&self, target: usize, timeout: std::time::Duration) -> usize {
+        let (lock, cvar) = &*self.cycles;
+        let deadline = std::time::Instant::now() + timeout;
+        let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+        while *guard < target {
+            if self.worker.as_ref().is_some_and(|h| h.is_finished()) {
+                break;
+            }
+            let Some(rem) = deadline.checked_duration_since(std::time::Instant::now()) else {
+                break;
+            };
+            let wait_slice = rem.min(std::time::Duration::from_millis(50));
+            let (g, _) = cvar
+                .wait_timeout(guard, wait_slice)
+                .unwrap_or_else(|e| e.into_inner());
+            guard = g;
+        }
+        *guard
+    }
+
+    #[cfg(test)]
+    fn stop_and_join(mut self) {
+        let _ = self.cmd_tx.send(SessionMonitorCmd::Stop);
+        if let Some(worker) = self.worker.take() {
+            worker
+                .join()
+                .expect("SessionMonitor worker thread must exit cleanly");
+        }
     }
 }
 
@@ -18707,6 +18850,10 @@ impl eframe::App for SheetApp {
             c.b() as f32 / 255.0,
             1.0,
         ]
+    }
+
+    fn raw_input_hook(&mut self, ctx: &egui::Context, raw_input: &mut egui::RawInput) {
+        frame_pipeline::inject_probe_raw_input(self, ctx, raw_input);
     }
 
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
@@ -21426,6 +21573,10 @@ impl headless_probes::HeadlessProbeHost for SheetApp {
         SheetApp::ribbon_action(self, action, ctx);
     }
 
+    fn clear_selection(&mut self) {
+        SheetApp::clear_selection(self);
+    }
+
     fn do_undo(&mut self, redo: bool) {
         SheetApp::do_undo(self, redo);
     }
@@ -22251,7 +22402,7 @@ fn main() -> eframe::Result<()> {
     if std::env::args().any(|a| a == "--set-default") {
         let Ok(exe) = std::env::current_exe() else { return Ok(()) };
         match single_instance::set_default(&exe) {
-            Ok(_) => println!("已设为默认打开方式"),
+            Ok(report) => println!("{}", report.format_status_message()),
             Err(e) => println!("设置失败：{e}"),
         }
         return Ok(());
@@ -23752,13 +23903,99 @@ mod lock_host_ocr_tests {
 
     #[test]
     fn h4_session_monitor_remote_editor_ignores_skewed_dead_card_on_reused_port() {
+        struct StoppableGreetingServer {
+            addr: std::net::SocketAddr,
+            stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+            probes: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+            handle: Option<std::thread::JoinHandle<()>>,
+        }
+
+        impl StoppableGreetingServer {
+            fn start(greeting: String) -> Self {
+                let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+                let addr = listener.local_addr().unwrap();
+                let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+                let probes = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+                let stop_bg = stop.clone();
+                let probes_bg = probes.clone();
+                let handle = std::thread::spawn(move || {
+                    let mut held = Vec::new();
+                    loop {
+                        let Ok((mut stream, _)) = listener.accept() else {
+                            break;
+                        };
+                        if stop_bg.load(std::sync::atomic::Ordering::Acquire) {
+                            let _ = stream.set_read_timeout(Some(Duration::from_millis(50)));
+                            let mut sink = [0u8; 16];
+                            let _ = std::io::Read::read(&mut stream, &mut sink);
+                            break;
+                        }
+                        probes_bg.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+                        use std::io::Write;
+                        let _ = writeln!(stream, "{greeting}");
+                        let _ = stream.flush();
+                        held.push(stream);
+                    }
+                    drop(held);
+                    drop(listener);
+                });
+                Self {
+                    addr,
+                    stop,
+                    probes,
+                    handle: Some(handle),
+                }
+            }
+
+            fn addr(&self) -> std::net::SocketAddr {
+                self.addr
+            }
+
+            fn probe_count(&self) -> usize {
+                self.probes.load(std::sync::atomic::Ordering::Acquire)
+            }
+
+            fn shutdown(&mut self) -> std::thread::Result<()> {
+                self.stop.store(true, std::sync::atomic::Ordering::Release);
+                if let Ok(wake) =
+                    std::net::TcpStream::connect_timeout(&self.addr, Duration::from_millis(200))
+                {
+                    let _ = wake.shutdown(std::net::Shutdown::Both);
+                    drop(wake);
+                }
+                if let Some(handle) = self.handle.take() {
+                    handle.join()?;
+                }
+                Ok(())
+            }
+        }
+
+        impl Drop for StoppableGreetingServer {
+            fn drop(&mut self) {
+                let _ = self.shutdown();
+            }
+        }
+
+        let drain_assert_no_remote_editor =
+            |rx: &std::sync::mpsc::Receiver<(SessionMonitorConfig, SessionMonitorEvent)>,
+             phase: &str| loop {
+                match rx.try_recv() {
+                    Ok((_, SessionMonitorEvent::RemoteEditor(Some(who)))) => {
+                        panic!("{phase}: must not report RemoteEditor({who:?})");
+                    }
+                    Ok(_) => {}
+                    Err(std::sync::mpsc::TryRecvError::Empty) => break,
+                    Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                        panic!("{phase}: SessionMonitor event channel disconnected prematurely");
+                    }
+                }
+            };
+
         let env = test_env::TestEnv::new("h4-monitor-remote-editor");
         let path = env.path("remote_ed.xlsx");
         std::fs::write(&path, b"workbook").unwrap();
 
         // Another room reuses the old port and answers with a different room_tag.
-        let other_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let addr = other_listener.local_addr().unwrap().to_string();
         let greeting = serde_json::to_string(&sheetcore::sync::Msg::ChallengeSalt {
             nonce: 1,
             salt: sheetcore::wire::b64_encode(&[1; 16]),
@@ -23768,15 +24005,9 @@ mod lock_host_ocr_tests {
             room_tag: session_lock::room_tag("sess-different-room"),
         })
         .unwrap();
-        std::thread::spawn(move || {
-            let mut held = Vec::new();
-            for stream in other_listener.incoming().flatten() {
-                use std::io::Write;
-                let mut stream = stream;
-                let _ = writeln!(stream, "{greeting}");
-                held.push(stream);
-            }
-        });
+        let mut server = StoppableGreetingServer::start(greeting);
+        let reused_addr = server.addr();
+        let addr = reused_addr.to_string();
 
         session_lock::ensure_sidecar_dir(&path).unwrap();
         let card = session_lock::lock_path(&path);
@@ -23812,15 +24043,16 @@ mod lock_host_ocr_tests {
             ..Default::default()
         };
         let mon = SessionMonitor::start(cfg.clone(), Vec::new(), egui::Context::default());
-        let deadline = Instant::now() + Duration::from_millis(600);
-        while Instant::now() < deadline {
-            if let Ok((_, SessionMonitorEvent::RemoteEditor(Some(who)))) =
-                mon.evt_rx.recv_timeout(Duration::from_millis(50))
-            {
-                mon.stop();
-                panic!("dead skewed card on reused port must not report RemoteEditor({who:?})");
-            }
-        }
+        let c1 = mon.wait_completed_cycles(1, Duration::from_secs(5));
+        assert!(
+            c1 >= 1,
+            "SessionMonitor must complete initial probe cycle before negative assertion (got {c1})"
+        );
+        assert!(
+            server.probe_count() >= 1,
+            "SessionMonitor must actually probe reused port before rejecting dead skewed card"
+        );
+        drain_assert_no_remote_editor(&mon.evt_rx, "dead skewed card on reused port");
 
         // Also verify a freshly-written crashed card (TCP RST -> Dead, yet `is_fresh == true`)
         // does NOT flap `RemoteEditor(Some)` when woken within 1900ms (`!auto_due`) by an Update cmd.
@@ -23839,21 +24071,26 @@ mod lock_host_ocr_tests {
             ),
         )
         .unwrap();
+        let cycles_before_wake = mon.completed_cycles();
         let mut wake_cfg = cfg;
         wake_cfg.my_name = "trigger-non-reset-update".into();
-        let _ = mon
-            .cmd_tx
-            .send(SessionMonitorCmd::Update(wake_cfg.clone(), Vec::new()));
-        let deadline2 = Instant::now() + Duration::from_millis(400);
-        while Instant::now() < deadline2 {
-            if let Ok((_, SessionMonitorEvent::RemoteEditor(Some(who)))) =
-                mon.evt_rx.recv_timeout(Duration::from_millis(40))
-            {
-                mon.stop();
-                panic!("!auto_due wake must NOT flap RemoteEditor({who:?}) for dead fresh card");
-            }
-        }
-        mon.stop();
+        mon.cmd_tx
+            .send(SessionMonitorCmd::Update(wake_cfg.clone(), Vec::new()))
+            .expect("SessionMonitor command channel must remain connected");
+        let c2 = mon.wait_completed_cycles(cycles_before_wake + 1, Duration::from_secs(5));
+        assert!(
+            c2 >= cycles_before_wake + 1,
+            "SessionMonitor must complete !auto_due wake cycle before negative assertion (before={cycles_before_wake}, after={c2})"
+        );
+        drain_assert_no_remote_editor(&mon.evt_rx, "!auto_due wake with dead fresh card");
+
+        mon.stop_and_join();
+        server
+            .shutdown()
+            .expect("mock listener thread must exit cleanly on shutdown");
+        let rebound = std::net::TcpListener::bind(reused_addr)
+            .expect("mock listener port must be released after clean thread exit");
+        drop(rebound);
     }
 }
 
@@ -24011,3 +24248,36 @@ mod m5p3a_pivot_ui_tests;
 
 #[cfg(test)]
 mod m5p3a_ui_tests;
+
+#[cfg(test)]
+mod m5p3b_sparse_ui_tests;
+
+#[cfg(test)]
+mod m5p3b_ai_tests;
+
+#[cfg(test)]
+mod m5p3b_backup_io_tests;
+
+#[cfg(test)]
+mod m5p3b_feedback_ui_tests;
+
+#[cfg(test)]
+mod m5p3c_print_split_tests;
+
+#[cfg(test)]
+mod m5p3c_grid_render_tests;
+
+#[cfg(test)]
+mod m5p3c_canvas_export_tests;
+
+#[cfg(test)]
+mod m5p3c_ai_backstage_tests;
+
+#[cfg(test)]
+mod m5p3c_ui_controls_tests;
+
+#[cfg(test)]
+mod m5p3d1_app_tests;
+
+#[cfg(test)]
+mod m5p3d2_probes_tests;

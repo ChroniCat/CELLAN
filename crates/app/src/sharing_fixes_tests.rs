@@ -663,6 +663,75 @@ fn clock_skew_stale_lock_and_elect_still_joins_live_host_and_converges_split_bra
     host_a.leave_session();
 }
 
+struct HeartbeatPauseState {
+    pause_requested: bool,
+    paused: bool,
+}
+
+struct HeartbeatPauseGate {
+    state: std::sync::Mutex<HeartbeatPauseState>,
+    cvar: std::sync::Condvar,
+}
+
+struct HeartbeatPauseGuard<'a>(&'a HeartbeatPauseGate);
+
+impl Drop for HeartbeatPauseGuard<'_> {
+    fn drop(&mut self) {
+        let mut g = self.0.state.lock().unwrap_or_else(|e| e.into_inner());
+        g.pause_requested = false;
+        self.0.cvar.notify_all();
+    }
+}
+
+impl HeartbeatPauseGate {
+    fn new() -> Self {
+        Self {
+            state: std::sync::Mutex::new(HeartbeatPauseState {
+                pause_requested: false,
+                paused: false,
+            }),
+            cvar: std::sync::Condvar::new(),
+        }
+    }
+
+    fn checkpoint(&self) {
+        let mut g = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if g.pause_requested {
+            g.paused = true;
+            self.cvar.notify_all();
+            while g.pause_requested {
+                g = self.cvar.wait(g).unwrap_or_else(|e| e.into_inner());
+            }
+            g.paused = false;
+            self.cvar.notify_all();
+        }
+    }
+
+    fn pause(&self, hb: &HostHeartbeat) -> HeartbeatPauseGuard<'_> {
+        {
+            let mut g = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            g.pause_requested = true;
+        }
+        let guard = HeartbeatPauseGuard(self);
+        hb.trigger_now();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut g = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        while !g.paused {
+            let left = deadline.saturating_duration_since(Instant::now());
+            assert!(
+                !left.is_zero(),
+                "timed out waiting for parked HostHeartbeat thread to pause at checkpoint"
+            );
+            let (g2, _) = self
+                .cvar
+                .wait_timeout(g, left)
+                .unwrap_or_else(|e| e.into_inner());
+            g = g2;
+        }
+        guard
+    }
+}
+
 #[test]
 fn parked_host_tab_keeps_heartbeat_fresh_allows_third_user_and_cleans_up_without_resurrection() {
     let env = crate::test_env::TestEnv::new("parked-host-heartbeat");
@@ -685,8 +754,17 @@ fn parked_host_tab_keeps_heartbeat_fresh_allows_third_user_and_cleans_up_without
     host_a.try_auto_join();
     assert!(host_a.net.as_ref().is_some_and(|n| n.hosting));
     let host_sess = host_a.net.as_ref().unwrap().session_id.clone();
+    let hb_gate = std::sync::Arc::new(HeartbeatPauseGate::new());
     {
+        host_a.stop_host_heartbeat();
         let net = host_a.net.as_ref().unwrap();
+        let inner_counter = net.host_peer_counter();
+        let gate_cb = std::sync::Arc::clone(&hb_gate);
+        let gated_counter: Option<std::sync::Arc<dyn Fn() -> u32 + Send + Sync>> =
+            Some(std::sync::Arc::new(move || {
+                gate_cb.checkpoint();
+                inner_counter.as_ref().map(|f| f()).unwrap_or(1)
+            }));
         let fast_hb = HostHeartbeat::start_with_interval(
             shared_path.clone(),
             net.port,
@@ -694,13 +772,12 @@ fn parked_host_tab_keeps_heartbeat_fresh_allows_third_user_and_cleans_up_without
             net.session_id.clone(),
             net.started_ms,
             net.lock_secret.clone(),
-            net.host_peer_counter(),
+            gated_counter,
             Some(net.alive_flag()),
             Some(ctx.clone()),
             false,
             Duration::from_millis(80),
         );
-        host_a.stop_host_heartbeat();
         host_a.doc.collab.host_heartbeat = Some(fast_hb);
     }
 
@@ -710,14 +787,33 @@ fn parked_host_tab_keeps_heartbeat_fresh_allows_third_user_and_cleans_up_without
     assert_eq!(host_a.workspace.active_tab, 1);
     assert!(matches!(host_a.workspace.tabs[0], TabSlot::Parked(_)));
 
-    // 3. 把磁盘上 team.xlsx 的 `.lock` beat 故意改老 60 秒；在不切回 Tab 0、也不调 Tab 0 UI 的情况下，
+    // 3. 先暂停后台心跳续期，确定性地把磁盘上 team.xlsx 的 `.lock` / `.elect` beat 改老 60 秒并确认
+    //    `.lock` 已呈过期态，再恢复续期；在不切回 Tab 0、也不调 Tab 0 UI 的情况下，
     //    独立后台心跳线程必须自动续期 `.lock` 使其恢复新鲜！
-    let beats_before = match &host_a.workspace.tabs[0] {
-        TabSlot::Parked(doc) => doc.state.collab.host_heartbeat.as_ref().unwrap().beats(),
-        TabSlot::Active => unreachable!(),
+    let beats_before = {
+        let parked_hb = match &host_a.workspace.tabs[0] {
+            TabSlot::Parked(doc) => doc.state.collab.host_heartbeat.as_ref().unwrap(),
+            TabSlot::Active => unreachable!(),
+        };
+        let pause_guard = hb_gate.pause(parked_hb);
+        let beats_before = parked_hb.beats();
+        rewrite_lock_beat_skew(&shared_path, 60, true);
+        session_lock::invalidate_read_cache(&shared_path);
+        let stale = session_lock::read(&shared_path)
+            .expect("stale .lock card must exist before resuming heartbeat");
+        assert_eq!(stale.session, host_sess);
+        assert!(
+            !session_lock::is_fresh(&stale),
+            "前置条件：恢复心跳续期前 .lock 必须已确认呈过期态"
+        );
+        assert_eq!(
+            parked_hb.beats(),
+            beats_before,
+            "暂停续期期间后台心跳计数不应推进"
+        );
+        drop(pause_guard);
+        beats_before
     };
-    rewrite_lock_beat_skew(&shared_path, 60, true);
-    assert!(!session_lock::is_fresh(&session_lock::read(&shared_path).unwrap()));
 
     let deadline = Instant::now() + Duration::from_secs(4);
     while Instant::now() < deadline {
@@ -1100,14 +1196,15 @@ fn firewalled_live_host_with_clock_skew_is_never_stolen_and_writes_fw_hint() {
     session_lock::set_dir_marked_shared(&path, true).unwrap();
     let ctx = egui::Context::default();
 
-    // 构造一个被防火墙/网段隔离拦截的活跃宿主卡片：RFC1112 保留地址 `240.0.0.1:7878`（不被本机 TUN 代理劫持且非 RST），
+    // 构造一个被防火墙/网段隔离拦截的活跃宿主卡片：使用 session_lock 测试内置的确定性超时桩地址
+    // `10.255.255.1:7878`（绝不触达本机真实网络栈或受宿主机路由/ECONNREFUSED 差异影响），
     // `.lock` 和 `.elect` 的文本 beat 比本机慢 60 秒（模拟客户端时钟快 60s -> !is_fresh），
     // 但文件 mtime 是新鲜的（刚刚写入文件系统）。
     let fw_sess = "live_fw_host_sess";
     let skewed_beat = session_lock::now_secs().saturating_sub(60);
     let started_ms = session_lock::now_ms().saturating_sub(60_000);
     let lock_body = format!(
-        "version=2\nfile=finance.xlsx\nhost=240.0.0.1:7878\nhosts=240.0.0.1:7878\nuser=防火墙宿主\nmachine=FW-HOST\npid=9999\nbeat={skewed_beat}\nsession={fw_sess}\nstarted_ms={started_ms}\nsecret=fwsecret123\npeers=2\n"
+        "version=2\nfile=finance.xlsx\nhost=10.255.255.1:7878\nhosts=10.255.255.1:7878\nuser=防火墙宿主\nmachine=FW-HOST\npid=9999\nbeat={skewed_beat}\nsession={fw_sess}\nstarted_ms={started_ms}\nsecret=fwsecret123\npeers=2\n"
     );
     let elect_body = format!(
         "machine=FW-HOST\npid=9999\nbeat={skewed_beat}\nsession={fw_sess}\n"
@@ -3975,7 +4072,7 @@ fn beat_lock_does_not_clobber_foreign_unreachable_but_fresh_and_demotes() {
     host.begin_edit(Some("333".into()));
     assert!(host.commit_edit(None));
 
-    // Write a foreign UnreachableButFresh `.lock` + matching `.elect` (RFC1112 reserved address).
+    // Write a foreign UnreachableButFresh `.lock` + matching `.elect` using the deterministic timeout stub.
     let fw_sess = "foreign_fw_host_h11";
     let beat = session_lock::now_secs();
     let started_ms = session_lock::now_ms();
@@ -3983,7 +4080,7 @@ fn beat_lock_does_not_clobber_foreign_unreachable_but_fresh_and_demotes() {
     std::fs::write(
         session_lock::lock_path(&path),
         format!(
-            "version=2\nfile=ledger.xlsx\nhost=240.0.0.1:7878\nhosts=240.0.0.1:7878\nuser=对端宿主\nmachine=FW-PEER\npid=8888\nbeat={beat}\nsession={fw_sess}\nstarted_ms={started_ms}\npeers=2\n"
+            "version=2\nfile=ledger.xlsx\nhost=10.255.255.1:7878\nhosts=10.255.255.1:7878\nuser=对端宿主\nmachine=FW-PEER\npid=8888\nbeat={beat}\nsession={fw_sess}\nstarted_ms={started_ms}\npeers=2\n"
         ),
     )
     .unwrap();
@@ -4301,7 +4398,7 @@ fn run_file_election_preflight_gates_expected_dead_on_graceful_close() {
     std::fs::write(
         session_lock::lock_path(&path),
         format!(
-            "version=2\nfile=ledger.xlsx\nhost=240.0.0.1:7878\nhosts=240.0.0.1:7878\nuser=原宿主\nmachine=HOST-A\npid=4321\nbeat={beat}\nsession={live_sess}\nstarted_ms={started_ms}\npeers=1\n"
+            "version=2\nfile=ledger.xlsx\nhost=10.255.255.1:7878\nhosts=10.255.255.1:7878\nuser=原宿主\nmachine=HOST-A\npid=4321\nbeat={beat}\nsession={live_sess}\nstarted_ms={started_ms}\npeers=1\n"
         ),
     )
     .unwrap();
@@ -4920,4 +5017,155 @@ fn m5p2d_441_plain_link_clear_undo_saves_in_order_without_waiting_for_an_echo() 
     assert!(h.wb.sheet(0).hyperlinks.is_empty());
     g.leave_session();
     h.leave_session();
+}
+
+#[test]
+fn m5p3d2_984_same_guest_draws_remote_lock_then_clears_after_host_release() {
+    let env = crate::test_env::TestEnv::new("m5p3d2-984-lock-draw-release");
+    let mut seed = Workbook::new_blank();
+    for r in 0..4u32 {
+        seed.sheets[0].set(
+            r,
+            0,
+            Cell {
+                value: Value::Text(format!("项目{}", r + 1).into()),
+                formula: None,
+            },
+        );
+        seed.sheets[0].set(
+            r,
+            1,
+            Cell {
+                value: Value::Number(f64::from(r) * 10.0),
+                formula: None,
+            },
+        );
+    }
+    let (_path, mut host, mut guest) =
+        connect_shared_drive_delegated_pair(&env, "lock_draw_release.xlsx", seed);
+    host.workspace.has_open_workbook = true;
+    guest.workspace.has_open_workbook = true;
+
+    let room_id = host.net.as_ref().unwrap().session_id.clone();
+    let guest_site = guest.net.as_ref().unwrap().site;
+    assert_eq!(guest.net.as_ref().unwrap().connected_room_id(), room_id);
+    assert!(guest.doc.collab.joined_doc && !guest.doc.collab.room_lost);
+
+    let host_ctx = egui::Context::default();
+    let guest_ctx = egui::Context::default();
+    crate::install_fonts(&host_ctx);
+    crate::install_fonts(&guest_ctx);
+    let raw = egui::RawInput {
+        screen_rect: Some(egui::Rect::from_min_size(
+            egui::Pos2::ZERO,
+            egui::vec2(800.0, 600.0),
+        )),
+        ..Default::default()
+    };
+    let dump_grid = |app: &mut SheetApp, ctx: &egui::Context, path: &std::path::Path| -> String {
+        let _ = std::fs::remove_file(path);
+        env.sc("SC_DUMP", path.to_string_lossy().as_ref());
+        app.probes.dump_once = true;
+        app.probes.dump_accum.clear();
+        let _ = ctx.run(raw.clone(), |ctx| {
+            egui::CentralPanel::default()
+                .frame(egui::Frame::NONE)
+                .show(ctx, |ui| app.draw_grid(ui, ctx));
+        });
+        std::fs::read_to_string(path).expect("SC_DUMP output should be written")
+    };
+
+    // 1. 宿主占住 (1,1)：同一位访客在当前房间收到锁并绘制远端锁定标记
+    host.sel = (1, 1);
+    host.sel_end = (1, 1);
+    host.begin_edit(None);
+    review_183_poll_until(
+        &mut [&mut host, &mut guest],
+        6000,
+        "host lock on (1,1) reaches guest",
+        |p| {
+            p[0].doc.collab.my_lock == Some((0, 1, 1))
+                && p[1].doc.collab.locks.is_locked_by_other(0, 1, 1, guest_site)
+        },
+    );
+    assert_eq!(guest.net.as_ref().unwrap().connected_room_id(), room_id);
+    assert_eq!(guest.net.as_ref().unwrap().site, guest_site);
+    assert!(guest.doc.collab.joined_doc && !guest.doc.collab.room_lost);
+
+    let host_locked = dump_grid(&mut host, &host_ctx, &env.path("host_locked.dump"));
+    assert!(
+        host_locked.contains("lock (1,1) mine=true"),
+        "宿主绘制应包含自身租约标记：\n{host_locked}"
+    );
+    assert!(
+        !host_locked.contains("locked (1,1)"),
+        "宿主不应把自己的锁画成他人锁定：\n{host_locked}"
+    );
+
+    let guest_locked = dump_grid(&mut guest, &guest_ctx, &env.path("guest_locked.dump"));
+    assert!(
+        guest_locked.contains("pane readonly=false"),
+        "访客锁定态未绘制主网格：\n{guest_locked}"
+    );
+    assert!(
+        guest_locked.contains("locked (1,1) by=Some(\"主持人\")"),
+        "访客绘制必须出现宿主持锁标记：\n{guest_locked}"
+    );
+    assert!(
+        !guest_locked.contains("lock (1,1) mine=true"),
+        "访客不应把宿主锁标记为己方持有：\n{guest_locked}"
+    );
+
+    // 2. 宿主放锁：保持同一位访客存活并在同一房间连接上接收 LockRelease 后重绘
+    host.cancel_edit();
+    review_183_poll_until(
+        &mut [&mut host, &mut guest],
+        6000,
+        "host lock release reaches the same live guest",
+        |p| {
+            p[0].doc.collab.my_lock.is_none()
+                && !p[1].doc.collab.locks.is_locked_by_other(0, 1, 1, guest_site)
+                && p[1].doc.collab.locks.holder(0, 1, 1).is_none()
+        },
+    );
+    assert_eq!(
+        guest.net.as_ref().unwrap().connected_room_id(),
+        room_id,
+        "放锁前后访客必须保持在同一房间连接上"
+    );
+    assert_eq!(guest.net.as_ref().unwrap().site, guest_site);
+    assert!(guest.doc.collab.joined_doc && !guest.doc.collab.room_lost);
+
+    let guest_unlocked = dump_grid(&mut guest, &guest_ctx, &env.path("guest_unlocked.dump"));
+    assert!(
+        guest_unlocked.contains("pane readonly=false"),
+        "访客放锁后未绘制主网格：\n{guest_unlocked}"
+    );
+    assert!(
+        !guest_unlocked.contains("locked (1,1)"),
+        "宿主放锁后同一位访客仍绘制远端锁定标记：\n{guest_unlocked}"
+    );
+    assert!(
+        !guest_unlocked.contains("lock (1,1) mine=true"),
+        "放锁后访客尚未申请锁，不应出现己方锁标记：\n{guest_unlocked}"
+    );
+
+    // 3. 同一位访客在同一房间连接上立刻可以申请并接管 (1,1) 租约
+    guest.sel = (1, 1);
+    guest.sel_end = (1, 1);
+    guest.begin_edit(None);
+    review_183_poll_until(
+        &mut [&mut host, &mut guest],
+        6000,
+        "same live guest acquires released (1,1) lock",
+        |p| {
+            p[1].doc.collab.my_lock == Some((0, 1, 1))
+                && p[0].doc.collab.locks.holder(0, 1, 1).is_some()
+        },
+    );
+    assert_eq!(guest.net.as_ref().unwrap().connected_room_id(), room_id);
+
+    guest.cancel_edit();
+    guest.leave_session();
+    host.leave_session();
 }

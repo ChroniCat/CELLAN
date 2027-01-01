@@ -135,7 +135,7 @@ pub(crate) enum BackupWorkerCmd {
         doc_id: String,
         snap_id: String,
         dest: PathBuf,
-        legacy: Option<timeline::Version>,
+        legacy: Option<(PathBuf, timeline::Version)>,
     },
     ExportCrashDraft {
         source_path: PathBuf,
@@ -219,6 +219,7 @@ pub(crate) enum BackupWorkerResult {
         selected_snaps: Vec<BackupSnapshotItem>,
         selected_legacy: Vec<(String, PathBuf, timeline::Version)>,
         usage: VaultUsageView,
+        pinned_stored_bytes: Option<u64>,
         error: Option<String>,
     },
     DocSnapshotsLoaded {
@@ -792,7 +793,8 @@ fn handle_cmd(
                     && retention.last_retention_at.is_some_and(|t| t.elapsed() < AutoRetentionTracker::MIN_COOLDOWN)
                 {
                     let stats = vault.stats().map_err(|e| e.to_string())?;
-                    if stats.pinned_exceeds_quota && stats.pinned_count > 0
+                    if stats.pinned_exceeds_quota_for(pol.max_total_bytes)
+                        && stats.pinned_count > 0
                         && stats.pinned_count == stats.snapshot_count
                         && stats.total_stored_bytes > pol.max_total_bytes
                     {
@@ -950,6 +952,7 @@ fn handle_cmd(
                             backup_dir_display,
                             ..Default::default()
                         },
+                        pinned_stored_bytes: None,
                         error: Some(err.to_string()),
                     };
                 }
@@ -971,6 +974,7 @@ fn handle_cmd(
                             backup_dir_display,
                             ..Default::default()
                         },
+                        pinned_stored_bytes: None,
                         error: Some(err.to_string()),
                     };
                 }
@@ -1034,6 +1038,7 @@ fn handle_cmd(
                 selected_snaps,
                 selected_legacy,
                 usage,
+                pinned_stored_bytes: stats.pinned_stored_bytes,
                 error: None,
             }
         }
@@ -1414,8 +1419,14 @@ fn handle_cmd(
             dest,
             legacy,
         } => {
-            let result = if let Some(version) = legacy {
-                version.export_new(&dest).map_err(|e| format!("{e:#}"))
+            let result = if let Some((orig_path, version)) = legacy {
+                let expected_ext = orig_path
+                    .extension()
+                    .and_then(|e| e.to_str())
+                    .unwrap_or("");
+                version
+                    .export_new_with_expected_ext(expected_ext, &dest)
+                    .map_err(|e| format!("{e:#}"))
             } else {
                 (|| -> Result<(), String> {
                     let vault =
@@ -1872,7 +1883,7 @@ pub(crate) fn map_usage_view(
         total_stored_bytes: stats.total_stored_bytes,
         dedup_saved_bytes: stats.dedup_saved_bytes,
         quota_bytes,
-        pinned_exceeds_quota: stats.pinned_exceeds_quota,
+        pinned_exceeds_quota: stats.pinned_exceeds_quota_for(quota_bytes),
         backup_dir_display,
     }
 }
@@ -1925,6 +1936,30 @@ fn civil_from_days(days_since_unix: i64) -> (i64, u32, u32) {
 }
 
 fn export_new_file_safe(src: &Path, dest: &Path) -> Result<(), String> {
+    if let Some(expected_ext) = src
+        .extension()
+        .and_then(|e| e.to_str())
+        .filter(|e| !e.is_empty())
+    {
+        let matches = dest
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case(expected_ext));
+        if !matches {
+            let actual_ext = dest
+                .extension()
+                .and_then(|e| e.to_str())
+                .filter(|e| !e.is_empty());
+            return Err(match actual_ext {
+                Some(actual) => format!(
+                    "该恢复草稿为原始格式副本（.{expected_ext}），不支持直接另存为 .{actual}，请保留 .{expected_ext} 扩展名"
+                ),
+                None => format!(
+                    "该恢复草稿为原始格式副本（.{expected_ext}），请使用 .{expected_ext} 扩展名另存"
+                ),
+            });
+        }
+    }
     let absolute = std::path::absolute(dest).map_err(|e| e.to_string())?;
     let parent_raw = absolute
         .parent()

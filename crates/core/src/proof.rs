@@ -11,6 +11,7 @@ pub enum ProofKind {
     FullWidth,
     RepeatPunct,
     HalfPunct,
+    MixedPunct,
 }
 
 impl ProofKind {
@@ -21,7 +22,13 @@ impl ProofKind {
             ProofKind::FullWidth => "全角字母/数字（应改成半角）",
             ProofKind::RepeatPunct => "重复的中文标点",
             ProofKind::HalfPunct => "中文里混用了半角标点",
+            ProofKind::MixedPunct => "相邻的不同中文标点（仅提示，需人工确认）",
         }
+    }
+
+    /// 是否支持安全自动修正；相邻不同中文标点无法擅自取舍，仅作人工提示。
+    pub fn is_auto_fixable(&self) -> bool {
+        !matches!(self, ProofKind::MixedPunct)
     }
 }
 
@@ -93,10 +100,12 @@ pub fn scan(sheet: &Sheet, rules: &ProofRules) -> Vec<ProofIssue> {
             }
         }
         if hit.is_none() && (rules.repeat_punct || rules.half_punct) {
-            // 单遍字符流滑动窗口同时检测「重复中文标点」与「中文间半角标点」，消除每格两次 `Vec<char>` 堆分配。
+            // 单遍字符流滑动窗口同时检测「重复中文标点」「中文间半角标点」与「相邻不同中文标点（仅提示）」，
+            // 消除每格多次堆分配，并保证可自动修正项优先于仅提示项。
             let mut prev2: Option<char> = None;
             let mut prev1: Option<char> = None;
             let mut first_half: Option<(char, char, char)> = None;
+            let mut first_mixed: Option<(char, char)> = None;
             for ch in text.chars() {
                 if rules.repeat_punct
                     && let Some(p1) = prev1
@@ -104,8 +113,12 @@ pub fn scan(sheet: &Sheet, rules: &ProofRules) -> Vec<ProofIssue> {
                     && is_cjk_punct(ch)
                     && !(p1 == '…' && ch == '…')
                 {
-                    hit = Some((ProofKind::RepeatPunct, format!("{p1}{ch}")));
-                    break;
+                    if p1 == ch {
+                        hit = Some((ProofKind::RepeatPunct, format!("{p1}{ch}")));
+                        break;
+                    } else if first_mixed.is_none() {
+                        first_mixed = Some((p1, ch));
+                    }
                 }
                 if first_half.is_none()
                     && rules.half_punct
@@ -122,10 +135,12 @@ pub fn scan(sheet: &Sheet, rules: &ProofRules) -> Vec<ProofIssue> {
                 prev2 = prev1;
                 prev1 = Some(ch);
             }
-            if hit.is_none()
-                && let Some((a, b, c)) = first_half
-            {
-                hit = Some((ProofKind::HalfPunct, format!("{a}{b}{c}")));
+            if hit.is_none() {
+                if let Some((a, b, c)) = first_half {
+                    hit = Some((ProofKind::HalfPunct, format!("{a}{b}{c}")));
+                } else if let Some((a, b)) = first_mixed {
+                    hit = Some((ProofKind::MixedPunct, format!("{a}{b}")));
+                }
             }
         }
         if let Some((kind, text)) = hit {

@@ -75,4 +75,7 @@ cargo build --release --offline -p app --features wgpu,glow
 - release 版通过 `#![cfg_attr(..., windows_subsystem = "windows")]` 使用 GUI 子系统，双击不弹控制台；若图形初始化或主线程发生异常，会弹出中文提示并记录到 `%LOCALAPPDATA%\CELLAN\crash.log`。
 - `assets/app.ico` 已通过 `build.rs` 内嵌进 `CELLAN.exe` 资源表，分发包中不再附带单独的 `.ico` 文件以免非技术用户误点。
 - `使用说明.txt`、`THIRD_PARTY_NOTICES.txt` 随 exe 一起分发（字体 OFL、Rust 依赖许可）。
-- 目标机器要求：Windows 10/11 x64（优先使用 OpenGL 3.3 `glow` 硬件加速，不支持时自动降级到 `wgpu` DirectX 12 / WARP 软件渲染）。
+- 目标机器要求：Windows 10/11 x64（正式发行版通过 `scripts/publish.ps1` 构建，需 CPU 支持 `x86-64-v3` / AVX2；虚拟机或云桌面需透传对应指令集）。渲染后端选择策略（当同时编译 `wgpu` 与 `glow` 时）：
+  - 显式配置优先级最高：命令行 `--renderer=wgpu|glow|auto` 优先于环境变量 `SC_BACKEND` / `SC_RENDERER`（指定 `wgpu` 或 `glow` 时严格使用对应后端；指定 `WGPU_BACKEND` 时优先 `wgpu` 而不走缓存）。
+  - 默认 `auto` 模式下，若 `ui.ini` 已为当前环境指纹（主机与会话类型）缓存了上次成功启动的后端，则优先尝试该缓存后端，另一个后端作为回退。
+  - 无缓存偏好时：**本地 Windows 桌面**优先尝试 `wgpu`（DirectX 12 / Vulkan），启动失败后自动回退到 OpenGL 3.3（`glow`）；**远程桌面（RDP）**优先尝试 OpenGL 3.3（`glow`），启动失败后再回退到 `wgpu`。

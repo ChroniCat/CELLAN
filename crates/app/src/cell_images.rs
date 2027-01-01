@@ -21,6 +21,29 @@ use std::{
 
 const LIMIT: usize = 32 * 1024 * 1024;
 
+fn format_convert_failed_tail(failed_items: &[(String, String)]) -> String {
+    if failed_items.is_empty() {
+        return String::new();
+    }
+    const MAX_LISTED: usize = 5;
+    let listed: Vec<String> = failed_items
+        .iter()
+        .take(MAX_LISTED)
+        .map(|(target, reason)| format!("{target}：{reason}"))
+        .collect();
+    let extra = if failed_items.len() > MAX_LISTED {
+        format!(" 等共 {} 张", failed_items.len())
+    } else {
+        String::new()
+    };
+    format!(
+        "；{} 张失败已保留原图（{}{}）",
+        failed_items.len(),
+        listed.join("；"),
+        extra
+    )
+}
+
 #[derive(Clone, Debug)]
 pub(crate) enum RemoteImagePeek {
     Blocked,
@@ -972,8 +995,9 @@ impl SheetApp {
             }
             batch_ui::BatchImageEvent::CommitConvert(prepared) => {
                 let origin = batch_ui::BatchImageTab::Convert;
+                let partial_warning = !prepared.failed_items.is_empty();
                 match self.commit_prepared_convert_images(prepared) {
-                    Ok(msg) => dlg.set_commit_success(origin, msg),
+                    Ok(msg) => dlg.set_commit_success_with_warning(origin, msg, partial_warning),
                     Err(err) => dlg.set_commit_error(origin, err),
                 }
                 self.dialogs.data.batch_image_tools = Some(dlg);
@@ -1121,6 +1145,9 @@ impl SheetApp {
             return Err(self.status.clone());
         }
 
+        let failed_tail = format_convert_failed_tail(&prepared.failed_items);
+        let has_failures = !prepared.failed_items.is_empty();
+
         if prepared.direction == sheetcore::image_batch::ConvertDirection::EmbeddedToFloating {
             if prepared.appended_pictures.is_empty() {
                 return Err("没有可转换的图片".into());
@@ -1130,10 +1157,14 @@ impl SheetApp {
                 let emptied = prepared.clear_source_cell.then_some(&coords);
                 self.submit_floated_in_room(sheet, emptied, added, &prepared.intent.label)?;
                 let msg = format!(
-                    "已提交协作生成 {} 张浮动图片，等待主持人确认…",
+                    "已提交协作生成 {} 张浮动图片，等待主持人确认…{failed_tail}",
                     prepared.converted_count
                 );
-                self.status = msg.clone();
+                if has_failures {
+                    self.set_status_warn(&msg);
+                } else {
+                    self.set_status_info(&msg);
+                }
                 return Ok(msg);
             }
             let mut after_pics = self.wb.sheet(sheet).pictures.clone();
@@ -1159,7 +1190,12 @@ impl SheetApp {
                 if prepared.originals_lost > 0 {
                     msg = format!("{msg}（{}）", float_embed::ORIGINAL_NOT_KEPT);
                 }
-                self.status = msg.clone();
+                if has_failures {
+                    msg.push_str(&failed_tail);
+                    self.set_status_warn(&msg);
+                } else {
+                    self.set_status_info(&msg);
+                }
                 return Ok(msg);
             }
             return Err(
@@ -1186,13 +1222,17 @@ impl SheetApp {
                     0 => String::new(),
                     n => format!("；其中 {n} 张{}", float_embed::ORIGINAL_NOT_KEPT),
                 };
-                format!("已将 {count} 张浮动图片转为单元格内嵌图片（单步可撤销）{lost}")
+                format!("已将 {count} 张浮动图片转为单元格内嵌图片（单步可撤销）{lost}{failed_tail}")
             }
             sheetcore::image_batch::ConvertDirection::EmbeddedToFloating => {
-                format!("已将 {count} 张单元格内嵌图片转为浮动图片（单步可撤销）")
+                format!("已将 {count} 张单元格内嵌图片转为浮动图片（单步可撤销）{failed_tail}")
             }
         };
-        self.status = msg.clone();
+        if has_failures {
+            self.set_status_warn(&msg);
+        } else {
+            self.set_status_info(&msg);
+        }
         Ok(msg)
     }
 

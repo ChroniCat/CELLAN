@@ -984,21 +984,88 @@ pub(crate) fn show_note_dialog(
                                     ))
                                     .clicked()
                             {
-                                let _ = ui_ctx.comments_panel.add_custom_phrase(ui_ctx.text.trim());
+                                let outcome = ui_ctx
+                                    .comments_panel
+                                    .try_add_custom_phrase(ui_ctx.text.trim());
+                                ui_ctx.comments_panel.phrase_notice =
+                                    (outcome != comments_panel::AddPhraseOutcome::Added)
+                                        .then_some(outcome);
                             }
                             if ui_kit::compact_button(ui, tr("添加", "Add")).clicked() {
-                                let val =
-                                    std::mem::take(&mut ui_ctx.comments_panel.new_phrase_buf);
-                                let _ = ui_ctx.comments_panel.add_custom_phrase(&val);
+                                let candidate = ui_ctx.comments_panel.new_phrase_buf.clone();
+                                let outcome =
+                                    ui_ctx.comments_panel.try_add_custom_phrase(&candidate);
+                                if outcome == comments_panel::AddPhraseOutcome::Added {
+                                    ui_ctx.comments_panel.new_phrase_buf.clear();
+                                    ui_ctx.comments_panel.phrase_notice = None;
+                                } else {
+                                    ui_ctx.comments_panel.phrase_notice = Some(outcome);
+                                }
                             }
-                            let _ = ui_kit::compact_text_input(
+                            if ui_kit::compact_text_input(
                                 ui,
                                 None,
                                 &mut ui_ctx.comments_panel.new_phrase_buf,
                                 tr("添加自定义常用语…", "Add custom quick phrase…"),
-                            );
+                            )
+                            .changed()
+                            {
+                                ui_ctx.comments_panel.phrase_notice = None;
+                            }
                         });
                     });
+                    let phrase_count = ui_ctx.comments_panel.custom_phrases.len();
+                    let at_cap = phrase_count >= comments_panel::MAX_CUSTOM_COMMENT_PHRASES;
+                    let (notice_text, notice_col) = match ui_ctx.comments_panel.phrase_notice {
+                        Some(comments_panel::AddPhraseOutcome::LimitReached) => (
+                            if en {
+                                format!(
+                                    "Quick phrase limit reached ({phrase_count}/{}). Remove an existing phrase first.",
+                                    comments_panel::MAX_CUSTOM_COMMENT_PHRASES
+                                )
+                            } else {
+                                format!(
+                                    "已达自定义常用语上限（{phrase_count}/{} 条），请先移除旧项后再添加",
+                                    comments_panel::MAX_CUSTOM_COMMENT_PHRASES
+                                )
+                            },
+                            pal.warn_fg,
+                        ),
+                        Some(comments_panel::AddPhraseOutcome::Duplicate) => (
+                            tr("该常用语已存在，无需重复添加", "That quick phrase already exists.")
+                                .to_owned(),
+                            pal.warn_fg,
+                        ),
+                        _ if at_cap => (
+                            if en {
+                                format!(
+                                    "Custom quick phrases: {phrase_count}/{} (limit reached)",
+                                    comments_panel::MAX_CUSTOM_COMMENT_PHRASES
+                                )
+                            } else {
+                                format!(
+                                    "自定义常用语：{phrase_count}/{} 条（已达上限）",
+                                    comments_panel::MAX_CUSTOM_COMMENT_PHRASES
+                                )
+                            },
+                            pal.warn_fg,
+                        ),
+                        _ => (
+                            if en {
+                                format!(
+                                    "Custom quick phrases: {phrase_count}/{}",
+                                    comments_panel::MAX_CUSTOM_COMMENT_PHRASES
+                                )
+                            } else {
+                                format!(
+                                    "自定义常用语：{phrase_count}/{} 条",
+                                    comments_panel::MAX_CUSTOM_COMMENT_PHRASES
+                                )
+                            },
+                            pal.text_weak,
+                        ),
+                    };
+                    ui.label(egui::RichText::new(notice_text).size(11.0).color(notice_col));
                     if !ui_ctx.comments_panel.custom_phrases.is_empty() {
                         let mut del_idx = None;
                         ui.horizontal_wrapped(|ui| {

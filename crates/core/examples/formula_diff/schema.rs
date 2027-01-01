@@ -700,6 +700,8 @@ pub struct CaseRecord {
     #[serde(default)]
     pub isolated: bool,
     #[serde(default)]
+    pub position_sensitive: bool,
+    #[serde(default)]
     pub volatile: bool,
     #[serde(default)]
     pub tol_class: Option<String>,
@@ -733,6 +735,8 @@ pub struct ActualRecord {
     pub result: Option<ValueObj>,
     pub display: Option<String>,
     pub formula_written: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub eval_coord: Option<String>,
     pub spill_shape: [usize; 2],
     pub guard_clean: bool,
     pub spill_truncated: bool,
@@ -853,6 +857,7 @@ pub enum StatefulOp {
     #[serde(rename = "insert_rows")]
     InsertRows {
         sheet: String,
+        #[serde(alias = "row")]
         at: u32, // 1-based
         #[serde(default = "default_one")]
         count: u32,
@@ -860,6 +865,7 @@ pub enum StatefulOp {
     #[serde(rename = "delete_rows")]
     DeleteRows {
         sheet: String,
+        #[serde(alias = "row")]
         at: u32, // 1-based
         #[serde(default = "default_one")]
         count: u32,
@@ -867,6 +873,7 @@ pub enum StatefulOp {
     #[serde(rename = "insert_cols")]
     InsertCols {
         sheet: String,
+        #[serde(alias = "col")]
         at: u32, // 1-based
         #[serde(default = "default_one")]
         count: u32,
@@ -874,6 +881,7 @@ pub enum StatefulOp {
     #[serde(rename = "delete_cols")]
     DeleteCols {
         sheet: String,
+        #[serde(alias = "col")]
         at: u32, // 1-based
         #[serde(default = "default_one")]
         count: u32,
@@ -884,9 +892,9 @@ pub enum StatefulOp {
         range: String,
         #[serde(alias = "by_col")]
         key_col: serde_json::Value, // 1-based sheet col number or column letter ("B")
-        #[serde(default = "default_true")]
+        #[serde(default = "default_true", deserialize_with = "bool_default_true")]
         ascending: bool,
-        #[serde(default)]
+        #[serde(default, deserialize_with = "bool_default_false")]
         has_header: bool,
     },
     #[serde(rename = "copy_paste")]
@@ -901,14 +909,33 @@ pub enum StatefulOp {
     #[serde(rename = "set_row_hidden")]
     SetRowHidden {
         sheet: String,
-        #[serde(default)]
+        #[serde(default, deserialize_with = "vec_or_null")]
         rows: Vec<u32>, // 1-based
         #[serde(default)]
         row: Option<u32>, // 1-based single row convenience
+        #[serde(default)]
+        count: Option<u32>, // optional count when using `row`
         hidden: bool,
         #[serde(default)]
         kind: Option<String>, // "user" (default) | "filter"
     },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RowHiddenKind {
+    User,
+    Filter,
+}
+
+pub fn parse_row_hidden_kind(kind: Option<&str>) -> Result<RowHiddenKind> {
+    let Some(raw) = kind else {
+        return Ok(RowHiddenKind::User);
+    };
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "" | "user" | "manual" => Ok(RowHiddenKind::User),
+        "filter" | "autofilter" => Ok(RowHiddenKind::Filter),
+        other => bail!("unsupported set_row_hidden kind: '{other}' (expected 'user' or 'filter')"),
+    }
 }
 
 fn default_one() -> u32 {
@@ -916,6 +943,18 @@ fn default_one() -> u32 {
 }
 fn default_true() -> bool {
     true
+}
+fn bool_default_true<'de, D>(deserializer: D) -> std::result::Result<bool, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    Ok(Option::<bool>::deserialize(deserializer)?.unwrap_or(true))
+}
+fn bool_default_false<'de, D>(deserializer: D) -> std::result::Result<bool, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    Ok(Option::<bool>::deserialize(deserializer)?.unwrap_or(false))
 }
 fn default_paste_mode() -> String {
     "all".to_string()
@@ -944,11 +983,13 @@ impl<'de> Deserialize<'de> for StatefulStep {
             }
             _ => None,
         };
-        let watch_ranges = match map.get("watch_ranges").or_else(|| map.get("watches")) {
-            Some(v) if !v.is_null() => {
-                Some(serde_json::from_value(v.clone()).map_err(de::Error::custom)?)
-            }
-            _ => None,
+        let watch_ranges = match map
+            .get("watch_ranges")
+            .filter(|v| !v.is_null())
+            .or_else(|| map.get("watches").filter(|v| !v.is_null()))
+        {
+            Some(v) => Some(serde_json::from_value(v.clone()).map_err(de::Error::custom)?),
+            None => None,
         };
         let ops = if let Some(ops_val) = map.get("ops") {
             if ops_val.is_null() {

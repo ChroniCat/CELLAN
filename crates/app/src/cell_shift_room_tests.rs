@@ -5122,6 +5122,7 @@ fn poll_peers_until(
     loop {
         for p in peers.iter_mut() {
             p.poll_net();
+            p.poll_save();
         }
         if cond(peers) {
             return;
@@ -5169,8 +5170,10 @@ fn join_extra_peer(
     if let Some(path) = shared_path {
         app.wb.path = Some(path.to_path_buf());
         app.doc.collab.shared_client_source = Some((app.doc_uid, path.to_path_buf()));
-    } else {
+    } else if baseline.is_some() {
         app.wb.path = Some(env.path(&format!("peer-{site}.xlsx")));
+    } else {
+        app.wb.path = None;
     }
     app.net = Some(crate::net::join(site, name.into(), "doc".into(), addr, "sort".into()).unwrap());
     app.doc.collab.peer = Some(sheetcore::sync::Peer::new(site));
@@ -5229,6 +5232,8 @@ fn collab_sheet_tab_full_permissions_all_ops_converge_across_five_roles_and_dele
 
     let (mut host, mut guest1) = sort_apps_with_baseline(&env, seed_book);
     sheetcore::xlsx::save_atomic(&shared_path, &host.wb).unwrap();
+    host.wb.path = Some(shared_path.clone());
+    host.wb.dirty = false;
     let baseline_copy = sheetcore::xlsx::load(&shared_path).unwrap();
     guest1.wb.path = Some(shared_path.clone());
     guest1.doc.collab.shared_client_source = Some((guest1.doc_uid, shared_path.clone()));
@@ -5251,14 +5256,15 @@ fn collab_sheet_tab_full_permissions_all_ops_converge_across_five_roles_and_dele
         |p| p[2].doc.collab.joined_doc && !p[2].doc.collab.in_snapshot,
     );
 
-    // 1. Both Host and Guest have equal full sheet-tab UI permissions!
+    // 1. Both Host and Guest have equal full sheet-tab UI permissions, and all 6 menu items
+    //    must be explicitly present and enabled!
     assert_eq!(host.sheet_structure_unavailable_reason(), None);
     assert_eq!(guest1.sheet_structure_unavailable_reason(), None);
-    assert!(
-        guest1
-            .tab_ctx_menu_rows(0)
-            .iter()
-            .filter(|r| matches!(
+    let guest_tab_menu = guest1.tab_ctx_menu_rows(0);
+    let guest_sheet_ops: Vec<_> = guest_tab_menu
+        .iter()
+        .filter(|r| {
+            matches!(
                 r.act,
                 Some(
                     crate::ctx_menu_ops::CtxAct::InsertSheet
@@ -5268,9 +5274,50 @@ fn collab_sheet_tab_full_permissions_all_ops_converge_across_five_roles_and_dele
                         | crate::ctx_menu_ops::CtxAct::MoveSheet
                         | crate::ctx_menu_ops::CtxAct::HideSheet
                 )
-            ))
-            .all(|r| r.enabled),
-        "guest must have all sheet-tab menu actions enabled"
+            )
+        })
+        .collect();
+    assert_eq!(
+        guest_sheet_ops.len(),
+        6,
+        "guest sheet-tab context menu must contain all 6 expected actions, got {}",
+        guest_sheet_ops.len()
+    );
+    assert!(
+        guest_sheet_ops
+            .iter()
+            .any(|r| matches!(r.act, Some(crate::ctx_menu_ops::CtxAct::InsertSheet)) && r.enabled),
+        "InsertSheet must be present and enabled on guest"
+    );
+    assert!(
+        guest_sheet_ops
+            .iter()
+            .any(|r| matches!(r.act, Some(crate::ctx_menu_ops::CtxAct::RenameSheet)) && r.enabled),
+        "RenameSheet must be present and enabled on guest"
+    );
+    assert!(
+        guest_sheet_ops
+            .iter()
+            .any(|r| matches!(r.act, Some(crate::ctx_menu_ops::CtxAct::DeleteSheet)) && r.enabled),
+        "DeleteSheet must be present and enabled on guest"
+    );
+    assert!(
+        guest_sheet_ops
+            .iter()
+            .any(|r| matches!(r.act, Some(crate::ctx_menu_ops::CtxAct::CopySheet)) && r.enabled),
+        "CopySheet must be present and enabled on guest"
+    );
+    assert!(
+        guest_sheet_ops
+            .iter()
+            .any(|r| matches!(r.act, Some(crate::ctx_menu_ops::CtxAct::MoveSheet)) && r.enabled),
+        "MoveSheet must be present and enabled on guest"
+    );
+    assert!(
+        guest_sheet_ops
+            .iter()
+            .any(|r| matches!(r.act, Some(crate::ctx_menu_ops::CtxAct::HideSheet)) && r.enabled),
+        "HideSheet must be present and enabled on guest"
     );
 
     // 2. Guest1 adds a sheet
@@ -5426,8 +5473,13 @@ fn collab_sheet_tab_full_permissions_all_ops_converge_across_five_roles_and_dele
         },
     );
 
-    // 9. Late joiners (both blank-invite and shared-file baseline) converge identically!
+    // 9. Late joiners (both genuinely pathless blank-invite takeover and shared-file baseline)
+    //    converge identically!
     let mut late_blank = join_extra_peer(&env, &addr, 4, "LateBlank", None, None);
+    assert!(
+        late_blank.wb.path.is_none(),
+        "LateBlank must stay pathless (path == None) before join to exercise blank takeover"
+    );
     let mut late_shared = join_extra_peer(
         &env,
         &addr,
@@ -5454,19 +5506,88 @@ fn collab_sheet_tab_full_permissions_all_ops_converge_across_five_roles_and_dele
                 && !p[4].doc.collab.in_snapshot
                 && sheet_summary(p[3]) == expected
                 && sheet_summary(p[4]) == expected
+                && p[3].wb.sheets[1].value(0, 0) == Value::Number(10.0)
+                && p[4].wb.sheets[1].value(0, 0) == Value::Number(10.0)
                 && p[3].wb.sheets[2].value(0, 0) == Value::Number(20.0)
                 && p[4].wb.sheets[2].value(0, 0) == Value::Number(20.0)
         },
     );
+    assert!(
+        late_blank.wb.path.is_none(),
+        "LateBlank must remain pathless after blank takeover"
+    );
+    let expected_gamma_3d = host.wb.sheets[1].formula_of(0, 0).map(str::to_owned);
+    assert!(
+        expected_gamma_3d
+            .as_deref()
+            .is_some_and(|f| f == "=SUM('Sales 2026:Gamma'!B1)"),
+        "expected rewritten 3D formula on Gamma!A1, got {expected_gamma_3d:?}"
+    );
+    for (label, peer) in [
+        ("host", &host),
+        ("guest1", &guest1),
+        ("guest2", &guest2),
+        ("late_blank", &late_blank),
+        ("late_shared", &late_shared),
+    ] {
+        assert_eq!(
+            peer.wb.sheets[1].formula_of(0, 0),
+            expected_gamma_3d.as_deref(),
+            "{label}: Gamma 3D formula mismatch"
+        );
+        assert_eq!(
+            peer.wb.sheets[1].value(0, 0),
+            Value::Number(10.0),
+            "{label}: Gamma 3D value mismatch"
+        );
+        assert_eq!(
+            peer.wb.sheets[2].formula_of(0, 0),
+            Some("='Sales 2026'!B1*2"),
+            "{label}: Beta cross-sheet formula mismatch"
+        );
+        assert_eq!(
+            peer.wb.sheets[2].value(0, 0),
+            Value::Number(20.0),
+            "{label}: Beta cross-sheet value mismatch"
+        );
+    }
 
-    // 10. Delegated save coverage & XLSX reopen roundtrip!
+    // 10. Real delegated save initiated from guest1 -> wait for host save + guest1 receipt ->
+    //     reopen the saved disk workbook and assert sheet order, hidden states, and 3D formulas!
+    assert!(
+        guest1.wb.dirty,
+        "guest1 must be dirty before delegated save"
+    );
     assert!(
         guest1.host_receipt_covers_workbook(),
         "guest1 delegated save coverage must stay true after collaborative sheet-tab mutations"
     );
-    let saved_path = env.path("collab-sheet-tab-saved.xlsx");
-    sheetcore::xlsx::save_atomic(&saved_path, &host.wb).unwrap();
-    let mut reopened = sheetcore::xlsx::load(&saved_path).unwrap();
+    guest1.save(false);
+    assert!(
+        guest1.doc.collab.delegated_save_pending.is_some(),
+        "guest1.save(false) must initiate a real delegated save request, status={}",
+        guest1.status
+    );
+    poll_peers_until(
+        &mut [
+            &mut host,
+            &mut guest1,
+            &mut guest2,
+            &mut late_blank,
+            &mut late_shared,
+        ],
+        10000,
+        "guest1 delegated save completes on host and returns receipt to requester",
+        |p| {
+            !p[0].wb.dirty
+                && p[0].tasks.saving.is_none()
+                && !p[1].wb.dirty
+                && p[1].doc.collab.delegated_save_pending.is_none()
+        },
+    );
+    assert_eq!(guest1.status, "原文件已同步保存");
+
+    let mut reopened = sheetcore::xlsx::load(&shared_path).unwrap();
     sheetcore::formula::recalc_all(&mut reopened);
     let reopened_summary: Vec<(String, bool)> = reopened
         .sheets
@@ -5474,6 +5595,16 @@ fn collab_sheet_tab_full_permissions_all_ops_converge_across_five_roles_and_dele
         .map(|s| (s.name.clone(), s.is_hidden()))
         .collect();
     assert_eq!(reopened_summary, sheet_summary(&host));
+    assert_eq!(
+        reopened.sheets[1].formula_of(0, 0),
+        expected_gamma_3d.as_deref(),
+        "reopened file must preserve rewritten 3D SUM formula on Gamma"
+    );
+    assert_eq!(reopened.sheets[1].value(0, 0), Value::Number(10.0));
+    assert_eq!(
+        reopened.sheets[2].formula_of(0, 0),
+        Some("='Sales 2026'!B1*2")
+    );
     assert_eq!(reopened.sheets[2].value(0, 0), Value::Number(20.0));
 
     late_shared.leave_session();

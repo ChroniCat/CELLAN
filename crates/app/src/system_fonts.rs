@@ -356,10 +356,43 @@ pub(super) enum LoaderMsg {
     LoadWorkbookFonts(Vec<String>, egui::Context),
 }
 
+/// 未命中（无可用系统字体文件）的字体名有界负缓存上限，防止进程生命周期内无上限累积未知字体名。
+const MAX_TRIED_NEGATIVE_CACHE: usize = 256;
+
+#[derive(Default)]
+struct BoundedTriedCache {
+    set: HashSet<String>,
+    order: std::collections::VecDeque<String>,
+}
+
+impl BoundedTriedCache {
+    fn insert(&mut self, key: String) -> bool {
+        if !self.set.insert(key.clone()) {
+            return false;
+        }
+        self.order.push_back(key);
+        while self.order.len() > MAX_TRIED_NEGATIVE_CACHE {
+            if let Some(evicted) = self.order.pop_front() {
+                self.set.remove(&evicted);
+            }
+        }
+        true
+    }
+
+    #[cfg(test)]
+    fn iter(&self) -> impl Iterator<Item = &String> {
+        self.set.iter()
+    }
+}
+
 static LOADED: OnceLock<Mutex<HashMap<String, WorkbookFaces>>> = OnceLock::new();
 static READY_TO_INSTALL: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-static TRIED: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
+static TRIED: OnceLock<Mutex<BoundedTriedCache>> = OnceLock::new();
 static ASYNC_LOADER: OnceLock<std::sync::mpsc::Sender<LoaderMsg>> = OnceLock::new();
+
+fn tried_cache() -> &'static Mutex<BoundedTriedCache> {
+    TRIED.get_or_init(|| Mutex::new(BoundedTriedCache::default()))
+}
 
 fn loaded() -> &'static Mutex<HashMap<String, WorkbookFaces>> {
     LOADED.get_or_init(|| Mutex::new(HashMap::new()))
@@ -936,11 +969,11 @@ pub fn begin_frame(ctx: &egui::Context) {
 }
 
 /// 后台异步加载工作簿引用的系统字体（避免在 UI 主线程同步读盘 20MB+ `.ttc`/`.ttf`）。
-/// 已尝试过的字体（含不存在的系统字体）记入 `TRIED`，避免每 30 帧重复触发文件 I/O。
+/// 已尝试过的未命中字体记入有界负缓存 `TRIED`，避免每 30 帧重复触发文件 I/O 且不随进程长期增长。
 pub fn request_async(names: &[String], ctx: &egui::Context) {
     let mut to_load = Vec::new();
     {
-        let Ok(mut tried) = TRIED.get_or_init(|| Mutex::new(HashSet::new())).lock() else {
+        let Ok(mut tried) = tried_cache().lock() else {
             return;
         };
         let already = loaded().lock().ok();
@@ -950,6 +983,9 @@ pub fn request_async(names: &[String], ctx: &egui::Context) {
                 continue;
             }
             if already.as_ref().is_some_and(|m| m.contains_key(&key)) {
+                continue;
+            }
+            if file_candidates(n).is_empty() {
                 tried.insert(key);
                 continue;
             }
@@ -1115,13 +1151,7 @@ fn ensure_inner(names: &[String], publish_version: bool) -> bool {
             .ok()
             .is_some_and(|m| m.contains_key(&key));
         if already {
-            if let Ok(mut t) = TRIED.get_or_init(|| Mutex::new(HashSet::new())).lock() {
-                t.insert(key);
-            }
             continue;
-        }
-        if let Ok(mut t) = TRIED.get_or_init(|| Mutex::new(HashSet::new())).lock() {
-            t.insert(key.clone());
         }
         if let Some((data, index)) = load(n) {
             if log {
@@ -1146,6 +1176,8 @@ fn ensure_inner(names: &[String], publish_version: bool) -> bool {
                 }
             };
             newly_loaded.push((key, WorkbookFaces { regular_arc, bold_arc }));
+        } else if let Ok(mut t) = tried_cache().lock() {
+            t.insert(key);
         }
     }
     if newly_loaded.is_empty() {
@@ -1971,5 +2003,47 @@ mod tests {
                 }
             }
         });
+    }
+}
+
+#[cfg(test)]
+mod m5p3b_tests {
+    use super::*;
+
+    #[test]
+    fn m5p3b_1024_unknown_font_negative_cache_is_bounded() {
+        let _env = crate::test_env::TestEnv::new("m5p3b-1024-font-neg-cache");
+        let ctx = egui::Context::default();
+        let prefix = "m5p3bunknownfont";
+
+        for batch in 0..6u32 {
+            let names: Vec<String> = (0..100u32)
+                .map(|i| format!("{prefix}{batch:02}x{i:03}"))
+                .collect();
+            assert!(
+                names.iter().all(|n| file_candidates(n).is_empty()),
+                "synthetic font names must have no file candidates"
+            );
+            request_async(&names, &ctx);
+        }
+
+        let sync_names: Vec<String> = (0..200u32)
+            .map(|i| format!("{prefix}sync{i:03}"))
+            .collect();
+        assert!(!ensure(&sync_names));
+
+        let retained = TRIED
+            .get()
+            .and_then(|m| m.lock().ok())
+            .map_or(0, |guard| {
+                guard.iter().filter(|k| k.starts_with(prefix)).count()
+            });
+        assert!(
+            retained <= 256,
+            "unknown font negative cache must stay bounded across repeated batches, retained={retained} of 800"
+        );
+
+        let _ = ensure(&["宋体".to_string()]);
+        assert!(!ensure(&["宋体".to_string()]));
     }
 }

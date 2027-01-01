@@ -18,11 +18,9 @@ param(
     [ValidateSet('excel', 'wps', 'both')]
     [string]$Engine = 'both',
 
-    [Parameter(Mandatory = $true)]
-    [string]$Plan,
+    [string]$Plan = '',
 
-    [Parameter(Mandatory = $true)]
-    [string]$OutDir,
+    [string]$OutDir = '',
 
     [ValidateRange(10, 3600)]
     [int]$TimeoutSeconds = 180
@@ -184,9 +182,9 @@ function Convert-ColIndexToLetters {
     $s = ''
     $n = $Col
     while ($n -gt 0) {
-        $rem = ($n - 1) % 26
-        $s = [char](65 + $rem) + $s
-        $n = [math]::Floor(($n - 1) / 26)
+        $rem = [int](($n - 1) % 26)
+        $s = [char][int](65 + $rem) + $s
+        $n = [int][math]::Floor(($n - 1) / 26)
     }
     return $s
 }
@@ -206,6 +204,233 @@ function Ensure-LeadingEq {
     $t = $Formula.Trim()
     if (-not $t.StartsWith('=')) { return '=' + $t }
     return $t
+}
+
+function Resolve-PlanWorkbookPath {
+    param(
+        [Parameter(Mandatory = $true)][string]$PlanPath,
+        [string]$WorkbookSpec = '',
+        [string]$WorkingDirectory = ''
+    )
+    if ([string]::IsNullOrWhiteSpace($WorkbookSpec)) {
+        return $null
+    }
+    $trimmed = $WorkbookSpec.Trim()
+    if ([System.IO.Path]::IsPathRooted($trimmed)) {
+        if (Test-Path -LiteralPath $trimmed -PathType Leaf) {
+            return (Resolve-Path -LiteralPath $trimmed).Path
+        }
+        throw "Stateful plan workbook not found: '$trimmed' (checked absolute path: '$trimmed')"
+    }
+    $planFull = if (Test-Path -LiteralPath $PlanPath) {
+        (Resolve-Path -LiteralPath $PlanPath).Path
+    } else {
+        [System.IO.Path]::GetFullPath($PlanPath)
+    }
+    $planDir = Split-Path -Parent $planFull
+    $planCandidate = [System.IO.Path]::GetFullPath((Join-Path $planDir $trimmed))
+    if (Test-Path -LiteralPath $planCandidate -PathType Leaf) {
+        return (Resolve-Path -LiteralPath $planCandidate).Path
+    }
+    $baseCwd = if ([string]::IsNullOrWhiteSpace($WorkingDirectory)) { (Get-Location).Path } else { $WorkingDirectory }
+    $cwdCandidate = [System.IO.Path]::GetFullPath((Join-Path $baseCwd $trimmed))
+    if (Test-Path -LiteralPath $cwdCandidate -PathType Leaf) {
+        return (Resolve-Path -LiteralPath $cwdCandidate).Path
+    }
+    throw "Stateful plan workbook not found: '$trimmed' (searched plan directory '$planCandidate' and working directory '$cwdCandidate')"
+}
+
+function Resolve-SortAscending {
+    param([object]$Op)
+    if ($null -ne $Op -and $Op.PSObject.Properties['ascending'] -and $null -ne $Op.ascending) {
+        return [bool]$Op.ascending
+    }
+    return $true
+}
+
+function Resolve-RowHiddenKind {
+    param([object]$Op)
+    $raw = $null
+    if ($null -ne $Op -and $Op.PSObject.Properties['kind'] -and $null -ne $Op.kind) {
+        $raw = ([string]$Op.kind).Trim().ToLowerInvariant()
+    }
+    if ([string]::IsNullOrEmpty($raw) -or $raw -eq 'user' -or $raw -eq 'manual') {
+        return 'user'
+    }
+    if ($raw -eq 'filter' -or $raw -eq 'autofilter') {
+        return 'filter'
+    }
+    throw "Unsupported set_row_hidden kind: '$raw' (expected 'user' or 'filter')"
+}
+
+function Resolve-StepWatchConfig {
+    param(
+        [object]$PlanObj,
+        [object]$Step = $null
+    )
+    $wRanges = $null
+    if ($null -ne $Step) {
+        if ($Step.PSObject.Properties['watch_ranges'] -and $null -ne $Step.watch_ranges) {
+            $wRanges = @($Step.watch_ranges)
+        } elseif ($Step.PSObject.Properties['watches'] -and $null -ne $Step.watches) {
+            $wRanges = @($Step.watches)
+        }
+    }
+    if ($null -eq $wRanges) {
+        if ($null -ne $PlanObj -and $PlanObj.PSObject.Properties['watch_ranges'] -and $null -ne $PlanObj.watch_ranges) {
+            $wRanges = @($PlanObj.watch_ranges)
+        } elseif ($null -ne $PlanObj -and $PlanObj.PSObject.Properties['watches'] -and $null -ne $PlanObj.watches) {
+            $wRanges = @($PlanObj.watches)
+        } else {
+            $wRanges = @()
+        }
+    }
+
+    $anchors = $null
+    if ($null -ne $Step -and $Step.PSObject.Properties['watch'] -and $null -ne $Step.watch) {
+        $anchors = @($Step.watch)
+    }
+    if ($null -eq $anchors) {
+        if ($null -ne $PlanObj -and $PlanObj.PSObject.Properties['watch'] -and $null -ne $PlanObj.watch) {
+            $anchors = @($PlanObj.watch)
+        } else {
+            $anchors = @()
+        }
+    }
+
+    return [ordered]@{
+        watch_ranges = $wRanges
+        watch = $anchors
+    }
+}
+
+function Get-SheetRowVisibilityState {
+    param([hashtable]$StateMap, [string]$SheetName)
+    $key = $SheetName.ToLowerInvariant()
+    if (-not $StateMap.ContainsKey($key)) {
+        $StateMap[$key] = @{
+            user_hidden    = New-Object 'System.Collections.Generic.HashSet[int]'
+            filter_hidden  = New-Object 'System.Collections.Generic.HashSet[int]'
+            helper_col     = 702  # Column ZZ
+            helper_max_row = 0
+        }
+    }
+    return $StateMap[$key]
+}
+
+function Shift-RowHiddenState {
+    param([hashtable]$SheetState, [int]$AtRow, [int]$Delta)
+    if ($null -eq $SheetState -or $Delta -eq 0) { return }
+    foreach ($setName in @('user_hidden', 'filter_hidden')) {
+        $oldSet = $SheetState[$setName]
+        $newSet = New-Object 'System.Collections.Generic.HashSet[int]'
+        foreach ($r in $oldSet) {
+            if ($Delta -gt 0) {
+                if ($r -ge $AtRow) { [void]$newSet.Add($r + $Delta) }
+                else { [void]$newSet.Add($r) }
+            } else {
+                $delCount = -$Delta
+                if ($r -lt $AtRow) { [void]$newSet.Add($r) }
+                elseif ($r -ge ($AtRow + $delCount)) { [void]$newSet.Add($r - $delCount) }
+            }
+        }
+        $SheetState[$setName] = $newSet
+    }
+}
+
+function Sync-SheetRowVisibility {
+    param(
+        [object]$Worksheet,
+        [hashtable]$SheetState,
+        [int[]]$TouchedUserRows = @(),
+        [bool]$UserHiddenVal = $true,
+        [bool]$ChangedFilter = $false
+    )
+    $hasFilter = ($SheetState.filter_hidden.Count -gt 0)
+    if (-not $ChangedFilter -and -not $hasFilter) {
+        foreach ($rn in $TouchedUserRows) {
+            $rRng = $Worksheet.Range("${rn}:${rn}")
+            $er = $rRng.EntireRow
+            try { $er.Hidden = $UserHiddenVal } finally { Release-ComObj $er; Release-ComObj $rRng }
+        }
+        return
+    }
+
+    foreach ($fr in $SheetState.filter_hidden) {
+        if ($fr -le 1) {
+            throw "AutoFilter cannot filter-hide row 1 (header row)"
+        }
+    }
+
+    $colL = Convert-ColIndexToLetters ([int]$SheetState.helper_col)
+
+    if ($ChangedFilter) {
+        try {
+            if ($Worksheet.AutoFilterMode) { $Worksheet.AutoFilterMode = $false }
+        } catch { }
+
+        if ($hasFilter) {
+            $maxRow = [math]::Max(2, [int]$SheetState.helper_max_row)
+            foreach ($fr in $SheetState.filter_hidden) { if ($fr -gt $maxRow) { $maxRow = $fr } }
+            foreach ($ur in $SheetState.user_hidden)   { if ($ur -gt $maxRow) { $maxRow = $ur } }
+
+            $hdrCell = $Worksheet.Range("${colL}1")
+            try { $hdrCell.Value2 = '__CELLAN_AF__' } finally { Release-ComObj $hdrCell }
+            for ($r = 2; $r -le $maxRow; $r++) {
+                $flag = if ($SheetState.filter_hidden.Contains($r)) { 'HIDE' } else { 'SHOW' }
+                $hc = $Worksheet.Range("${colL}${r}")
+                try { $hc.Value2 = $flag } finally { Release-ComObj $hc }
+            }
+            $afRng = $Worksheet.Range("${colL}1:${colL}${maxRow}")
+            try { [void]$afRng.AutoFilter(1, 'SHOW') } finally { Release-ComObj $afRng }
+            $SheetState.helper_max_row = $maxRow
+        } elseif ($SheetState.helper_max_row -gt 0) {
+            $clrRng = $Worksheet.Range("${colL}1:${colL}$($SheetState.helper_max_row)")
+            try { $clrRng.ClearContents() } finally { Release-ComObj $clrRng }
+            $SheetState.helper_max_row = 0
+        }
+
+        # Re-apply manual user-hidden rows on top of AutoFilter state
+        foreach ($ur in $SheetState.user_hidden) {
+            $rRng = $Worksheet.Range("${ur}:${ur}")
+            $er = $rRng.EntireRow
+            try { $er.Hidden = $true } finally { Release-ComObj $er; Release-ComObj $rRng }
+        }
+    } else {
+        # Active filter exists, and a manual user hide/unhide occurred
+        foreach ($rn in $TouchedUserRows) {
+            if ($UserHiddenVal) {
+                $rRng = $Worksheet.Range("${rn}:${rn}")
+                $er = $rRng.EntireRow
+                try { $er.Hidden = $true } finally { Release-ComObj $er; Release-ComObj $rRng }
+            } elseif (-not $SheetState.filter_hidden.Contains($rn)) {
+                $rRng = $Worksheet.Range("${rn}:${rn}")
+                $er = $rRng.EntireRow
+                try { $er.Hidden = $false } finally { Release-ComObj $er; Release-ComObj $rRng }
+            }
+        }
+    }
+}
+
+function Get-OrCreateWorksheet {
+    param([object]$Workbook, [string]$Name)
+    $sheets = $Workbook.Worksheets
+    try {
+        try {
+            return $sheets.Item($Name)
+        } catch {
+            $last = $sheets.Item($sheets.Count)
+            try {
+                $added = $sheets.Add([System.Type]::Missing, $last)
+                $added.Name = $Name
+                return $added
+            } finally {
+                Release-ComObj $last
+            }
+        }
+    } finally {
+        Release-ComObj $sheets
+    }
 }
 
 function Decode-ComScalar {
@@ -296,7 +521,13 @@ function Set-CellTyped {
 }
 
 function Execute-StatefulOp {
-    param([object]$Workbook, [object]$Op, [bool]$UseFormula2)
+    param(
+        [object]$Workbook,
+        [object]$Op,
+        [bool]$UseFormula2,
+        [hashtable]$RowVisibilityState = $null
+    )
+    if ($null -eq $RowVisibilityState) { $RowVisibilityState = @{} }
     $opKind = [string]$Op.op
     $ws = $null
     try {
@@ -365,6 +596,10 @@ function Execute-StatefulOp {
                 $rng = $ws.Range("${at}:$($at + $cnt - 1)")
                 $er = $rng.EntireRow
                 try { [void]$er.Insert(-4121) } finally { Release-ComObj $er; Release-ComObj $rng }
+                $stKey = ([string]$Op.sheet).ToLowerInvariant()
+                if ($RowVisibilityState.ContainsKey($stKey)) {
+                    Shift-RowHiddenState -SheetState $RowVisibilityState[$stKey] -AtRow $at -Delta $cnt
+                }
             }
             'delete_rows' {
                 $at = if ($Op.PSObject.Properties['row'] -and $null -ne $Op.row) { [int]$Op.row } else { [int]$Op.at }
@@ -372,6 +607,10 @@ function Execute-StatefulOp {
                 $rng = $ws.Range("${at}:$($at + $cnt - 1)")
                 $er = $rng.EntireRow
                 try { [void]$er.Delete(-4162) } finally { Release-ComObj $er; Release-ComObj $rng }
+                $stKey = ([string]$Op.sheet).ToLowerInvariant()
+                if ($RowVisibilityState.ContainsKey($stKey)) {
+                    Shift-RowHiddenState -SheetState $RowVisibilityState[$stKey] -AtRow $at -Delta (-$cnt)
+                }
             }
             'insert_cols' {
                 $at = if ($Op.PSObject.Properties['col'] -and $null -ne $Op.col) { [int]$Op.col } else { [int]$Op.at }
@@ -398,7 +637,8 @@ function Execute-StatefulOp {
                 $keyColL = Convert-ColIndexToLetters $keyColIdx
                 $topRow = [int]$rng.Row
                 $keyRng = $ws.Range("${keyColL}${topRow}")
-                $order = if ([bool]$Op.ascending) { 1 } else { 2 }  # xlAscending=1, xlDescending=2
+                $isAsc = Resolve-SortAscending -Op $Op
+                $order = if ($isAsc) { 1 } else { 2 }  # xlAscending=1, xlDescending=2
                 $hdr = if ($Op.PSObject.Properties['has_header'] -and [bool]$Op.has_header) { 1 } else { 2 }  # xlYes=1, xlNo=2
                 try {
                     [void]$rng.Sort(
@@ -413,17 +653,28 @@ function Execute-StatefulOp {
             }
             'set_row_hidden' {
                 $hiddenVal = [bool]$Op.hidden
+                $kind = Resolve-RowHiddenKind -Op $Op
                 $rowNums = New-Object System.Collections.ArrayList
                 if ($Op.PSObject.Properties['rows'] -and $null -ne $Op.rows) {
                     foreach ($rn in $Op.rows) { [void]$rowNums.Add([int]$rn) }
-                } elseif ($Op.PSObject.Properties['row'] -and $null -ne $Op.row) {
+                }
+                if ($Op.PSObject.Properties['row'] -and $null -ne $Op.row) {
                     $cnt = if ($Op.PSObject.Properties['count'] -and $null -ne $Op.count) { [int]$Op.count } else { 1 }
                     for ($k = 0; $k -lt $cnt; $k++) { [void]$rowNums.Add([int]$Op.row + $k) }
                 }
-                foreach ($rn in $rowNums) {
-                    $rRng = $ws.Range("${rn}:${rn}")
-                    $er = $rRng.EntireRow
-                    try { $er.Hidden = $hiddenVal } finally { Release-ComObj $er; Release-ComObj $rRng }
+                $sheetState = Get-SheetRowVisibilityState -StateMap $RowVisibilityState -SheetName ([string]$Op.sheet)
+                if ($kind -eq 'filter') {
+                    foreach ($rn in $rowNums) {
+                        if ($hiddenVal) { [void]$sheetState.filter_hidden.Add([int]$rn) }
+                        else { [void]$sheetState.filter_hidden.Remove([int]$rn) }
+                    }
+                    Sync-SheetRowVisibility -Worksheet $ws -SheetState $sheetState -ChangedFilter $true
+                } else {
+                    foreach ($rn in $rowNums) {
+                        if ($hiddenVal) { [void]$sheetState.user_hidden.Add([int]$rn) }
+                        else { [void]$sheetState.user_hidden.Remove([int]$rn) }
+                    }
+                    Sync-SheetRowVisibility -Worksheet $ws -SheetState $sheetState -TouchedUserRows ([int[]]$rowNums.ToArray([int])) -UserHiddenVal $hiddenVal -ChangedFilter $false
                 }
             }
             default {
@@ -448,16 +699,10 @@ function Capture-Snapshot {
     )
     $cellsMap = [ordered]@{}
 
-    # 1) Watch ranges (alias: watches)
-    $wRanges = if ($Step -and $null -ne $Step.watch_ranges) {
-        $Step.watch_ranges
-    } elseif ($PlanObj.PSObject.Properties['watch_ranges'] -and $null -ne $PlanObj.watch_ranges) {
-        $PlanObj.watch_ranges
-    } elseif ($PlanObj.PSObject.Properties['watches'] -and $null -ne $PlanObj.watches) {
-        $PlanObj.watches
-    } else {
-        @()
-    }
+    # 1) Watch ranges & explicit anchors (honoring per-step overrides & `watches` alias)
+    $watchCfg = Resolve-StepWatchConfig -PlanObj $PlanObj -Step $Step
+    $wRanges = $watchCfg.watch_ranges
+    $anchors = $watchCfg.watch
 
     foreach ($wr in $wRanges) {
         $sName = [string]$wr.sheet
@@ -506,8 +751,7 @@ function Capture-Snapshot {
     }
 
     # 2) Explicit anchor watches (including is_array spill matrices)
-    $anchors = if ($Step -and $null -ne $Step.watch) { $Step.watch } else { $PlanObj.watch }
-    if ($null -ne $anchors) {
+    if ($null -ne $anchors -and $anchors.Count -gt 0) {
         foreach ($w in $anchors) {
             $sName = [string]$w.sheet
             $cAddr = [string]$w.cell
@@ -516,6 +760,7 @@ function Capture-Snapshot {
             try {
                 $r0 = [int]$aCell.Row
                 $c0 = [int]$aCell.Column
+                $normAddr = "$(Convert-ColIndexToLetters $c0)$r0"
                 $rawF = if ($UseFormula2) { $aCell.Formula2 } else { $aCell.Formula }
                 $fStr = if ($rawF -is [string] -and $rawF.StartsWith('=')) { $rawF } else { $null }
 
@@ -536,7 +781,7 @@ function Capture-Snapshot {
                     $resVal = Decode-ComScalar -Raw $aCell.Value2 -Sheet $ws -Row $r0 -Col $c0
                 } else {
                     $endA1 = "$(Convert-ColIndexToLetters ($c0 + $spillC - 1))$($r0 + $spillR - 1)"
-                    $arrRng = $ws.Range("${cAddr}:${endA1}")
+                    $arrRng = $ws.Range("${normAddr}:${endA1}")
                     try {
                         $av = $arrRng.Value2
                         $aLbR = $av.GetLowerBound(0); $aLbC = $av.GetLowerBound(1)
@@ -551,7 +796,7 @@ function Capture-Snapshot {
                         $resVal = [ordered]@{ type = 'array'; rows = $spillR; cols = $spillC; value = $rowsList }
                     } finally { Release-ComObj $arrRng }
                 }
-                $cellsMap["${sName}!${cAddr}"] = [ordered]@{ formula = $fStr; result = $resVal; spilled = $false }
+                $cellsMap["${sName}!${normAddr}"] = [ordered]@{ formula = $fStr; result = $resVal; spilled = $false }
             } finally {
                 Release-ComObj $aCell; Release-ComObj $ws
             }
@@ -571,7 +816,12 @@ function Capture-Snapshot {
 }
 
 function Run-StatefulEngine {
-    param([string]$EngineName, [array]$Plans, [string]$OutDirectory)
+    param(
+        [string]$EngineName,
+        [array]$Plans,
+        [string]$OutDirectory,
+        [string]$PlanPath = ''
+    )
     $jsonlPath = Join-Path $OutDirectory ("snapshots_${EngineName}.jsonl")
     $metaPath  = Join-Path $OutDirectory ("snapshots_${EngineName}.meta.json")
     $sw = [System.Diagnostics.Stopwatch]::StartNew()
@@ -644,23 +894,42 @@ function Run-StatefulEngine {
 
         foreach ($planObj in $Plans) {
             $wb = $null
+            $rowVisState = @{}
             try {
-                if ($planObj.PSObject.Properties['workbook'] -and $planObj.workbook -and (Test-Path -LiteralPath ([string]$planObj.workbook))) {
-                    $wb = $workbooks.Open([string]$planObj.workbook, 0, $true, [Type]::Missing, 'placeholder', 'placeholder', $true)
+                $wbSpec = if ($planObj.PSObject.Properties['workbook'] -and $null -ne $planObj.workbook) { [string]$planObj.workbook } else { '' }
+                $resolvedWb = $null
+                if (-not [string]::IsNullOrWhiteSpace($wbSpec)) {
+                    $resolvedWb = Resolve-PlanWorkbookPath -PlanPath $PlanPath -WorkbookSpec $wbSpec
+                    $wb = $workbooks.Open($resolvedWb, 0, $true, [Type]::Missing, 'placeholder', 'placeholder', $true)
                 } else {
                     $wb = $workbooks.Add()
                 }
                 try { $app.Calculation = -4105 } catch { }
                 try { $wb.ForceFullCalculation = $false } catch { }
+                if ($planObj.PSObject.Properties['date_system'] -and -not [string]::IsNullOrWhiteSpace([string]$planObj.date_system)) {
+                    $ds = ([string]$planObj.date_system).Trim().ToLowerInvariant()
+                    if ($ds -eq '1904' -or $ds -eq 'd1904') { $wb.Date1904 = $true }
+                    elseif ($ds -eq '1900' -or $ds -eq 'd1900') { $wb.Date1904 = $false }
+                }
 
                 $useF2 = [bool]$meta.formula2_supported
+                $openedExistingWb = ($null -ne $resolvedWb)
+
+                if ($planObj.PSObject.Properties['names'] -and $null -ne $planObj.names) {
+                    foreach ($nm in $planObj.names) {
+                        $nf = Ensure-LeadingEq ([string]$nm.formula)
+                        [void]$wb.Names.Add([string]$nm.name, $nf)
+                    }
+                }
 
                 # Build inline sheets
                 if ($planObj.PSObject.Properties['sheets'] -and $null -ne $planObj.sheets) {
                     $firstSheetUsed = $false
                     foreach ($shDef in $planObj.sheets) {
                         $ws = $null
-                        if (-not $firstSheetUsed) {
+                        if ($openedExistingWb) {
+                            $ws = Get-OrCreateWorksheet -Workbook $wb -Name ([string]$shDef.name)
+                        } elseif (-not $firstSheetUsed) {
                             $ws = $wb.Worksheets.Item(1)
                             $ws.Name = [string]$shDef.name
                             $firstSheetUsed = $true
@@ -679,30 +948,48 @@ function Run-StatefulEngine {
                                     finally { Release-ComObj $cObj }
                                 }
                             }
+                            $sheetState = Get-SheetRowVisibilityState -StateMap $rowVisState -SheetName ([string]$shDef.name)
+                            $initUserRows = New-Object System.Collections.ArrayList
                             if ($shDef.PSObject.Properties['hidden_rows'] -and $null -ne $shDef.hidden_rows) {
                                 foreach ($hr in $shDef.hidden_rows) {
-                                    $rRng = $ws.Range("${hr}:${hr}"); $er = $rRng.EntireRow
-                                    try { $er.Hidden = $true } finally { Release-ComObj $er; Release-ComObj $rRng }
+                                    [void]$sheetState.user_hidden.Add([int]$hr)
+                                    [void]$initUserRows.Add([int]$hr)
                                 }
+                            }
+                            $hasInitFilter = $false
+                            if ($shDef.PSObject.Properties['filter_hidden_rows'] -and $null -ne $shDef.filter_hidden_rows) {
+                                foreach ($fr in $shDef.filter_hidden_rows) {
+                                    [void]$sheetState.filter_hidden.Add([int]$fr)
+                                    $hasInitFilter = $true
+                                }
+                            }
+                            if ($hasInitFilter) {
+                                Sync-SheetRowVisibility -Worksheet $ws -SheetState $sheetState -ChangedFilter $true
+                            } elseif ($initUserRows.Count -gt 0) {
+                                Sync-SheetRowVisibility -Worksheet $ws -SheetState $sheetState -TouchedUserRows ([int[]]$initUserRows.ToArray([int])) -UserHiddenVal $true -ChangedFilter $false
                             }
                         } finally { Release-ComObj $ws }
                     }
                 }
 
-                # Initial recalculation + step 0 snapshot
+                # Initial recalculation + step 0 snapshot (skip synthetic step 0 when plan defines explicit step 0)
                 Invoke-AppRecalc -App $app -CalcMethod ([ref]$calcMethod) -TimeoutSec $TimeoutSeconds
-                [void]$snapshots.Add((Capture-Snapshot -Workbook $wb -PlanObj $planObj -EngineName $EngineName -StepNum 0 -StepName 'initial' -UseFormula2 $useF2 -HasSpillSupported ([bool]$meta.has_spill_supported)))
+                $stepList = if ($planObj.PSObject.Properties['steps'] -and $null -ne $planObj.steps) { @($planObj.steps) } else { @() }
+                $hasExplicitStep0 = ($stepList.Count -gt 0) -and ([int]$stepList[0].step -eq 0) -and (-not ($stepList[0].PSObject.Properties['ops'] -and $null -ne $stepList[0].ops -and @($stepList[0].ops).Count -gt 0)) -and (-not ($stepList[0].PSObject.Properties['op'] -and $stepList[0].op))
+                if (-not $hasExplicitStep0) {
+                    [void]$snapshots.Add((Capture-Snapshot -Workbook $wb -PlanObj $planObj -EngineName $EngineName -StepNum 0 -StepName 'initial' -UseFormula2 $useF2 -HasSpillSupported ([bool]$meta.has_spill_supported)))
+                }
 
                 # Execute each step
-                foreach ($st in $planObj.steps) {
+                foreach ($st in $stepList) {
                     $stNum = [int]$st.step
                     $stName = if ($st.PSObject.Properties['name'] -and $st.name) { [string]$st.name } elseif ($st.PSObject.Properties['label']) { [string]$st.label } else { "step_$stNum" }
                     if ($st.PSObject.Properties['ops'] -and $null -ne $st.ops) {
                         foreach ($op in $st.ops) {
-                            Execute-StatefulOp -Workbook $wb -Op $op -UseFormula2 $useF2
+                            Execute-StatefulOp -Workbook $wb -Op $op -UseFormula2 $useF2 -RowVisibilityState $rowVisState
                         }
                     } elseif ($st.PSObject.Properties['op'] -and $st.op) {
-                        Execute-StatefulOp -Workbook $wb -Op $st -UseFormula2 $useF2
+                        Execute-StatefulOp -Workbook $wb -Op $st -UseFormula2 $useF2 -RowVisibilityState $rowVisState
                     }
                     Invoke-AppRecalc -App $app -CalcMethod ([ref]$calcMethod) -TimeoutSec $TimeoutSeconds
                     [void]$snapshots.Add((Capture-Snapshot -Workbook $wb -PlanObj $planObj -EngineName $EngineName -StepNum $stNum -Step $st -StepName $stName -UseFormula2 $useF2 -HasSpillSupported ([bool]$meta.has_spill_supported)))
@@ -735,20 +1022,41 @@ function Run-StatefulEngine {
     return $meta
 }
 
-# Entry point
-$planAbs = (Resolve-Path -LiteralPath $Plan).Path
-if (-not (Test-Path -LiteralPath $OutDir)) { New-Item -ItemType Directory -Path $OutDir -Force | Out-Null }
-$outAbs = (Resolve-Path -LiteralPath $OutDir).Path
+# Entry point (skipped when dot-sourced for unit testing helper functions)
+if ($MyInvocation.InvocationName -ne '.') {
+    if ([string]::IsNullOrWhiteSpace($Plan)) {
+        throw 'Missing required parameter: -Plan'
+    }
+    if ([string]::IsNullOrWhiteSpace($OutDir)) {
+        throw 'Missing required parameter: -OutDir'
+    }
+    $planAbs = (Resolve-Path -LiteralPath $Plan).Path
+    if (-not (Test-Path -LiteralPath $OutDir)) { New-Item -ItemType Directory -Path $OutDir -Force | Out-Null }
+    $outAbs = (Resolve-Path -LiteralPath $OutDir).Path
 
-$inputHashes = [ordered]@{
-    plan = if ($planAbs) { Get-CellanOfficeInputHash $planAbs } else { $null }
-}
-$rawJson = [System.IO.File]::ReadAllText($planAbs, [System.Text.Encoding]::UTF8) | ConvertFrom-Json
-$plans = if ($rawJson -is [System.Array]) { $rawJson } else { @($rawJson) }
+    $inputHashes = [ordered]@{
+        plan = if ($planAbs) { Get-CellanOfficeInputHash $planAbs } else { $null }
+    }
+    $rawJson = [System.IO.File]::ReadAllText($planAbs, [System.Text.Encoding]::UTF8) | ConvertFrom-Json
+    $plans = if ($rawJson -is [System.Array]) {
+        $rawJson
+    } elseif ($rawJson.PSObject.Properties['plans'] -and $rawJson.plans -is [System.Array]) {
+        $rawJson.plans
+    } else {
+        @($rawJson)
+    }
 
-$engines = if ($Engine -eq 'both') { @('excel', 'wps') } else { @($Engine) }
-foreach ($eng in $engines) {
-    Write-Output "[stateful_oracle] Running $eng on $($plans.Count) plans..."
-    $m = Run-StatefulEngine -EngineName $eng -Plans $plans -OutDirectory $outAbs
-    Write-Output "[stateful_oracle] ${eng}: available=$($m.available) version=$($m.engine_version) snapshots=$($m.snapshot_count) private=$($m.new_private_instance) duration_ms=$($m.duration_ms)"
+    # Validate & pre-resolve every specified plan workbook before launching COM
+    foreach ($pObj in $plans) {
+        if ($pObj.PSObject.Properties['workbook'] -and -not [string]::IsNullOrWhiteSpace([string]$pObj.workbook)) {
+            $null = Resolve-PlanWorkbookPath -PlanPath $planAbs -WorkbookSpec ([string]$pObj.workbook)
+        }
+    }
+
+    $engines = if ($Engine -eq 'both') { @('excel', 'wps') } else { @($Engine) }
+    foreach ($eng in $engines) {
+        Write-Output "[stateful_oracle] Running $eng on $($plans.Count) plans..."
+        $m = Run-StatefulEngine -EngineName $eng -Plans $plans -OutDirectory $outAbs -PlanPath $planAbs
+        Write-Output "[stateful_oracle] ${eng}: available=$($m.available) version=$($m.engine_version) snapshots=$($m.snapshot_count) private=$($m.new_private_instance) duration_ms=$($m.duration_ms)"
+    }
 }

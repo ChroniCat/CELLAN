@@ -163,7 +163,17 @@ fn m5p2c_957_full_frame_can_inspect_and_answer_the_right_approval() {
                 break;
             }
         }
-        for needle in ["只读附带", "Reports_Q4", "隔离边界", "Python 脚本源码"] {
+        let expected_needles: [&str; 4] = if n == 0 {
+            ["只读附带", "Reports_Q4", "隔离边界", "Python 脚本源码"]
+        } else {
+            [
+                "Read-only attachments",
+                "Reports_Q4",
+                "Isolation boundary",
+                "Python Script Source",
+            ]
+        };
+        for needle in expected_needles {
             assert!(
                 inspected.contains(needle),
                 "{needle} unreachable at {w}x{h}: {inspected}"

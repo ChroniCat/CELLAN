@@ -1499,20 +1499,64 @@ impl SheetApp {
                                 pop_mode = if pop_mode == 2 { 0 } else { 2 };
                             }
 
-                            if ui_kit::small_on(ui, Icon::FontGrow, false, tr("增大字号", "Increase Font Size")).clicked() {
+                            if ui_kit::small_icon_action(
+                                ui,
+                                Icon::FontGrow,
+                                tr("增大字号", "Increase Font Size"),
+                                None,
+                            )
+                            .clicked()
+                            {
                                 act = Some("GrowFont".into());
                             }
-                            if ui_kit::small_on(ui, Icon::FontShrink, false, tr("减小字号", "Decrease Font Size")).clicked() {
+                            if ui_kit::small_icon_action(
+                                ui,
+                                Icon::FontShrink,
+                                tr("减小字号", "Decrease Font Size"),
+                                None,
+                            )
+                            .clicked()
+                            {
                                 act = Some("ShrinkFont".into());
                             }
                             paint_mini_sep(ui);
-                            if ui_kit::text_toggle(ui, "B", cur.bold, tr("加粗", "Bold"), true, false, false).clicked() {
+                            if ui_kit::text_toggle_named(
+                                ui,
+                                "B",
+                                cur.bold,
+                                tr("加粗", "Bold"),
+                                true,
+                                false,
+                                false,
+                            )
+                            .clicked()
+                            {
                                 act = Some("Bold".into());
                             }
-                            if ui_kit::text_toggle(ui, "I", cur.italic, tr("倾斜", "Italic"), false, true, false).clicked() {
+                            if ui_kit::text_toggle_named(
+                                ui,
+                                "I",
+                                cur.italic,
+                                tr("倾斜", "Italic"),
+                                false,
+                                true,
+                                false,
+                            )
+                            .clicked()
+                            {
                                 act = Some("Italic".into());
                             }
-                            if ui_kit::text_toggle(ui, "U", cur.underline, tr("下划线", "Underline"), false, false, true).clicked() {
+                            if ui_kit::text_toggle_named(
+                                ui,
+                                "U",
+                                cur.underline,
+                                tr("下划线", "Underline"),
+                                false,
+                                false,
+                                true,
+                            )
+                            .clicked()
+                            {
                                 act = Some("Underline".into());
                             }
                         });
@@ -1522,7 +1566,12 @@ impl SheetApp {
                             ui.spacing_mut().item_spacing.x = 1.5;
                             // Fill color split
                             let fill_c = Color32::from_rgb(self.clipboard.last_fill_color[0], self.clipboard.last_fill_color[1], self.clipboard.last_fill_color[2]);
-                            let fc_r = ui_kit::color_button(ui, Icon::Fill, fill_c, tr("填充颜色", "Fill Color"));
+                            let fc_r = ui_kit::color_button_named(
+                                ui,
+                                Icon::Fill,
+                                fill_c,
+                                tr("填充颜色", "Fill Color"),
+                            );
                             if fc_r.clicked() {
                                 apply_fill_direct = true;
                             }
@@ -1547,7 +1596,12 @@ impl SheetApp {
 
                             // Font color split
                             let font_c = Color32::from_rgb(self.clipboard.last_font_color[0], self.clipboard.last_font_color[1], self.clipboard.last_font_color[2]);
-                            let fcr = ui_kit::color_button(ui, Icon::FontColor, font_c, tr("字体颜色", "Font Color"));
+                            let fcr = ui_kit::color_button_named(
+                                ui,
+                                Icon::FontColor,
+                                font_c,
+                                tr("字体颜色", "Font Color"),
+                            );
                             if fcr.clicked() {
                                 apply_font_direct = true;
                             }
@@ -1571,28 +1625,77 @@ impl SheetApp {
                             }
 
                             paint_mini_sep(ui);
-                            if ui_kit::small_on(ui, Icon::Border, false, tr("应用边框", "Borders")).clicked() {
+                            if ui_kit::small_icon_action(
+                                ui,
+                                Icon::Border,
+                                tr("应用边框", "Borders"),
+                                None,
+                            )
+                            .clicked()
+                            {
                                 act = Some("BordersDefault".into());
                             }
                             paint_mini_sep(ui);
-                            if ui_kit::small_on(ui, Icon::AlignL, cur.halign == 1, tr("左对齐", "Align Left")).clicked() {
+                            if ui_kit::small_icon_action(
+                                ui,
+                                Icon::AlignL,
+                                tr("左对齐", "Align Left"),
+                                Some(cur.halign == 1),
+                            )
+                            .clicked()
+                            {
                                 act = Some("AlignLeft".into());
                             }
-                            if ui_kit::small_on(ui, Icon::AlignC, cur.halign == 2, tr("居中", "Center")).clicked() {
+                            if ui_kit::small_icon_action(
+                                ui,
+                                Icon::AlignC,
+                                tr("居中", "Center"),
+                                Some(cur.halign == 2),
+                            )
+                            .clicked()
+                            {
                                 act = Some("AlignCenter".into());
                             }
-                            if ui_kit::small_on(ui, Icon::AlignR, cur.halign == 3, tr("右对齐", "Align Right")).clicked() {
+                            if ui_kit::small_icon_action(
+                                ui,
+                                Icon::AlignR,
+                                tr("右对齐", "Align Right"),
+                                Some(cur.halign == 3),
+                            )
+                            .clicked()
+                            {
                                 act = Some("AlignRight".into());
                             }
                             paint_mini_sep(ui);
                             let merge_checked = self.ctl_state("MergeCenter").checked;
-                            if ui_kit::small_on(ui, Icon::Merge, merge_checked, tr("合并居中", "Merge & Center")).clicked() {
+                            if ui_kit::small_icon_action(
+                                ui,
+                                Icon::Merge,
+                                tr("合并居中", "Merge & Center"),
+                                Some(merge_checked),
+                            )
+                            .clicked()
+                            {
                                 act = Some("MergeCenter".into());
                             }
-                            if ui_kit::small_on(ui, Icon::Percent, cur.format.contains('%'), tr("百分比", "Percent Style")).clicked() {
+                            if ui_kit::small_icon_action(
+                                ui,
+                                Icon::Percent,
+                                tr("百分比", "Percent Style"),
+                                Some(cur.format.contains('%')),
+                            )
+                            .clicked()
+                            {
                                 act = Some("PercentStyle".into());
                             }
-                            if ui_kit::small_on(ui, Icon::Comma, cur.format.contains("#,##0"), tr("千分位", "Comma Style")).clicked() {
+                            if ui_kit::small_icon_action(
+                                ui,
+                                Icon::Comma,
+                                tr("千分位", "Comma Style"),
+                                Some(cur.format.contains("#,##0")),
+                            )
+                            .clicked()
+                            {
                                 act = Some("CommaStyle".into());
                             }
                         });

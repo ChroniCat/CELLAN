@@ -65,6 +65,28 @@ POSITION_SENSITIVE_FUNCTIONS = {
     "AGGREGATE",
 }
 
+# Dynamic-reference functions whose target cells cannot be inferred solely from static direct cell refs
+DYNAMIC_REF_FUNCTIONS = {
+    "OFFSET",
+    "INDIRECT",
+    "SHEET",
+    "SHEETS",
+    "CELL",
+    "INFO",
+}
+
+# Functions with required callback/reducer parameter names (distinguished from numeric rate `lambda` in EXPON.DIST)
+CALLBACK_PARAM_FUNCTIONS: Dict[str, Tuple[str, ...]] = {
+    "MAP": ("lambda",),
+    "REDUCE": ("lambda",),
+    "SCAN": ("lambda",),
+    "BYROW": ("lambda",),
+    "BYCOL": ("lambda",),
+    "MAKEARRAY": ("lambda",),
+    "GROUPBY": ("function",),
+    "PIVOTBY": ("function",),
+}
+
 # Functions whose primary behavior returns a dynamic array (multi-cell spill)
 DYNAMIC_ARRAY_FUNCTIONS = {
     "SEQUENCE",
@@ -604,6 +626,273 @@ def read_json(path: Path) -> Any:
     return json.loads(path.read_text(encoding="utf-8-sig"))
 
 
+_QUOTED_LIT_RE = re.compile(r'"(?:[^"]|"")*"|\'(?:[^\']|\'\')*\'')
+_DOUBLE_QUOTED_RE = re.compile(r'"((?:[^"]|"")*)"')
+_SINGLE_CALL_RE = re.compile(r"(?<![A-Za-z0-9_.])(?:_XLFN\.|_XLWS\.)?SINGLE\s*\(", re.IGNORECASE)
+_ZERO_ARG_POS_FN_RE = re.compile(
+    r"(?<![A-Za-z0-9_.])(?:_XLFN\.|_XLWS\.)?(?:ROW|COLUMN|SHEET)\s*\(\s*\)",
+    re.IGNORECASE,
+)
+_ONE_ARG_CELL_RE = re.compile(
+    r"(?<![A-Za-z0-9_.])(?:_XLFN\.|_XLWS\.)?CELL\s*\([^,)]*\)",
+    re.IGNORECASE,
+)
+_INDIRECT_CALL_RE = re.compile(
+    r"(?<![A-Za-z0-9_.])(?:_XLFN\.|_XLWS\.)?INDIRECT\s*\(",
+    re.IGNORECASE,
+)
+_REL_R1C1_RE = re.compile(r"(?:R\[|C\[|\bRC(?![0-9]))", re.IGNORECASE)
+_QUALIFIED_REF_RE = re.compile(
+    r'(?:[A-Za-z_][A-Za-z0-9_.]*|""|\'\')!(?:\$?[A-Za-z]{1,3}\$?\d+(?::\$?[A-Za-z]{1,3}\$?\d+)?)',
+)
+_UNQUALIFIED_A1_RE = re.compile(
+    r"(?<![A-Za-z0-9_!.$])\$?([A-Za-z]{1,3})\$?([1-9][0-9]*)(?![A-Za-z0-9_.(])"
+)
+
+
+def is_position_sensitive_formula(formula: str) -> bool:
+    """Return True if evaluating `formula` at a different sheet/row/col can change its result.
+
+    Covers implicit intersection (`@` / `SINGLE()`), 0-arg `ROW()`/`COLUMN()`/`SHEET()`,
+    1-arg `CELL(...)`, active-sheet or relative-R1C1 `INDIRECT(...)`, and unqualified cell
+    references on the active sheet. String literals and quoted sheet names are ignored.
+    """
+    stripped = _QUOTED_LIT_RE.sub('""', formula)
+    if "@" in stripped:
+        return True
+    if _SINGLE_CALL_RE.search(stripped):
+        return True
+    if _ZERO_ARG_POS_FN_RE.search(stripped):
+        return True
+    if _ONE_ARG_CELL_RE.search(stripped):
+        return True
+    if _INDIRECT_CALL_RE.search(stripped):
+        lits = [m.replace('""', '"') for m in _DOUBLE_QUOTED_RE.findall(formula)]
+        if not lits or any(("!" not in lit) or _REL_R1C1_RE.search(lit) for lit in lits):
+            return True
+    no_qual = _QUALIFIED_REF_RE.sub(" ", stripped)
+    for m in _UNQUALIFIED_A1_RE.finditer(no_qual):
+        col_s, row_s = m.group(1).upper(), int(m.group(2))
+        if row_s <= 1048576 and (len(col_s) < 3 or col_s <= "XFD"):
+            return True
+    return False
+
+
+def _is_non_default_target_coord(sheet: Optional[str], cell: Optional[str]) -> bool:
+    if sheet is not None and sheet.strip() and sheet.strip().lower() != "eval":
+        return True
+    if cell is not None and cell.strip():
+        norm_cell = cell.strip().upper().replace("$", "")
+        if norm_cell != "A1":
+            return True
+    return False
+
+
+def split_top_level_call_args(formula: str) -> Tuple[str, List[str]]:
+    """Parse `=FN(arg0, arg1, ...)` into `(FN_UPPER, [raw_arg0, ...])`, preserving empty args."""
+    s = strip_leading_eq(formula).strip()
+    m = re.match(r"^([A-Za-z_][A-Za-z0-9_.]*)\s*\(", s)
+    if not m or not s.endswith(")"):
+        raise ValueError(f"Not a top-level function call: {formula!r}")
+    fn = re.sub(r"^(?:_XLFN\.|_XLWS\.|_XLPM\.)+", "", m.group(1).upper())
+    body = s[m.end() : -1]
+    if not body.strip():
+        return fn, []
+    args: List[str] = []
+    buf: List[str] = []
+    depth_paren = 0
+    depth_brace = 0
+    in_dquote = False
+    in_squote = False
+    i = 0
+    while i < len(body):
+        ch = body[i]
+        if in_dquote:
+            buf.append(ch)
+            if ch == '"':
+                if i + 1 < len(body) and body[i + 1] == '"':
+                    buf.append('"')
+                    i += 2
+                    continue
+                in_dquote = False
+            i += 1
+            continue
+        if in_squote:
+            buf.append(ch)
+            if ch == "'":
+                if i + 1 < len(body) and body[i + 1] == "'":
+                    buf.append("'")
+                    i += 2
+                    continue
+                in_squote = False
+            i += 1
+            continue
+        if ch == '"':
+            in_dquote = True
+            buf.append(ch)
+        elif ch == "'":
+            in_squote = True
+            buf.append(ch)
+        elif ch == "(":
+            depth_paren += 1
+            buf.append(ch)
+        elif ch == ")":
+            depth_paren -= 1
+            buf.append(ch)
+        elif ch == "{":
+            depth_brace += 1
+            buf.append(ch)
+        elif ch == "}":
+            depth_brace -= 1
+            buf.append(ch)
+        elif ch == "," and depth_paren == 0 and depth_brace == 0:
+            args.append("".join(buf).strip())
+            buf = []
+        else:
+            buf.append(ch)
+        i += 1
+    args.append("".join(buf).strip())
+    return fn, args
+
+
+def resolve_sweep_param_plan(entry: Dict[str, Any]) -> Dict[str, Any]:
+    """Compute positional argument slots for sweep generation, preserving leading
+    optional prefix slots (e.g. `REDUCE([initial_value],array,lambda)`) and trailing
+    required callback parameters (e.g. `MAP(array1,[array2,…],lambda)`).
+    """
+    fn = entry["name"].upper()
+    params = entry.get("params") or []
+    if not params:
+        return {
+            "baseline_slots": [],
+            "optional_slots": None,
+            "omitted_prefix_slots": None,
+            "injectable_indices": [],
+        }
+
+    req_indices = [i for i, p in enumerate(params) if not p["optional"]]
+    if not req_indices:
+        baseline_slots = [params[0]]
+        optional_slots = params[:2] if len(params) >= 2 else None
+        omitted_prefix_slots = None
+    elif fn == "IF":
+        baseline_slots = list(params[:2])
+        optional_slots = list(params[:3]) if len(params) >= 3 else None
+        omitted_prefix_slots = None
+    else:
+        last_req = req_indices[-1]
+        baseline_slots = []
+        skipped_mid_opt_indices: List[int] = []
+        has_leading_nonvar_opt = False
+        for i in range(last_req + 1):
+            p = params[i]
+            if p["optional"] and p["variadic"]:
+                # Middle variadic optional (e.g. `[array2,…]` in `MAP(array1,[array2,…],lambda)`)
+                skipped_mid_opt_indices.append(i)
+                continue
+            if p["optional"] and i < req_indices[0]:
+                has_leading_nonvar_opt = True
+            baseline_slots.append(p)
+
+        omitted_prefix_slots = list(baseline_slots) if has_leading_nonvar_opt else None
+        paired_variadic_fns = {
+            "IFS", "SWITCH", "GETPIVOTDATA", "SUMIFS", "COUNTIFS",
+            "AVERAGEIFS", "MAXIFS", "MINIFS", "SORTBY",
+        }
+        if skipped_mid_opt_indices:
+            # Include the first skipped middle optional slot right before trailing required params
+            first_mid = skipped_mid_opt_indices[0]
+            optional_slots = []
+            for i in range(last_req + 1):
+                p = params[i]
+                if p["optional"] and p["variadic"] and i != first_mid:
+                    continue
+                optional_slots.append(p)
+        elif len(params) > last_req + 1 and fn not in paired_variadic_fns:
+            optional_slots = list(baseline_slots) + [params[last_req + 1]]
+        else:
+            optional_slots = None
+
+    injectable_indices = [
+        idx
+        for idx, slot in enumerate(baseline_slots[:3])
+        if not slot.get("is_callback")
+    ]
+    return {
+        "baseline_slots": baseline_slots,
+        "optional_slots": optional_slots,
+        "omitted_prefix_slots": omitted_prefix_slots,
+        "injectable_indices": injectable_indices,
+    }
+
+
+def validate_sweep_call(entry: Dict[str, Any], formula: str) -> Optional[str]:
+    """Validate that a generated sweep call satisfies arity and required callback presence.
+    Returns `None` when valid, or an error description string on violation.
+    """
+    fn = entry["name"].upper()
+    params = entry.get("params") or []
+    try:
+        call_fn, args = split_top_level_call_args(formula)
+    except ValueError as exc:
+        return str(exc)
+    if call_fn != fn:
+        return f"Expected call to {fn}, got {call_fn}"
+
+    req_params = [p for p in params if not p["optional"]]
+    has_variadic = any(p["variadic"] for p in params)
+    has_leading_nonvar_opt = bool(
+        params and params[0]["optional"] and not params[0]["variadic"] and req_params
+    )
+
+    if has_leading_nonvar_opt:
+        min_arity = len(params) if not has_variadic else (max(i for i, p in enumerate(params) if not p["optional"]) + 1)
+    else:
+        min_arity = len(req_params)
+    if fn == "IF":
+        min_arity = 2
+
+    if len(args) < min_arity:
+        return f"{fn} has {len(args)} args, expected at least {min_arity}: {formula}"
+    if not has_variadic and len(args) > len(params):
+        return f"{fn} has {len(args)} args, expected at most {len(params)}: {formula}"
+
+    # Required non-leading-optional slots must not be empty
+    if has_leading_nonvar_opt:
+        for i, p in enumerate(params[: len(args)]):
+            if not p["optional"] and not args[i]:
+                return f"{fn} missing required arg {i} ({p['name']}): {formula}"
+
+    # Validate callback presence & LAMBDA parameter arity
+    if fn in ("REDUCE", "SCAN", "MAP", "BYROW", "BYCOL", "MAKEARRAY"):
+        cb = args[-1] if args else ""
+        try:
+            cb_fn, cb_args = split_top_level_call_args("=" + cb)
+        except ValueError:
+            return f"{fn} trailing callback is not a LAMBDA call: {cb!r} in {formula}"
+        if cb_fn != "LAMBDA":
+            return f"{fn} trailing callback must be LAMBDA, got {cb_fn}: {formula}"
+        if fn in ("REDUCE", "SCAN", "MAKEARRAY"):
+            expected_lam_args = 3  # 2 params + body
+        elif fn in ("BYROW", "BYCOL"):
+            expected_lam_args = 2  # 1 param + body
+        else:  # MAP: N arrays -> N params + body
+            expected_lam_args = len(args)  # (len(args) - 1) params + 1 body
+        if len(cb_args) != expected_lam_args:
+            return (
+                f"{fn} LAMBDA arity mismatch: expected {expected_lam_args} args "
+                f"({expected_lam_args - 1} params + body), got {len(cb_args)} in {formula}"
+            )
+    elif fn == "GROUPBY":
+        if len(args) < 3 or not args[2]:
+            return f"GROUPBY missing required function reducer at arg 2: {formula}"
+    elif fn == "PIVOTBY":
+        if len(args) < 4 or not args[3]:
+            return f"PIVOTBY missing required function reducer at arg 3: {formula}"
+
+    return None
+
+
 def parse_fncat_catalog(repo_root: Path) -> List[Dict[str, Any]]:
     """Parse crates/core/src/formula/fncat.rs to extract all documented functions,
     categories, and argument signatures.
@@ -636,7 +925,12 @@ def parse_fncat_catalog(repo_root: Path) -> List[Dict[str, Any]]:
         # Parse parameter list inside parens
         m = re.match(r"^[A-Z0-9_.]+\((.*)\)$", sig)
         raw_params = m.group(1).strip() if m else ""
-        params = _parse_sig_params(raw_params)
+        params = _parse_sig_params(raw_params, fn_name=name)
+        req_indices = [i for i, p in enumerate(params) if not p["optional"]]
+        has_opt_prefix = bool(
+            req_indices and any(params[i]["optional"] for i in range(req_indices[-1]))
+        )
+        has_req_trailing_cb = bool(req_indices and params[req_indices[-1]]["is_callback"])
         entries.append(
             {
                 "name": name,
@@ -644,6 +938,8 @@ def parse_fncat_catalog(repo_root: Path) -> List[Dict[str, Any]]:
                 "signature": sig,
                 "description": desc,
                 "params": params,
+                "has_optional_prefix": has_opt_prefix,
+                "has_required_trailing_callback": has_req_trailing_cb,
                 "volatile": name in VOLATILE_FUNCTIONS,
                 "is_array": name in DYNAMIC_ARRAY_FUNCTIONS,
                 "modern_or_ext": name in MODERN_OR_EXTENSION_FUNCTIONS,
@@ -654,9 +950,10 @@ def parse_fncat_catalog(repo_root: Path) -> List[Dict[str, Any]]:
     return entries
 
 
-def _parse_sig_params(raw: str) -> List[Dict[str, Any]]:
+def _parse_sig_params(raw: str, fn_name: str = "") -> List[Dict[str, Any]]:
     if not raw:
         return []
+    cb_names = CALLBACK_PARAM_FUNCTIONS.get(fn_name.upper(), ())
     parts = [p.strip() for p in raw.split(",") if p.strip()]
     params: List[Dict[str, Any]] = []
     for p in parts:
@@ -668,7 +965,14 @@ def _parse_sig_params(raw: str) -> List[Dict[str, Any]]:
             if params:
                 params[-1]["variadic"] = True
             continue
-        params.append({"name": cleaned, "optional": optional, "variadic": variadic})
+        params.append(
+            {
+                "name": cleaned,
+                "optional": optional,
+                "variadic": variadic,
+                "is_callback": cleaned.lower() in cb_names,
+            }
+        )
     return params
 
 
