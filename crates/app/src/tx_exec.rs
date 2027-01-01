@@ -4435,13 +4435,14 @@ impl SheetApp {
         self.commit_sandbox_cell_batch(combined, label)
     }
 
+    /// Track which edits the shared writer can confirm even when the member
+    /// also owns a local copy. Only that copy's own save can clear its dirty flag.
     pub(crate) fn is_delegated_or_live_remote_guest(&self) -> bool {
         self.doc.collab.peer.is_some()
             && crate::collab_session::is_live_collab_guest_session(
                 self.net.as_ref(),
                 &self.doc.collab,
             )
-            && (self.is_delegated_collab_client() || self.wb.path.is_none())
     }
 
     /// Whether the room gets the cells, formats and merges of the edit being made, now or after

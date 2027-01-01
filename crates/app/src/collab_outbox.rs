@@ -402,6 +402,10 @@ impl CollabOutbox {
         acked >= self.required_batch_ack
     }
 
+    pub(crate) fn required_batch_ack(&self) -> u64 {
+        self.required_batch_ack
+    }
+
     pub(crate) fn note_cells_sent(&mut self, ts: u64) {
         self.newest_cell_ts = self.newest_cell_ts.max(ts);
     }

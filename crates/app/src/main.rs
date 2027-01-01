@@ -3868,18 +3868,6 @@ impl SheetApp {
     pub(crate) fn confirm_export_path(path: &std::path::Path) -> anyhow::Result<Option<sheetcore::xlsx::SaveTarget>> { doc_io::save::confirm_export_path(path) }
     fn confirm_bound_export(target: sheetcore::xlsx::SaveTarget) -> Option<sheetcore::xlsx::SaveTarget> { doc_io::save::confirm_bound_export(target) }
     fn pick_save_path(wb: &Workbook, offer_text: bool) -> Result<Option<sheetcore::xlsx::SaveTarget>, String> { doc_io::save::pick_save_path(wb, offer_text) }
-    fn start_document_save(
-        wb: &mut Workbook,
-        tasks: &mut DocumentTasks,
-        diagnostic: Option<&sheetcore::xlsx::LoadDiag>,
-        force_dialog: bool,
-        other_paths: &[PathBuf],
-        host: Option<(String, u64, Option<(u64, usize)>)>,
-        generation: u64,
-        deps: Option<std::sync::Arc<sheetcore::formula::deps::Deps>>,
-    ) -> Result<String, String> {
-        doc_io::save::start_document_save(wb, tasks, diagnostic, force_dialog, other_paths, host, generation, deps)
-    }
     fn start_document_save_to(
         wb: &mut Workbook,
         tasks: &mut DocumentTasks,
@@ -19027,7 +19015,7 @@ impl frame_pipeline::FramePipelineHost for SheetApp {
         self.show_my_templates(ctx);
         self.advance_save_and_exit(ctx);
         mandatory_update::expire_unconfirmed_saves(
-            self.doc_uid, &mut self.doc.collab, &mut self.workspace.tabs, &mut self.status,
+            self.doc_uid, &mut self.doc.collab, &mut self.doc.load, &mut self.workspace.tabs, &mut self.status,
         );
         ctx.request_repaint_after(std::time::Duration::from_millis(250));
 

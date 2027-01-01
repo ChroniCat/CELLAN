@@ -270,11 +270,13 @@ fn autosave_guest_writes_its_local_copy_without_writing_host_original() {
 }
 
 #[test]
+// Keep the registered test name. Check the local write before the other
+// participant polls, then check that the shared writer saved the same edits.
 fn deferred_ctrl_s_saves_only_the_parked_guests_local_copy() {
     check_guest_copy_save(true);
 }
 
-fn join_local_workbook_copy(
+pub(super) fn join_local_workbook_copy(
     env: &crate::test_env::TestEnv,
     initial: &Workbook,
     deferred: bool,
@@ -330,6 +332,7 @@ fn check_guest_copy_save(deferred: bool) {
     assert_eq!(sheetcore::xlsx::load(&original).unwrap().sheet(0).value(0, 0), Value::Number(1.0));
     if deferred {
         assert!(!parked(&guest, 0).core.tasks.manual_save_queued);
+        assert!(parked(&guest, 0).state.collab.delegated_save_pending.is_some());
         guest.switch_tab(0);
         // A second Ctrl+S during an in-flight write uses the ordinary manual
         // queue. Parking must also let that request finish on the local copy.
@@ -350,7 +353,54 @@ fn check_guest_copy_save(deferred: bool) {
         assert_eq!(sheetcore::xlsx::load(&local).unwrap().sheet(0).value(0, 0), Value::Number(102.0));
         assert_eq!(sheetcore::xlsx::load(&original).unwrap().sheet(0).value(0, 0), Value::Number(1.0));
         guest.switch_tab(0);
+        assert!(guest.doc.collab.delegated_save_pending.is_some(), "{}", guest.status);
+        let end = Instant::now() + Duration::from_secs(12);
+        while guest.doc.collab.delegated_save_pending.is_some() {
+            host.poll_net();
+            host.poll_save();
+            host.tick_autosave(None);
+            guest.poll_net();
+            assert!(Instant::now() < end, "{} / {}", host.status, guest.status);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(guest.doc.collab.last_host_saved_hhmm.is_some());
+        assert_eq!(sheetcore::xlsx::load(&original).unwrap().sheet(0).value(0, 0), Value::Number(102.0));
     }
+    guest.leave_session();
+    host.leave_session();
+}
+
+#[test]
+fn shared_save_rejection_survives_copy_success_and_preserves_local_chart_deletions() {
+    let env = crate::test_env::TestEnv::new("shared-rejected-before-copy");
+    let (mut host, mut guest, original, local) = join_local_workbook_copy(&env, &book(1.), true);
+    host.app.autosave = false;
+    guest.begin_edit(Some("76".into()));
+    guest.save(false);
+    assert!(guest.doc.collab.delegated_save_pending.is_some() && guest.tasks.saving.is_some());
+    guest.net.as_ref().unwrap().inject_event_for_test(net::NetEvent::SaveRejected {
+        reason: "原件暂时不可写".into(),
+    });
+    guest.poll_net();
+    assert!(guest.doc.collab.delegated_save_pending.is_none());
+    wait_for_background_saves(&mut guest);
+    assert_eq!(guest.status, "本地副本已保存");
+    assert!(guest.doc.load.notice.as_ref().is_some_and(|n| {
+        n.tag == Some("shared_original_unsaved") && n.detail.contains("原件暂时不可写")
+    }));
+    assert_eq!(sheetcore::xlsx::load(&local).unwrap().sheet(0).value(0, 0), Value::Number(76.));
+    assert_eq!(sheetcore::xlsx::load(&original).unwrap().sheet(0).value(0, 0), Value::Number(1.));
+    let name = guest.wb.sheet(0).name.clone();
+    let deletion = ("xl/drawings/drawing1.xml".into(), "xl/charts/chart1.xml".into());
+    guest.wb.sheet_mut(0).deleted_charts.push(deletion.clone());
+    crate::doc_io::save::receive_host_save_with_receipts(
+        &mut *guest, u64::MAX, u64::MAX, Some(42), None,
+        Some(sheetcore::sync::OoxmlChartSaveReceipt {
+            assigned_parts: Vec::new(),
+            cleared_deleted: vec![(name, deletion.0.clone(), deletion.1.clone())],
+        }),
+    );
+    assert!(guest.wb.sheet(0).deleted_charts.contains(&deletion));
     guest.leave_session();
     host.leave_session();
 }

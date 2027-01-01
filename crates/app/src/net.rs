@@ -11780,11 +11780,6 @@ impl Net {
         }
     }
 
-    /// Host: put a save request behind the edits still waiting for the UI.
-    pub(crate) fn requeue_save_request(&self, site: u32, name: String) {
-        let _ = self.evt_tx.send(NetEvent::SaveRequested { site, name });
-    }
-
     /// The watermark a save has to reach to cover every edit this member made so far.
     pub(crate) fn needed_save_watermark(&self) -> u64 {
         self.min_saved_watermark.load(Ordering::Acquire)
@@ -11795,18 +11790,17 @@ impl Net {
     }
 
     /// 客户端请求宿主代为将权威合并状态写入共享原文件
-    pub fn request_save(&self) {
-        if self.hosting {
-            return;
+    pub fn request_save(&self) -> bool {
+        if self.hosting || !self.is_live() {
+            return false;
         }
         {
             let _room = lock_unpoison(&self.connected_room_id);
             self.requested_watermark.store(self.needed_save_watermark(), Ordering::Release);
         }
         let msg = Msg::SaveReq { site: self.site };
-        if let Ok(s) = serde_json::to_string(&msg) {
-            let _ = self.cmd.send(Cmd::Broadcast(s));
-        }
+        serde_json::to_string(&msg)
+            .is_ok_and(|s| self.cmd.send(Cmd::Broadcast(s)).is_ok())
     }
 
     /// Gen 6 访客请求宿主开启编辑审计（`strict == false`）或升级严格防篡改模式（`strict == true`）。

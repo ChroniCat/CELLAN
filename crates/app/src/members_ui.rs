@@ -1145,13 +1145,13 @@ pub(crate) fn show(
                 } else {
                     let sub = if !state.has_file_path {
                         tr(
-                            "你的修改实时同步至主持人原文件 · 仅访问此单个表格（Ctrl+S 可另存本地副本）",
-                            "Edits sync live to the host's workbook · Press Ctrl+S to save a local copy",
+                            "仅可访问主持人共享的此工作簿，修改实时同步。按 Ctrl+S 保存共享原件，按 Ctrl+Shift+S 另存副本。",
+                            "You can only access this workbook shared by the host. Edits sync live. Ctrl+S saves the shared original. Ctrl+Shift+S saves a separate copy.",
                         )
                     } else {
                         tr(
-                            "已接入共享文件实时协作，改动实时同步",
-                            "Connected to shared workbook — edits sync in real time",
+                            "修改实时同步。按 Ctrl+S 保存共享原件，已有独立本地副本时会一并保存。按 Ctrl+Shift+S 另存副本。",
+                            "Edits sync live. Ctrl+S saves the shared original and any separate local copy you have open. Ctrl+Shift+S saves a separate copy.",
                         )
                     };
                     (
@@ -1614,11 +1614,11 @@ pub(crate) fn show(
                     } else {
                         if ui_kit::secondary_button(
                             ui,
-                            tr("请求主持人保存", "Request Host Save"),
+                            tr("保存共享原件", "Save Shared Original"),
                         )
                         .on_hover_text(tr(
-                            "请求主持人将当前协作内容保存到其原文件（按 Ctrl+S 仍可另存本地副本）",
-                            "Request the host to save the shared workbook (Ctrl+S still saves a local copy)",
+                            "只将已提交的更改保存到共享原件。正在输入的内容不会写入，本地副本保持不变。",
+                            "Save only committed edits to the shared original. This excludes text you are still typing and leaves your local copy unchanged.",
                         ))
                         .clicked()
                         {
@@ -2330,6 +2330,8 @@ mod tests {
         }
         let guest_joined = guest_texts.join("\n");
         assert!(guest_joined.contains("主持人"), "访客提示应使用主持人:\n{guest_joined}");
+        assert!(guest_joined.contains("Ctrl+S 保存共享原件") && guest_joined.contains("Ctrl+Shift+S 另存副本"));
+        assert!(guest_texts.iter().any(|t| t == "保存共享原件"), "{guest_joined}");
         assert!(guest_joined.contains("在新标签加入"), "已连接协作面板也必须保留在新标签加入入口:\n{guest_joined}");
         assert!(guest_joined.contains("新建窗口"), "协作面板应提供新建窗口入口:\n{guest_joined}");
         assert!(!guest_joined.contains("房主"), "不应残留房主:\n{guest_joined}");

@@ -374,14 +374,21 @@ pub fn tr_status(raw: &str) -> String {
         "正在保存…" => return "Saving…".to_string(),
         "已保存并重新签名" => return "Saved & re-signed".to_string(),
         "原文件已同步保存" => return "Shared workbook saved".to_string(),
-        "主持人已保存已提交的内容，正在输入的内容还没有保存" => {
-            return "Host saved the committed edits; what you are typing is not saved yet".to_string();
+        "共享原件已保存，正在输入的内容还没有保存" => {
+            return "Shared original saved. Text still being edited has not been saved yet.".to_string();
         }
-        "已请求主持人保存已提交的内容，正在输入的内容不会写入" => {
-            return "Asked the host to save the committed edits; what you are typing is not included".to_string();
+        "正在保存共享原件，仅包含已提交的内容，正在输入的内容不会写入" => {
+            return "Saving committed changes to the shared original. Text still being edited is excluded.".to_string();
         }
-        "主持人已保存共享工作簿" => return "Host saved shared workbook".to_string(),
-        "已向主持人发送保存请求…" => return "Save request sent to host…".to_string(),
+        "共享原件已保存" => return "Shared original saved".to_string(),
+        "共享原件已保存，之后的改动尚未保存" => return "Shared original saved. Newer edits are still unsaved.".to_string(),
+        "共享原件已保存，本机仍有未同步的改动，请使用「另存为」保留副本" => {
+            return "Shared original saved. Use Save As to keep a copy of your unsynced changes.".to_string();
+        }
+        "正在保存共享原件…" => return "Saving shared original…".to_string(),
+        "协作连接尚未就绪，原文件未保存。请重连后保存或使用「另存为」保留副本" => {
+            return "The shared original was not saved. Reconnect and save again or use Save As to keep a copy.".to_string();
+        }
         "已退出局域网协作会话" => return "Left LAN collaboration session".to_string(),
         "已另存本地副本，正在重新加载原文件并加入协作…" => {
             return "Local copy saved; reloading original file to join collaboration…".to_string();
@@ -730,6 +737,8 @@ mod tests {
         );
         assert_eq!(tr_status("已保存"), "Saved");
         assert_eq!(tr_status("原文件已同步保存"), "Shared workbook saved");
+        assert_eq!(tr_status("正在保存共享原件…"), "Saving shared original…");
+        assert_eq!(tr_status("共享原件已保存"), "Shared original saved");
         assert_eq!(tr_status("已打开（42 个非空单元格）"), "Opened (42 cells)");
 
         set_current_lang(AppLang::ZhCn);

@@ -5390,6 +5390,199 @@ fn ctrl_s_commits_the_active_edit_before_saving() {
 }
 
 #[test]
+fn ctrl_s_saves_shared_drive_and_invitation_original_without_approval() {
+    use std::time::{Duration, Instant};
+    let env = crate::test_env::TestEnv::new("ctrl-s-equal-members");
+    env.sc("SC_HOST_ADDR", "127.0.0.1");
+    for shared_drive in [true, false] {
+        let initial = crate::document_tests::book(10.);
+        let (path, mut host, mut guest) = if shared_drive {
+            crate::document_tests::sharing_fixes_tests::connect_shared_drive_delegated_pair(
+                &env, "drive.xlsx", initial,
+            )
+        } else {
+            let path = env.path("link.xlsx");
+            sheetcore::xlsx::save_atomic(&path, &initial).unwrap();
+            let mut host = crate::document_tests::app();
+            host.wb = sheetcore::xlsx::load(&path).unwrap();
+            host.workspace.has_open_workbook = true;
+            host.start_host();
+            let (addr, secret) = host.active_share_addr_and_secret();
+            let mut guest = crate::document_tests::app();
+            guest.dialogs.collab_chart_app.join_addr =
+                crate::session_lock::format_share_invite_message("link.xlsx", &addr.unwrap(), &secret);
+            guest.join_shared();
+            let deadline = Instant::now() + Duration::from_secs(8);
+            while !guest.doc.collab.joined_doc || guest.doc.collab.in_snapshot {
+                host.poll_net();
+                guest.poll_net();
+                assert!(Instant::now() < deadline, "{}", guest.status);
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            assert!(guest.wb.path.is_none() && !guest.is_delegated_collab_client());
+            (path, host, guest)
+        };
+        for app in [&mut host, &mut guest] {
+            app.app.autosave = false;
+            app.app.prefs.name_onboarded = true;
+            app.workspace.has_open_workbook = true;
+            app.workspace.show_start = false;
+        }
+        let copy = env.path(if shared_drive { "drive-copy.xlsx" } else { "link-copy.xlsx" });
+        env.sc("SC_SAVE_AS", copy.to_str().unwrap());
+        let ctx = egui::Context::default();
+        crate::install_fonts(&ctx);
+        ui_frame(&mut guest, &ctx, vec![]);
+        guest.sel = (0, 0);
+        guest.sel_end = guest.sel;
+        guest.begin_edit(Some("42".into()));
+        ui_frame(&mut guest, &ctx, vec![ctrl_key(egui::Key::S, false)]);
+        assert!(guest.editing.is_none() && guest.wb.dirty, "{}", guest.status);
+        assert!(guest.doc.collab.delegated_save_pending.is_some(), "{}", guest.status);
+        assert!(guest.tasks.saving.is_none() && !copy.exists());
+        assert_eq!(sheetcore::xlsx::load(&path).unwrap().sheet(0).value(0, 0), Value::Number(10.));
+        let deadline = Instant::now() + Duration::from_secs(12);
+        while guest.doc.collab.delegated_save_pending.is_some() {
+            host.poll_net();
+            host.poll_save();
+            guest.poll_net();
+            assert!(Instant::now() < deadline, "{} / {}", host.status, guest.status);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(!host.wb.dirty && !guest.wb.dirty, "{} / {}", host.status, guest.status);
+        assert!(guest.doc.collab.last_host_saved_hhmm.is_some());
+        assert!(host.tasks.last_save_ms.is_some() && guest.tasks.last_save_ms.is_none());
+        assert_eq!(sheetcore::xlsx::load(&path).unwrap().sheet(0).value(0, 0), Value::Number(42.));
+        assert!(!copy.exists());
+        if !shared_drive {
+            let before = std::fs::read(&path).unwrap();
+            guest.begin_edit(Some("57".into()));
+            ui_frame(&mut guest, &ctx, vec![ctrl_key(egui::Key::S, true)]);
+            assert!(guest.doc.collab.delegated_save_pending.is_none());
+            wait_save(&mut guest);
+            assert_eq!(sheetcore::xlsx::load(&copy).unwrap().sheet(0).value(0, 0), Value::Number(57.));
+            assert_eq!(std::fs::read(&path).unwrap(), before);
+        }
+        guest.leave_session();
+        host.leave_session();
+    }
+}
+
+#[test]
+fn ctrl_s_keeps_local_copy_and_shared_original_receipts_independent() {
+    use std::time::{Duration, Instant};
+    let env = crate::test_env::TestEnv::new("ctrl-s-independent-files");
+    for (local_first, next_batch) in [(true, false), (true, true), (false, true)] {
+        let (mut host, mut guest, original, local) = crate::document_tests::join_local_workbook_copy(
+            &env, &crate::document_tests::book(1.), true,
+        );
+        host.app.autosave = false;
+        guest.app.prefs.name_onboarded = true;
+        guest.workspace.has_open_workbook = true;
+        guest.workspace.show_start = false;
+        let ctx = egui::Context::default();
+        crate::install_fonts(&ctx);
+        ui_frame(&mut guest, &ctx, vec![]);
+        guest.sel = (0, 0);
+        guest.sel_end = guest.sel;
+        guest.begin_edit(Some("73".into()));
+        ui_frame(&mut guest, &ctx, vec![ctrl_key(egui::Key::S, false)]);
+        assert!(guest.doc.collab.delegated_save_pending.is_some(), "{}", guest.status);
+        if local_first {
+            wait_save(&mut guest);
+            assert!(!guest.wb.dirty && guest.doc.collab.delegated_save_pending.is_some());
+        } else {
+            assert!(guest.tasks.saving.is_some());
+        }
+        if next_batch {
+            // Finish the shared write but leave its receipt in the guest's queue.
+            let end = Instant::now() + Duration::from_secs(12);
+            while host.tasks.last_save_ms.is_none() {
+                host.poll_net();
+                host.poll_save();
+                assert!(Instant::now() < end, "{}", host.status);
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            use sheetcore::tx::{CellBatchIntent, CellWrite};
+            guest.execute_cell_batch_edit(
+                CellBatchIntent::new(0, vec![CellWrite::cell(1, 0, number(99.))]),
+                "输入数值", (0, 1, 0),
+            ).unwrap();
+            guest.drain_collab_outbox_frame();
+            if local_first {
+                // A pending local write provisionally clears dirty. Only a
+                // completed one permits the next batch to certify coverage.
+                assert!(guest.doc.collab.outbox.required_batch_ack() > guest.doc.collab.delegated_save_covers.2);
+                assert!(guest.host_receipt_covers_workbook());
+            }
+        }
+        let deadline = Instant::now() + Duration::from_secs(12);
+        while guest.doc.collab.delegated_save_pending.is_some() {
+            host.poll_net();
+            host.poll_save();
+            guest.poll_net();
+            assert!(Instant::now() < deadline, "{} / {}", host.status, guest.status);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(guest.doc.collab.last_host_saved_hhmm.is_some());
+        wait_save(&mut guest);
+        for file in [&original, &local] {
+            assert_eq!(sheetcore::xlsx::load(file).unwrap().sheet(0).value(0, 0), Value::Number(73.));
+        }
+        if next_batch {
+            assert!(guest.wb.dirty, "shared receipt cleared a newer edit in the local copy");
+            assert_eq!(guest.wb.sheet(0).value(1, 0), Value::Number(99.));
+            assert_eq!(sheetcore::xlsx::load(&local).unwrap().sheet(0).value(1, 0), Value::Empty);
+        }
+        guest.leave_session();
+        host.leave_session();
+    }
+}
+
+#[test]
+fn ctrl_s_stale_confirmation_cannot_hide_a_newer_unsynced_copy_edit() {
+    use sheetcore::tx::{CellBatchIntent, CellWrite};
+    let env = crate::test_env::TestEnv::new("ctrl-s-stale-shared-confirmation");
+    let (mut host, mut guest, original, local) = crate::document_tests::join_local_workbook_copy(
+        &env, &crate::document_tests::book(1.), true,
+    );
+    host.app.autosave = false;
+    guest.app.autosave = false;
+    guest.begin_edit(Some("73".into()));
+    guest.save(false);
+    assert!(guest.doc.collab.delegated_save_pending.is_some() && guest.tasks.saving.is_some());
+    let limit = std::time::Instant::now() + std::time::Duration::from_secs(12);
+    while host.tasks.last_save_ms.is_none() {
+        host.poll_net();
+        host.poll_save();
+        assert!(std::time::Instant::now() < limit, "{}", host.status);
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    // The local worker has not returned yet. A local-only edit cannot be
+    // covered by the original's write, even if its receipt arrives last.
+    guest.execute_cell_batch_tx(
+        CellBatchIntent::new(0, vec![CellWrite::cell(1, 0, number(99.))]),
+        None, (0, 1, 0),
+    ).unwrap();
+    assert!(!guest.host_receipt_covers_workbook());
+    guest.save(false);
+    assert!(guest.tasks.manual_save_queued);
+    assert!(guest.doc.collab.delegated_save_pending.is_none());
+    wait_save(&mut guest);
+    guest.tick_autosave(None);
+    wait_save(&mut guest);
+    assert_eq!(sheetcore::xlsx::load(&local).unwrap().sheet(0).value(1, 0), Value::Number(99.));
+    let disk = sheetcore::xlsx::load(&original).unwrap();
+    assert_eq!(disk.sheet(0).value(0, 0), Value::Number(73.));
+    assert_eq!(disk.sheet(0).value(1, 0), Value::Empty);
+    guest.poll_net();
+    assert!(guest.doc.load.notice.as_ref().is_some_and(|n| n.tag == Some("shared_original_unsaved")));
+    assert_eq!(guest.status, "本地副本已保存");
+    guest.leave_session();
+    host.leave_session();
+}
+
+#[test]
 fn ctrl_shift_s_saves_to_a_new_path_and_keeps_the_original() {
     let ctx = egui::Context::default();
     let (env, path) = saved_copy("ui02-save-as", 5.0);

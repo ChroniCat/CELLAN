@@ -982,12 +982,12 @@ pub(crate) fn normal_autosave_toggle_tooltip(
             tr("自动保存已关闭。开启仅影响此共享工作簿。", "AutoSave is off. Turning it on affects only this shared workbook.")
         };
         let policy = tr(
-            "只有主持人的电脑写回共享原文件。开启后，连续修改会合并到后台保存，大表会根据保存耗时调整间隔。",
-            "Only the host writes the shared original. AutoSave groups edits in the background and adjusts the interval for large workbooks based on how long saves take.",
+            "主持人的电脑负责写入共享原件。开启后，连续修改会合并到后台保存，大表会根据保存耗时调整间隔。",
+            "The host's computer writes the shared original to disk. AutoSave groups edits in the background and adjusts the interval for large workbooks based on how long saves take.",
         );
         let manual = tr(
-            "按 Ctrl+S 可手动保存。关闭自动保存后，关表时如有未保存修改会先询问。",
-            "Use Ctrl+S to save manually. With AutoSave off, closing with unsaved changes prompts for confirmation.",
+            "在线成员都可按 Ctrl+S 直接保存共享原件。关闭自动保存后，关表时如有未保存修改会先询问。",
+            "Anyone in the session can press Ctrl+S to save the shared original directly. With AutoSave off, closing with unsaved changes prompts for confirmation.",
         );
         return format!("{state}\n{policy}\n{manual}");
     }
@@ -1060,19 +1060,19 @@ fn has_uncommitted_input(rd: &FramePipelineRef<'_>) -> bool {
 }
 
 /// 来宾输入中途的状态：主持人的保存回执只覆盖已提交的内容。
-fn guest_draft_pill_spec(delegated: bool, pal: theme::ThemePalette) -> CollabStatusPillSpec {
+fn guest_draft_pill_spec(has_local_copy: bool, pal: theme::ThemePalette) -> CollabStatusPillSpec {
     CollabStatusPillSpec {
         text: crate::i18n::pick("编辑中 · 仅保存已提交的内容", "Editing · Only committed edits are saved")
             .to_string(),
-        tooltip: if delegated {
+        tooltip: if has_local_copy {
             crate::i18n::pick(
-                "正在输入的内容还没有提交，主持人保存时不会写入。按回车提交后再请求保存，或按 Ctrl+S 提交并请求主持人保存",
-                "What you are typing is not committed yet, so a host save will not include it. Press Enter first, or Ctrl+S to commit and request a host save.",
+                "协作面板只保存已提交的内容。按回车提交当前输入，或按 Ctrl+S 提交并同时保存共享原件和本地副本。",
+                "The Share panel only saves committed edits. Press Enter to commit your input, or Ctrl+S to commit and save both the shared original and your local copy.",
             )
         } else {
             crate::i18n::pick(
-                "正在输入的内容还没有提交，主持人保存时不会写入。按回车提交后再在协作面板请求主持人保存；Ctrl+S 保存的是本地副本",
-                "What you are typing is not committed yet, so a host save will not include it. Press Enter, then request a host save in the Share panel. Ctrl+S saves a local copy.",
+                "协作面板只保存已提交的内容。按回车提交当前输入，或按 Ctrl+S 提交并保存共享原件。",
+                "The Share panel only saves committed edits. Press Enter to commit your input, or Ctrl+S to commit and save the shared original.",
             )
         }
         .to_string(),
@@ -1083,9 +1083,80 @@ fn guest_draft_pill_spec(delegated: bool, pal: theme::ThemePalette) -> CollabSta
     }
 }
 
+/// 本地副本写入成功也会清除 dirty，不能据此判断共享原件已保存。
+fn guest_save_tooltip(
+    status: &crate::collab_session::CollabSaveStatus,
+    has_local_copy: bool,
+) -> String {
+    use crate::collab_session::CollabSaveStatus;
+    let tr = crate::i18n::pick;
+    let (state, last_saved) = match status {
+        CollabSaveStatus::GuestDisconnected { dirty } => {
+            return if *dirty {
+                tr(
+                    "协作连接已断开且当前含未保存改动。请打开右侧协作面板重连、接任主持人或另存副本。",
+                    "Collaboration disconnected with unsaved edits. Open the Share panel to reconnect, take over host, or save a copy.",
+                )
+            } else {
+                tr(
+                    "协作连接已断开。请打开右侧协作面板重连或接任主持人。",
+                    "Collaboration disconnected. Open the Share panel to reconnect or take over host.",
+                )
+            }
+            .to_string();
+        }
+        CollabSaveStatus::GuestSyncedUnsyncedLocal => {
+            return tr(
+                "此工作簿有仅在本地的修改，无法同步到共享原件。按 Ctrl+Shift+S 另存副本保留这些修改。",
+                "Some local edits cannot sync to the shared original. Press Ctrl+Shift+S to save a copy and keep them.",
+            )
+            .to_string();
+        }
+        CollabSaveStatus::GuestSyncing => (
+            tr("正在同步更改。保存时会等待已提交的修改同步完成。", "Syncing edits. Saving waits for committed changes to sync."),
+            None,
+        ),
+        CollabSaveStatus::GuestSyncedWaitingHostSave { requesting_save, last_saved_hhmm } => (
+            if *requesting_save {
+                tr("正在保存共享原件，请等待保存确认。", "Saving the shared original. Waiting for confirmation.")
+            } else {
+                tr("更改已同步，共享原件待保存。", "Edits are synced. The shared original still needs saving.")
+            },
+            *last_saved_hhmm,
+        ),
+        CollabSaveStatus::GuestSyncedHostSaved { last_saved_hhmm } => (
+            if has_local_copy {
+                tr("更改已同步。本地副本保存成功不代表共享原件已保存。", "Edits are synced. Saving your local copy does not confirm that the shared original was saved.")
+            } else if last_saved_hhmm.is_none() {
+                tr("更改已同步，尚未收到共享原件的保存确认。", "Edits are synced. No save confirmation for the shared original yet.")
+            } else {
+                tr("更改已同步。", "Edits are synced.")
+            },
+            *last_saved_hhmm,
+        ),
+        _ => return String::new(),
+    };
+    let shortcuts = if has_local_copy {
+        tr(
+            "按 Ctrl+S 同时保存共享原件和本地副本。按 Ctrl+Shift+S 单独另存副本。",
+            "Ctrl+S saves both the shared original and your local copy. Ctrl+Shift+S saves a separate copy.",
+        )
+    } else {
+        tr(
+            "按 Ctrl+S 直接保存共享原件。按 Ctrl+Shift+S 单独另存副本。",
+            "Ctrl+S saves the shared original directly. Ctrl+Shift+S saves a separate copy.",
+        )
+    };
+    match last_saved {
+        Some((h, m)) if crate::i18n::is_en() => format!("{state} Shared original last saved at {h:02}:{m:02}.\n{shortcuts}"),
+        Some((h, m)) => format!("{state}共享原件上次保存于 {h:02}:{m:02}。\n{shortcuts}"),
+        None => format!("{state}\n{shortcuts}"),
+    }
+}
+
 fn collab_save_status_pill_spec(
     status: &crate::collab_session::CollabSaveStatus,
-    delegated: bool,
+    has_local_copy: bool,
     pal: theme::ThemePalette,
 ) -> Option<CollabStatusPillSpec> {
     use crate::collab_session::CollabSaveStatus;
@@ -1203,12 +1274,8 @@ fn collab_save_status_pill_spec(
             clickable: true,
         }),
         CollabSaveStatus::GuestSyncing => Some(CollabStatusPillSpec {
-            text: crate::i18n::pick("正在同步给主持人…", "Syncing to host…").to_string(),
-            tooltip: crate::i18n::pick(
-                "正在将本地更改同步至协作主持人，请稍候。点击打开协作面板查看详情",
-                "Syncing your changes to the collaboration host. Click to open the Share panel.",
-            )
-            .to_string(),
+            text: crate::i18n::pick("正在同步更改…", "Syncing changes…").to_string(),
+            tooltip: guest_save_tooltip(status, has_local_copy),
             fill: pal.info_bg,
             border: pal.info_border(),
             fg: pal.info_fg,
@@ -1216,48 +1283,22 @@ fn collab_save_status_pill_spec(
         }),
         CollabSaveStatus::GuestSyncedUnsyncedLocal => Some(CollabStatusPillSpec {
             text: crate::i18n::pick("含仅本地未同步改动", "Local unsynced changes").to_string(),
-            tooltip: crate::i18n::pick(
-                "此工作簿包含无法同步到协作房间的仅本地修改，原文件由主持人管理，请使用「另存为」保留修改",
-                "This workbook has local-only changes that cannot sync to the room. Use Save As to keep them.",
-            )
-            .to_string(),
+            tooltip: guest_save_tooltip(status, has_local_copy),
             fill: pal.warn_bg,
             border: pal.warn_border(),
             fg: pal.warn_fg,
             clickable: true,
         }),
-        CollabSaveStatus::GuestSyncedWaitingHostSave {
-            requesting_save,
-            last_saved_hhmm,
-        } => {
+        CollabSaveStatus::GuestSyncedWaitingHostSave { requesting_save, .. } => {
             let text = if *requesting_save {
-                crate::i18n::pick("正在请求主持人保存…", "Requesting host save…").to_string()
+                crate::i18n::pick("正在保存共享原件…", "Saving shared original…").to_string()
             } else {
-                crate::i18n::pick("已同步给主持人 · 待保存", "Synced to host · Save pending")
+                crate::i18n::pick("已同步 · 共享原件待保存", "Synced · Original unsaved")
                     .to_string()
-            };
-            let (request_zh, request_en) = if delegated {
-                ("按 Ctrl+S 可立即请求保存", "Press Ctrl+S to request save now.")
-            } else {
-                ("可在协作面板请求主持人保存，Ctrl+S 保存的是本地副本", "Request a host save in the Share panel; Ctrl+S saves a local copy.")
-            };
-            let tooltip = match (en, *last_saved_hhmm) {
-                (false, Some((h, m))) => format!(
-                    "修改已同步给主持人，正在等待主持人写入磁盘（上次主机保存 {h:02}:{m:02}）。{request_zh}，点击打开协作面板"
-                ),
-                (false, None) => {
-                    format!("修改已同步给主持人，正在等待主持人写入磁盘。{request_zh}，点击打开协作面板")
-                }
-                (true, Some((h, m))) => format!(
-                    "Your edits are synced to the host and waiting for host disk save (last saved {h:02}:{m:02}). {request_en}"
-                ),
-                (true, None) => {
-                    format!("Your edits are synced to the host and waiting for host disk save. {request_en}")
-                }
             };
             Some(CollabStatusPillSpec {
                 text,
-                tooltip,
+                tooltip: guest_save_tooltip(status, has_local_copy),
                 fill: pal.info_bg,
                 border: pal.info_border(),
                 fg: pal.info_fg,
@@ -1265,30 +1306,15 @@ fn collab_save_status_pill_spec(
             })
         }
         CollabSaveStatus::GuestSyncedHostSaved { last_saved_hhmm } => {
-            let text = match (en, *last_saved_hhmm) {
-                (false, Some((h, m))) => format!("已同步 · 主持人已保存 {h:02}:{m:02}"),
-                (false, None) => "已同步 · 主持人托管保存".to_string(),
-                (true, Some((h, m))) => format!("Synced · Host saved {h:02}:{m:02}"),
-                (true, None) => "Synced · Host managed".to_string(),
-            };
-            let tooltip = match (en, *last_saved_hhmm) {
-                (false, Some((h, m))) => format!(
-                    "全部修改已与主持人同步，主持人已于 {h:02}:{m:02} 保存原文件。点击打开协作面板"
-                ),
-                (false, None) => {
-                    "全部修改已与主持人同步，原文件由主持人托管保存。点击打开协作面板".to_string()
-                }
-                (true, Some((h, m))) => format!(
-                    "All edits are synced and the host saved the original file at {h:02}:{m:02}. Click to open the Share panel."
-                ),
-                (true, None) => {
-                    "All edits are synced; the host manages saving the original file. Click to open the Share panel."
-                        .to_string()
-                }
+            let text = match (has_local_copy, en, *last_saved_hhmm) {
+                (true, _, _) => crate::i18n::pick("已同步 · 本地副本", "Synced · Local copy").to_string(),
+                (_, false, Some((h, m))) => format!("已同步 · 共享原件已保存 {h:02}:{m:02}"),
+                (_, true, Some((h, m))) => format!("Synced · Original saved {h:02}:{m:02}"),
+                (_, _, None) => crate::i18n::pick("已同步 · 保存未确认", "Synced · Save unconfirmed").to_string(),
             };
             Some(CollabStatusPillSpec {
                 text,
-                tooltip,
+                tooltip: guest_save_tooltip(status, has_local_copy),
                 fill: pal.accent_tint,
                 border: pal.accent_border(),
                 fg: pal.accent,
@@ -4458,7 +4484,7 @@ pub(crate) fn update_phase3_top_chrome_and_formula_bar(
                 let en = crate::i18n::is_en();
                 let narrow = full.width() < if en { 1280.0 } else { 1080.0 };
                 let delegated = host.is_delegated_collab_client();
-                let (collab_save_status, shared_host, normal_autosave_on, autorecover_on) = {
+                let (collab_save_status, shared_host, normal_autosave_on, autorecover_on, has_local_copy) = {
                     let r = host.ctx();
                     let status = crate::collab_session::compute_collab_save_status(
                         r.doc_uid,
@@ -4473,7 +4499,7 @@ pub(crate) fn update_phase3_top_chrome_and_formula_bar(
                         && (r.doc.collab.peers_list.len() > 1 || r.tasks.shared_autosave.is_some());
                     let on = r.tasks.shared_autosave.unwrap_or(r.app.autosave);
                     let ar = r.app.prefs.autorecover;
-                    (status, sh, on, ar)
+                    (status, sh, on, ar, !delegated && r.wb.path.is_some())
                 };
                 let (as_mode, as_label, label_color, pill_on, hover_tip): (
                     AutoSaveUiMode,
@@ -4493,97 +4519,12 @@ pub(crate) fn update_phase3_top_chrome_and_formula_bar(
                                 | CollabSaveStatus::GuestSyncedHostSaved { .. }
                         )
                     {
-                        let tip = match &collab_save_status {
-                            CollabSaveStatus::GuestDisconnected { dirty } => {
-                                if *dirty {
-                                    crate::i18n::pick(
-                                        "协作连接已断开且当前含未保存改动。请打开右侧协作面板重连、接任主持人或另存副本。",
-                                        "Collaboration disconnected with unsaved edits. Open the Share panel to reconnect, take over host, or save a copy.",
-                                    )
-                                    .to_string()
-                                } else {
-                                    crate::i18n::pick(
-                                        "协作连接已断开。请打开右侧协作面板重连或接任主持人。",
-                                        "Collaboration disconnected. Open the Share panel to reconnect or take over host.",
-                                    )
-                                    .to_string()
-                                }
-                            }
-                            CollabSaveStatus::GuestSyncedHostSaved { .. }
-                            | CollabSaveStatus::GuestSyncedWaitingHostSave { .. }
-                                if !delegated => crate::i18n::pick(
-                                    "共享原文件由主持人保存。若你使用本地副本，副本按本机的自动保存设置处理。",
-                                    "The host saves the shared original. A separate local copy follows your AutoSave preference.",
-                                ).to_string(),
-                            CollabSaveStatus::GuestSyncing => crate::i18n::pick(
-                                "正在将更改同步给主持人，原文件由主持人托管保存。",
-                                "Syncing changes to the collaboration host. The host manages saving the original file.",
-                            )
-                            .to_string(),
-                            CollabSaveStatus::GuestSyncedUnsyncedLocal => crate::i18n::pick(
-                                "原文件由主持人管理，但当前存在仅本地未同步改动，请使用「另存为」保留。",
-                                "Original file is host-managed, but this tab has local-only unsynced edits. Use Save As to keep them.",
-                            )
-                            .to_string(),
-                            CollabSaveStatus::GuestSyncedWaitingHostSave {
-                                requesting_save,
-                                last_saved_hhmm,
-                            } => {
-                                if *requesting_save {
-                                    crate::i18n::pick(
-                                        "已向主持人发送保存请求，正在等待原文件落盘。",
-                                        "Save request sent to host; waiting for the original file to be saved.",
-                                    )
-                                    .to_string()
-                                } else if let Some((h, m)) = last_saved_hhmm {
-                                    if en {
-                                        format!(
-                                            "Edits synced to host; waiting for host save (last saved {h:02}:{m:02}). Press Ctrl+S to request a save."
-                                        )
-                                    } else {
-                                        format!(
-                                            "修改已同步给主持人，等待原文件保存（上次主机保存 {h:02}:{m:02}）。按 Ctrl+S 可立即请求保存。"
-                                        )
-                                    }
-                                } else {
-                                    crate::i18n::pick(
-                                        "修改已同步给主持人，等待原文件保存。按 Ctrl+S 可立即请求保存。",
-                                        "Edits synced to host; waiting for host save. Press Ctrl+S to request a save.",
-                                    )
-                                    .to_string()
-                                }
-                            }
-                            CollabSaveStatus::GuestSyncedHostSaved { last_saved_hhmm } => {
-                                if let Some((h, m)) = last_saved_hhmm {
-                                    if en {
-                                        format!(
-                                            "Changes synced; host saved the original file at {h:02}:{m:02}. Press Ctrl+S to request a save."
-                                        )
-                                    } else {
-                                        format!(
-                                            "修改已同步，主持人已于 {h:02}:{m:02} 保存原文件。按 Ctrl+S 可再次请求保存。"
-                                        )
-                                    }
-                                } else {
-                                    crate::i18n::pick(
-                                        "协作原文件由主持人管理。Ctrl+S 可立即请求保存。",
-                                        "Managed by the collaboration host. Press Ctrl+S to request a save.",
-                                    )
-                                    .to_string()
-                                }
-                            }
-                            _ => crate::i18n::pick(
-                                "协作原文件由主持人管理。Ctrl+S 可立即请求保存。",
-                                "Managed by the collaboration host. Press Ctrl+S to request a save.",
-                            )
-                            .to_string(),
-                        };
                         (
                             AutoSaveUiMode::HostManaged,
                             crate::i18n::pick("主持人管理", "Host Managed"),
                             ribbon_pal.text_weak,
                             true,
-                            tip,
+                            String::new(),
                         )
                     } else {
                         match &collab_save_status {
@@ -4777,6 +4718,24 @@ pub(crate) fn update_phase3_top_chrome_and_formula_bar(
                             ui.strong(tr("此工作簿正在保存，关闭开关不会中断本次保存。", "Saving this workbook. Turning off AutoSave won’t cancel this save."));
                         }
                         ui.label(normal_autosave_toggle_tooltip(shared_host, normal_autosave_on, autorecover_on));
+                    })
+                } else if is_host_managed {
+                    as_resp.on_hover_ui(|ui| {
+                        ui.set_max_width(ui.spacing().tooltip_width);
+                        if !matches!(collab_save_status, crate::collab_session::CollabSaveStatus::GuestDisconnected { .. }) {
+                            ui.label(if has_local_copy {
+                                crate::i18n::pick(
+                                    "共享原件的自动保存由主持人管理。本地副本按本机的自动保存设置处理。",
+                                    "The host manages AutoSave for the shared original. Your local copy follows your AutoSave preference.",
+                                )
+                            } else {
+                                crate::i18n::pick(
+                                    "共享原件的自动保存由主持人管理。",
+                                    "The host manages AutoSave for the shared original.",
+                                )
+                            });
+                        }
+                        ui.label(guest_save_tooltip(&collab_save_status, has_local_copy));
                     })
                 } else {
                     as_resp.on_hover_text(hover_tip)
@@ -7764,7 +7723,7 @@ pub(crate) fn update_phase4_status_bar_and_sidebars(
                                 rd.tasks,
                                 &rd.doc.collab,
                             );
-                            let delegated = host.is_delegated_collab_client();
+                            let has_local_copy = !host.is_delegated_collab_client() && rd.wb.path.is_some();
                             let draft = has_uncommitted_input(&rd)
                                 && matches!(
                                     status,
@@ -7772,9 +7731,9 @@ pub(crate) fn update_phase4_status_bar_and_sidebars(
                                         | crate::collab_session::CollabSaveStatus::GuestSyncedHostSaved { .. }
                                 );
                             if draft {
-                                Some(guest_draft_pill_spec(delegated, status_pal))
+                                Some(guest_draft_pill_spec(has_local_copy, status_pal))
                             } else {
-                                collab_save_status_pill_spec(&status, delegated, status_pal)
+                                collab_save_status_pill_spec(&status, has_local_copy, status_pal)
                             }
                         };
                         if let Some(spec) = collab_pill_spec {
@@ -9256,7 +9215,9 @@ mod tests {
         host.tick_autosave(None);
         assert!(host.tasks.saving.is_none() && host.wb.dirty);
         assert_eq!(sheetcore::xlsx::load(&path).unwrap().sheet(0).value(0, 0), Value::Number(10.0));
-        assert!(normal_autosave_toggle_tooltip(true, false, false).contains("只有主持人"));
+        let host_tip = normal_autosave_toggle_tooltip(true, false, false);
+        assert!(host_tip.contains("主持人的电脑负责写入共享原件"));
+        assert!(host_tip.contains("在线成员都可按 Ctrl+S 直接保存共享原件"));
         click(&mut host);
         assert_eq!(host.tasks.shared_autosave, Some(true));
         assert!(!host.app.autosave && !crate::ui_prefs::UiPrefs::load().autosave);
@@ -9335,6 +9296,44 @@ mod tests {
         }
         assert!(app.app.autosave && app.app.prefs.autosave);
         assert!(app.tasks.shared_autosave.is_none());
+
+        // 访客不能调整原件的自动保存，但可以手动保存。副本和原件的回执彼此独立。
+        use crate::collab_session::CollabSaveStatus;
+        let pill = |status, has_local_copy| {
+            collab_save_status_pill_spec(&status, has_local_copy, theme::palette()).unwrap()
+        };
+        let unconfirmed = pill(CollabSaveStatus::GuestSyncedHostSaved { last_saved_hhmm: None }, false);
+        assert!(!unconfirmed.text.contains("已保存"));
+        assert!(unconfirmed.tooltip.contains("Ctrl+S 直接保存共享原件"));
+        assert!(unconfirmed.tooltip.contains("Ctrl+Shift+S 单独另存副本"));
+        let saved = CollabSaveStatus::GuestSyncedHostSaved { last_saved_hhmm: Some((9, 5)) };
+        assert_eq!(pill(saved.clone(), false).text, "已同步 · 共享原件已保存 09:05");
+        let copy = pill(saved, true);
+        assert_eq!(copy.text, "已同步 · 本地副本");
+        assert!(copy.tooltip.contains("共享原件上次保存于 09:05"));
+        assert!(copy.tooltip.contains("Ctrl+S 同时保存共享原件和本地副本"));
+        let saving = pill(CollabSaveStatus::GuestSyncedWaitingHostSave {
+            requesting_save: true,
+            last_saved_hhmm: Some((9, 5)),
+        }, true);
+        assert_eq!(saving.text, "正在保存共享原件…");
+        assert!(saving.tooltip.contains("等待保存确认") && saving.tooltip.contains("09:05"));
+        let draft = guest_draft_pill_spec(true, theme::palette());
+        assert!(draft.tooltip.contains("只保存已提交的内容"));
+        assert!(draft.tooltip.contains("Ctrl+S 提交并同时保存共享原件和本地副本"));
+        let disconnected = CollabSaveStatus::GuestDisconnected { dirty: true };
+        assert!(!guest_save_tooltip(&disconnected, false).contains("Ctrl+S"));
+        let local_only = guest_save_tooltip(&CollabSaveStatus::GuestSyncedUnsyncedLocal, true);
+        assert!(local_only.contains("无法同步") && local_only.contains("Ctrl+Shift+S"));
+
+        crate::i18n::sync_current_lang(crate::i18n::AppLang::EnUs);
+        let pending = CollabSaveStatus::GuestSyncedWaitingHostSave {
+            requesting_save: false,
+            last_saved_hhmm: None,
+        };
+        assert!(guest_save_tooltip(&pending, false).contains("Ctrl+S saves the shared original directly"));
+        assert!(guest_save_tooltip(&pending, true).contains("Ctrl+S saves both"));
+        crate::i18n::sync_current_lang(crate::i18n::AppLang::ZhCn);
     }
 
     fn sample_chrome_key() -> CenterChromeKey {

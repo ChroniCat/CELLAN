@@ -2100,7 +2100,7 @@ fn b1_invite_code_guest_request_host_save_saved_and_untitled() {
         },
     );
 
-    // 2. Host saves to disk path; guest edits cell and clicks Request Host Save -> host saves & guest receives Saved!
+    // 2. After the file has a path, Save Shared Original writes it and confirms the edit.
     let host_path = env.path("shared-host.xlsx");
     sheetcore::xlsx::save_atomic(&host_path, &host.wb).unwrap();
     host.wb.path = Some(host_path.clone());
@@ -2126,7 +2126,7 @@ fn b1_invite_code_guest_request_host_save_saved_and_untitled() {
                 && p[0].tasks.saving.is_none()
                 && !p[1].wb.dirty
                 && p[1].doc.collab.delegated_save_pending.is_none()
-                && p[1].status.contains("主持人已保存")
+                && p[1].status == "共享原件已保存"
         },
     );
     let reopened = sheetcore::xlsx::load(&host_path).unwrap();
@@ -3182,24 +3182,24 @@ fn m314x_host_save_hints_do_not_cover_what_the_guest_is_still_typing() {
         guest.begin_edit(Some("=3+4".into()));
         assert!(guest.editing.is_some());
         assert!(guest.request_host_save(), "{}", guest.status);
-        assert_eq!(guest.status, "已请求主持人保存已提交的内容，正在输入的内容不会写入");
+        assert_eq!(guest.status, "正在保存共享原件，仅包含已提交的内容，正在输入的内容不会写入");
         poll_until(&mut [&mut host, &mut guest], 8000, "host saves", |p| {
             p[1].doc.collab.delegated_save_pending.is_none() && !p[0].has_pending_save()
         });
-        assert_eq!(guest.status, "主持人已保存已提交的内容，正在输入的内容还没有保存");
+        assert_eq!(guest.status, "共享原件已保存，正在输入的内容还没有保存");
         let disk = sheetcore::xlsx::load(&path).unwrap();
         assert_eq!((disk.sheet(0).value(0, 0), disk.sheet(0).value(1, 1)), (Value::Number(11.), Value::Number(2.)));
         assert_eq!(guest.editing.as_ref().unwrap().buf, "=3+4");
         let texts = pill(&mut guest, 1.);
         assert!(texts.iter().any(|t| t == "编辑中 · 仅保存已提交的内容"), "{shared}: {texts:?}");
-        assert!(!texts.iter().any(|t| t.starts_with("已同步 · 主持人已保存")), "{shared}: {texts:?}");
+        assert!(!texts.iter().any(|t| t.starts_with("已同步 · 共享原件已保存")), "{shared}: {texts:?}");
         // Committed: the ordinary hints are back and the next host save writes the value.
         assert!(guest.commit_edit(None));
         poll_until(&mut [&mut host, &mut guest], 8000, "B2 reaches the host", |p| {
             p[0].wb.sheet(0).value(1, 1) == Value::Number(7.) && p[1].host_receipt_covers_workbook()
         });
         assert!(guest.request_host_save(), "{}", guest.status);
-        assert_eq!(guest.status, "已向主持人发送保存请求…");
+        assert_eq!(guest.status, "正在保存共享原件…");
         poll_until(&mut [&mut host, &mut guest], 8000, "host saves again", |p| {
             p[1].doc.collab.delegated_save_pending.is_none() && !p[0].has_pending_save()
         });

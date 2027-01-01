@@ -505,11 +505,15 @@ fn delegated_cell_batch_cannot_cover_an_earlier_local_only_change() {
     let [host, mut guest] = paired_apps(&env, &contexts, 4096, true, true);
     write_number(&mut guest, 1, 234.);
     assert!(guest.host_receipt_covers_workbook());
+    guest.save(false);
+    assert!(guest.doc.collab.delegated_save_pending.is_some());
+    assert!(guest.doc.collab.delegated_save_covers.2 > 0);
     // A high room clock from another writer does not acknowledge this guest.
     doc_io::save::receive_host_save_with_receipts(
         &mut *guest, 0, u64::MAX, Some(u64::MAX), None, None,
     );
     assert!(guest.wb.dirty);
+    assert!(guest.doc.collab.delegated_save_pending.is_some());
     let local = Cell { value: Value::Number(123.), formula: None };
     guest.execute_cell_batch_tx(
         CellBatchIntent::new(0, vec![CellWrite::cell(5, 0, local)]),

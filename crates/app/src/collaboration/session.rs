@@ -372,11 +372,17 @@ impl crate::doc_session::DocCollabState {
     }
 
     /// Ask the host to save, and remember what its save has to contain to answer this request.
-    pub(crate) fn request_host_save(&mut self, doc_uid: u64, net: &net::Net) {
-        net.request_save();
+    pub(crate) fn request_host_save(&mut self, doc_uid: u64, net: &net::Net) -> bool {
+        if !net.request_save() {
+            return false;
+        }
         self.delegated_save_pending = Some((doc_uid, std::time::Instant::now()));
-        self.delegated_save_covers =
-            (self.required_save_clock().unwrap_or(0), net.needed_save_watermark());
+        self.delegated_save_covers = (
+            self.required_save_clock().unwrap_or(0),
+            net.needed_save_watermark(),
+            self.outbox.required_batch_ack(),
+        );
+        true
     }
 
     /// A synchronous metadata write can be rejected immediately (for example,

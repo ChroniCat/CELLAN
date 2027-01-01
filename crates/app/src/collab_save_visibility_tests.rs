@@ -1967,7 +1967,7 @@ fn m3_real_tcp_host_autosave_populates_guest_last_host_saved_hhmm_and_transition
     // Verify guest status bar renders the calm positive confirmation with HH:MM!
     let _ = guest_h.run(1.0, vec![]);
     let out = guest_h.run(1.1, vec![]);
-    let expected_pill = format!("已同步 · 主持人已保存 {hh:02}:{mm:02}");
+    let expected_pill = format!("已同步 · 共享原件已保存 {hh:02}:{mm:02}");
     let all_text: String = painted_texts(&out)
         .into_iter()
         .map(|(t, _)| t)

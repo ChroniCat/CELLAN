@@ -1020,7 +1020,7 @@ impl SheetApp {
             remaining.spend(items, batch.len());
         }
         if self.doc.collab.pending_bg_net_events.is_empty() {
-            self.answer_deferred_save_requests();
+            self.answer_deferred_save_requests(Some(ctx));
             self.poll_guest_media(Some(ctx));
             self.poll_queued_paste();
         } else {
@@ -1041,7 +1041,7 @@ impl SheetApp {
             let pos = (start + offset) % parked;
             let idx = pos + usize::from(pos >= self.workspace.active_tab);
             let budget = frame.map(|(left, count)| left.share(count.max(1)));
-            let (has_events, has_calc, has_media, leaving) = match &mut self.workspace.tabs[idx] {
+            let (has_events, has_calc, has_media, has_save, leaving) = match &mut self.workspace.tabs[idx] {
                 TabSlot::Parked(doc) => {
                     // Each idle connection was already checked once above. New
                     // arrivals use the regular network wakeup for the next pass.
@@ -1067,23 +1067,29 @@ impl SheetApp {
                         !doc.state.collab.pending_bg_net_events.is_empty(),
                         pending,
                         media_active,
+                        !doc.core.tasks.deferred_save_requests.is_empty(),
                         doc.state.collab.leave_when_saved && doc.core.tasks.saving.is_none(),
                     )
                 }
-                TabSlot::Active => (false, false, false, false),
+                TabSlot::Active => (false, false, false, false, false),
             };
             if leaving {
                 // The user stopped sharing here before switching tabs, and its save is written.
                 let _ = self.with_parked_doc_shielded(idx, |app| app.leave_session());
                 continue;
             }
-            if has_events || has_calc || has_media {
+            if has_events || has_calc || has_media || has_save {
                 let _ = self.with_parked_doc_shielded(idx, |app| {
                     if has_events {
                         app.dispatch_prefetched(budget);
                         app.sync_history();
-                    } else if has_media {
-                        app.poll_guest_media(budget.map(|b| b.ctx));
+                    } else {
+                        if has_save {
+                            app.answer_deferred_save_requests(budget.map(|b| b.ctx));
+                        }
+                        if has_media {
+                            app.poll_guest_media(budget.map(|b| b.ctx));
+                        }
                     }
                     // A quiet room must also progress after the final incoming
                     // edit exhausted its frame. Never evaluate a partial join.
@@ -1235,8 +1241,13 @@ impl SheetApp {
     // A replacement connection cannot acknowledge the old host's save request.
     fn interrupt_delegated_save(&mut self) {
         if let Some((uid, _)) = self.doc.collab.delegated_save_pending.take() {
-            if uid == self.doc_uid {
+            if uid == self.doc_uid && (self.wb.path.is_none() || self.is_shared_client_source()) {
                 self.tasks.autosave_after_detach = Some(false);
+            } else if uid == self.doc_uid {
+                self.doc.load.push_notice(doc_io::save::unconfirmed_original_notice(
+                    uid,
+                    crate::i18n::pick("协作连接已中断。重连后可按 Ctrl+S 再次保存。", "Disconnected. Reconnect and press Ctrl+S to save again.").into(),
+                ));
             }
             if self.closing_document(uid) {
                 self.pause_close(uid, Some("与协作主持人的连接中断，尚未确认保存。请重试或另存副本。".into()));
@@ -1313,7 +1324,7 @@ impl SheetApp {
                 }
                 tracking.before_local_cells.pop_first();
             }
-            self.answer_deferred_save_requests();
+            self.answer_deferred_save_requests(budget.map(|(ctx, _)| ctx));
             self.poll_guest_media(budget.map(|(ctx, _)| ctx));
             if !self.workspace.polling_parked_collab {
                 self.poll_queued_paste();
@@ -4402,155 +4413,23 @@ impl SheetApp {
                     self.on_collab_session_boundary_changed("协作加入被拒绝，当前 AI 会话已重置。");
                 }
                 net::NetEvent::SaveRequested { site, name } => {
-                    let refreshing = if self.workspace.polling_parked_collab {
-                        self.doc.calc.parked_pivot.is_some()
-                    } else {
-                        self.pivot_ui.bg_rx.is_some()
-                    };
-                    if refreshing && let Some(net) = self.net.as_ref().filter(|n| n.hosting) {
-                        net.reject_save_request(site, "主持人正在刷新透视表，请刷新完成后再保存。".into());
-                        continue;
-                    }
-                    if self.net.as_ref().is_some_and(|n| n.hosting) && self.wb.path.is_none() {
-                        if let Some(net) = self.net.as_ref() {
-                            net.reject_save_request(
-                                site,
-                                "主持人的共享工作簿尚未保存过，请先由主持人执行一次保存，或点击「另存为」保存本地副本"
-                                    .into(),
-                            );
-                        }
-                        self.set_status_warn(format!(
-                            "{name} 请求保存，但当前共享工作簿尚未命名保存，请按 Ctrl+S 先保存一次"
-                        ));
-                    } else if self.net.as_ref().is_some_and(|n| n.hosting) && self.wb.path.is_some() {
-                        if self.tasks.open_rx.is_some() {
-                            if let Some(net) = self.net.as_ref() {
-                                net.reject_save_request(
-                                    site,
-                                    "主持人正在加载工作簿，请稍后再保存。".into(),
-                                );
-                            }
-                        } else if self.wb.document_signature_source.is_none()
-                            && let Some(net) = self.net.as_ref()
-                            && net.current_watermark_cursor().is_none()
-                        {
-                            // Edits received before this request are still waiting to be applied.
-                            // The save must contain them, so it goes behind them.
-                            self.tasks.deferred_save_requests.push((
-                                net.handle_id(), site, name, std::time::Instant::now(),
-                            ));
-                        } else if self.tasks.saving.is_some() {
-                            if self.wb.document_signature_source.is_some() {
-                                if let Some(net) = self.net.as_ref() {
-                                    net.reject_save_request(
-                                        site,
-                                        "主持人正在保存已签名工作簿，新改动需在保存完成后由主持人选择证书再次签署。"
-                                            .into(),
-                                    );
-                                }
-                            } else if self.wb.dirty {
-                                self.tasks.manual_save_queued = true;
-                                if !self.tasks.queued_save_requesters.contains(&site) {
-                                    self.tasks.queued_save_requesters.push(site);
-                                }
-                            } else if !self.tasks.pending_save_requesters.contains(&site) {
-                                self.tasks.pending_save_requesters.push(site);
-                            }
-                        } else if self.wb.dirty {
-                            if self.wb.document_signature_source.is_some() {
-                                if self.workspace.polling_parked_collab {
-                                    if let Some(net) = self.net.as_ref() {
-                                        net.reject_save_request(
-                                            site,
-                                            "该已签名工作簿位于主持人的后台标签页，已提醒主持人切换标签页并选择证书签署保存。"
-                                                .into(),
-                                        );
-                                    }
-                                    self.set_notice(NoticeBanner {
-                                        level: NoticeLevel::Warn,
-                                        title: "协作成员请求保存已签名工作簿".into(),
-                                        detail: "该后台工作簿包含数字签名，请切换至此标签页并选择证书完成保存。".into(),
-                                        actions: Vec::new(),
-                                        tag: Some("collab_save_resign"),
-                                        target_doc_uid: Some(self.doc_uid),
-                                    });
-                                } else {
-                                    self.status = "协作成员请求保存，请选择签署此工作簿的证书".into();
-                                    self.open_resign_dialog_for_guest(site);
-                                }
-                                continue;
-                            }
-                            let other_paths = self.other_document_paths(self.workspace.active_tab);
-                            let host = self.save_host();
-                            if host.as_ref().is_some_and(|(_, _, cursor)| cursor.is_none()) {
-                                if let Some(net) = &self.net {
-                                    net.reject_save_request(site, "主持人正在同步编辑，请稍后再保存。".into());
-                                }
-                                continue;
-                            }
-                            self.audit_sync_undo_steps();
-                            Self::prepare_audit_save_ctx_for(
-                                &self.wb,
-                                &self.doc.audit.audit_state,
-                                &mut self.tasks,
-                                self.net.as_ref(),
-                                &self.app.my_name,
-                                &mut self.app.audit_keypair,
-                                self.doc.audit.rev.len(),
-                            );
-                            let deps_for_save = self.fresh_deps_for_worker();
-                            self.tasks.revision_barrier = self.app.revision_writer.barrier();
-                            match Self::start_document_save(
-                                &mut self.wb,
-                                &mut self.tasks,
-                                self.doc.load.load_diag.as_ref(),
-                                false,
-                                &other_paths,
-                                host, self.doc_gen, deps_for_save,
-                            ) {
-                                Ok(_) => {
-                                    if let Some(pending) = &mut self.tasks.saving {
-                                        pending.quiet = true;
-                                    }
-                                    if !self.tasks.pending_save_requesters.contains(&site) {
-                                        self.tasks.pending_save_requesters.push(site);
-                                    }
-                                }
-                                Err(msg) => {
-                                    let mut rejected = vec![site];
-                                    for queued in std::mem::take(&mut self.tasks.queued_save_requesters) {
-                                        if !rejected.contains(&queued) {
-                                            rejected.push(queued);
-                                        }
-                                    }
-                                    if let Some(net) = self.net.as_ref() {
-                                        for req_site in rejected {
-                                            net.reject_save_request(
-                                                req_site,
-                                                format!("主持人保存失败：{msg}"),
-                                            );
-                                        }
-                                    }
-                                    self.status = msg;
-                                }
-                            }
-                        } else {
-                            if let Some(net) = self.net.as_ref() {
-                                let clk = self.doc.collab.peer.as_ref().map(|p| p.clock).unwrap_or(0);
-                                let cur = net.current_watermark_cursor();
-                                if cur.is_none() {
-                                    net.reject_save_request(site, "主持人正在同步编辑，请稍后再保存。".into());
-                                    continue;
-                                }
-                                let biff8_receipt = self.wb.biff8_source.map(|source| {
-                                    sheetcore::sync::Biff8SaveReceipt::new(Some(source), source, &[])
-                                });
-                                net.notify_saved_receipt_with_biff8(clk, cur, biff8_receipt);
-                            }
+                    // A second Ctrl+S while waiting must not extend the original deadline.
+                    if let Some(net) = self.net.as_ref().filter(|n| n.hosting) {
+                        let id = net.handle_id();
+                        let waiting = &mut self.tasks.deferred_save_requests;
+                        if !waiting.iter().any(|&(handle, guest, ..)| (handle, guest) == (id, site)) {
+                            waiting.push((id, site, name, std::time::Instant::now()));
                         }
                     }
                 }
                 net::NetEvent::SaveRejected { reason } => {
+                    if self.wb.path.is_some() && !self.is_shared_client_source()
+                        && self.doc.collab.delegated_save_pending.is_some_and(|(id, _)| id == self.doc_uid)
+                    {
+                        self.doc.load.push_notice(doc_io::save::unconfirmed_original_notice(
+                            self.doc_uid, reason.clone(),
+                        ));
+                    }
                     let pending_uid = self
                         .doc
                         .collab
@@ -4860,7 +4739,7 @@ impl SheetApp {
             crate::recalc_sched::queue_merge_refresh(self);
         }
         self.keep_queued_coverage(&mut seen_gen);
-        self.answer_deferred_save_requests();
+        self.answer_deferred_save_requests(budget.map(|(ctx, _)| ctx));
         self.poll_guest_media(budget.map(|(ctx, _)| ctx));
         if !self.workspace.polling_parked_collab {
             self.drain_completed_transfer_moves();
@@ -4886,26 +4765,154 @@ impl SheetApp {
         }
     }
 
-    /// Requeue the save requests that had overtaken unapplied edits once those are in the workbook.
-    fn answer_deferred_save_requests(&mut self) {
+    /// Try after applying the batch so a request can include edits that arrived beside it.
+    /// Keep the original connection and deadline while the host is temporarily busy.
+    fn answer_deferred_save_requests(&mut self, ctx: Option<&egui::Context>) {
         if self.tasks.deferred_save_requests.is_empty() {
             return;
         }
-        let waiting = std::mem::take(&mut self.tasks.deferred_save_requests);
-        let Some(net) = self.net.as_ref().filter(|n| n.hosting) else { return };
-        let ready = net.current_watermark_cursor().is_some();
-        for (connection, site, name, since) in waiting {
-            if connection != net.handle_id() {
-                continue;
+        let mut waiting = std::mem::take(&mut self.tasks.deferred_save_requests);
+        waiting.retain(|(connection, site, name, since)| {
+            let Some(net) = self.net.as_ref().filter(|n| {
+                n.hosting && n.is_live() && n.handle_id() == *connection
+            }) else { return false };
+            if since.elapsed() >= std::time::Duration::from_secs(5) {
+                net.reject_save_request(*site, "共享工作簿仍在同步编辑或刷新透视表，请稍后再保存。".into());
+                return false;
             }
-            if ready {
-                net.requeue_save_request(site, name);
-            } else if since.elapsed() < std::time::Duration::from_secs(5) {
-                self.tasks.deferred_save_requests.push((connection, site, name, since));
+            !self.try_answer_save_request(*site, name)
+        });
+        if !waiting.is_empty() && let Some(ctx) = ctx {
+            ctx.request_repaint_after(std::time::Duration::from_millis(50));
+        }
+        self.tasks.deferred_save_requests = waiting;
+    }
+
+    /// False means the same host can retry after applying outstanding writes or a refresh.
+    fn try_answer_save_request(&mut self, site: u32, name: &str) -> bool {
+        let Some(net) = self.net.as_ref().filter(|n| n.hosting) else { return true };
+        let refreshing = if self.workspace.polling_parked_collab {
+            self.doc.calc.parked_pivot.is_some()
+        } else {
+            self.pivot_ui.bg_rx.is_some()
+        };
+        let signed = self.wb.document_signature_source.is_some();
+        if refreshing && signed {
+            net.reject_save_request(site, "主持人正在刷新透视表，请刷新完成后再保存。".into());
+            return true;
+        }
+        if self.wb.path.is_none() {
+            net.reject_save_request(
+                site,
+                "共享工作簿尚未保存过。请先在发起共享的电脑上选择保存位置，或按 Ctrl+Shift+S 另存本地副本。".into(),
+            );
+            self.set_status_warn(format!(
+                "{name} 保存时未找到共享原件的位置。请按 Ctrl+S 选择保存位置。"
+            ));
+            return true;
+        }
+        if self.tasks.open_rx.is_some() || self.tasks.busy {
+            net.reject_save_request(site, "主持人正在加载工作簿，请稍后再保存。".into());
+            return true;
+        }
+        if let Some(pending) = &self.tasks.saving {
+            if signed {
+                net.reject_save_request(
+                    site,
+                    "主持人正在保存已签名工作簿，新改动需在保存完成后由主持人选择证书再次签署。".into(),
+                );
+            } else if pending.changes_path(self.wb.path.as_deref())
+                || pending.host.as_ref().is_some_and(|(id, ..)| *id != net.session_id)
+            {
+                net.reject_save_request(site, "主持人正在另存副本或已切换协作会话，请稍后再保存。".into());
+            } else if refreshing || net.has_pending_host_writes() {
+                return false;
+            } else if self.wb.dirty {
+                self.tasks.manual_save_queued = true;
+                if !self.tasks.queued_save_requesters.contains(&site) {
+                    self.tasks.queued_save_requesters.push(site);
+                }
+            } else if let Some((_, clock, Some(cursor))) = &pending.host {
+                // Even a no-op can advance the room clock. Wait for a fresh receipt in that case.
+                if net.current_watermark_cursor() != Some(*cursor)
+                    || self.doc.collab.peer.as_ref().is_some_and(|p| p.clock > *clock)
+                {
+                    return false;
+                }
+                if !self.tasks.pending_save_requesters.contains(&site) {
+                    self.tasks.pending_save_requesters.push(site);
+                }
             } else {
-                net.reject_save_request(site, "主持人正在同步编辑，请稍后再保存。".into());
+                net.reject_save_request(site, "当前保存无法确认共享原件，请稍后再保存。".into());
+            }
+            return true;
+        }
+        if refreshing || (!signed && net.has_pending_host_writes()) {
+            return false;
+        }
+        if !self.wb.dirty {
+            let Some(cursor) = net.current_watermark_cursor() else { return false };
+            let clock = self.doc.collab.peer.as_ref().map_or(0, |p| p.clock);
+            let biff8 = self.wb.biff8_source.map(|source| {
+                sheetcore::sync::Biff8SaveReceipt::new(Some(source), source, &[])
+            });
+            net.notify_saved_receipt_with_biff8(clock, Some(cursor), biff8);
+            return true;
+        }
+        if signed {
+            if self.workspace.polling_parked_collab {
+                net.reject_save_request(
+                    site,
+                    "该已签名工作簿位于主持人的后台标签页，已提醒主持人切换标签页并选择证书签署保存。".into(),
+                );
+                self.set_notice(NoticeBanner {
+                    level: NoticeLevel::Warn,
+                    title: "协作成员请求保存已签名工作簿".into(),
+                    detail: "该后台工作簿包含数字签名，请切换至此标签页并选择证书完成保存。".into(),
+                    actions: Vec::new(),
+                    tag: Some("collab_save_resign"),
+                    target_doc_uid: Some(self.doc_uid),
+                });
+            } else {
+                self.status = "协作成员请求保存，请选择签署此工作簿的证书".into();
+                self.open_resign_dialog_for_guest(site);
+            }
+            return true;
+        }
+        // A write can arrive between the cheap queue check and snapshot capture.
+        let host = self.save_host();
+        if host.as_ref().is_none_or(|(_, _, cursor)| cursor.is_none()) {
+            return false;
+        }
+        let other_paths = self.other_document_paths(self.workspace.active_tab);
+        match doc_io::save::start_committed_save(self, false, &other_paths, host, None, None) {
+            Ok(_) => {
+                if let Some(pending) = &mut self.tasks.saving {
+                    pending.quiet = true;
+                }
+                if !self.tasks.pending_save_requesters.contains(&site) {
+                    self.tasks.pending_save_requesters.push(site);
+                }
+            }
+            Err(msg) => {
+                let mut rejected = vec![site];
+                for queued in std::mem::take(&mut self.tasks.queued_save_requesters) {
+                    if !rejected.contains(&queued) {
+                        rejected.push(queued);
+                    }
+                }
+                if let Some(net) = self.net.as_ref() {
+                    for req_site in rejected {
+                        net.reject_save_request(
+                            req_site,
+                            format!("主持人保存失败：{msg}"),
+                        );
+                    }
+                }
+                self.status = msg;
             }
         }
+        true
     }
 
     fn reconcile_guest_media_manifest(
@@ -8629,6 +8636,173 @@ mod save_ocr_h16_m16_tests {
 
         guest.leave_session();
         host.leave_session();
+    }
+
+    #[test]
+    fn parked_host_resumes_coalesced_save_after_pivot_without_new_input() {
+        let env = crate::test_env::TestEnv::new("parked-host-deferred-save");
+        let ctx = egui::Context::default();
+        let (path, mut host, mut guest) =
+            crate::document_tests::sharing_fixes_tests::connect_shared_drive_delegated_pair(
+                &env, "ledger.xlsx", crate::document_tests::book(1.0),
+            );
+        host.app.autosave = false;
+        let site = guest.net.as_ref().unwrap().site;
+        guest.begin_edit(Some("42".into()));
+        assert!(guest.commit_edit(None));
+        guest.save(false);
+        assert!(guest.doc.collab.delegated_save_pending.is_some());
+        let deadline = Instant::now() + Duration::from_secs(8);
+        let applying = host.net.as_ref().unwrap().hold_pending_host_write_for_test().unwrap();
+        while host.tasks.deferred_save_requests.is_empty() {
+            host.poll_net();
+            guest.poll_net();
+            assert!(Instant::now() < deadline, "guest request never arrived");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let since = host.tasks.deferred_save_requests[0].3;
+        assert_eq!(host.wb.sheet(0).value(0, 0), Value::Number(42.0));
+        let (_worker, rx) = std::sync::mpsc::channel();
+        host.pivot_ui.bg_rx = Some(rx);
+        host.new_document();
+        let foreground = host.doc_uid;
+        drop(applying);
+        host.with_parked_doc_shielded(0, |bg| {
+            assert!(bg.doc.calc.parked_pivot.is_some());
+            bg.net.as_ref().unwrap().inject_event_for_test(net::NetEvent::SaveRequested {
+                site, name: "Guest".into(),
+            });
+        }).unwrap();
+        host.poll_net();
+        host.with_parked_doc_shielded(0, |bg| {
+            assert_eq!(bg.tasks.deferred_save_requests.len(), 1);
+            assert_eq!(bg.tasks.deferred_save_requests[0].3, since);
+            assert!(bg.tasks.saving.is_none());
+            bg.doc.calc.parked_pivot = None;
+        }).unwrap();
+        assert_eq!(sheetcore::xlsx::load(&path).unwrap().sheet(0).value(0, 0), Value::Number(1.0));
+
+        // No further message or tab switch should be needed.
+        while guest.doc.collab.delegated_save_pending.is_some() || guest.wb.dirty {
+            host.poll_net_frame(&ctx);
+            host.poll_save();
+            guest.poll_net();
+            assert!(Instant::now() < deadline, "{}", guest.status);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(host.doc_uid, foreground);
+        assert!(host.wb.path.is_none() && host.tasks.last_save_ms.is_none());
+        host.with_parked_doc_shielded(0, |bg| {
+            assert!(bg.tasks.deferred_save_requests.is_empty());
+            assert!(bg.tasks.last_save_ms.is_some() && !bg.wb.dirty);
+        }).unwrap();
+        assert_eq!(sheetcore::xlsx::load(&path).unwrap().sheet(0).value(0, 0), Value::Number(42.0));
+        guest.leave_session();
+        host.switch_tab(0);
+        host.leave_session();
+    }
+
+    #[test]
+    fn deferred_saves_expire_and_never_cross_connections() {
+        let env = crate::test_env::TestEnv::new("expired-host-save");
+        let (path, mut host, mut guest) =
+            crate::document_tests::sharing_fixes_tests::connect_shared_drive_delegated_pair(
+                &env, "expired.xlsx", crate::document_tests::book(1.0),
+            );
+        let site = guest.net.as_ref().unwrap().site;
+        let id = host.net.as_ref().unwrap().handle_id();
+        host.begin_edit(Some("33".into()));
+        assert!(host.commit_edit(None));
+        guest.doc.collab.delegated_save_pending = Some((guest.doc_uid, Instant::now()));
+        host.tasks.deferred_save_requests.extend([
+            (id.wrapping_add(1), site, "old".into(), Instant::now()),
+            (id, site, "current".into(), Instant::now() - Duration::from_secs(6)),
+        ]);
+        host.poll_net();
+        assert!(host.tasks.deferred_save_requests.is_empty());
+        assert!(host.tasks.saving.is_none() && host.wb.dirty);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while guest.doc.collab.delegated_save_pending.is_some() {
+            guest.poll_net();
+            assert!(Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(guest.status.contains("请稍后再保存"), "{}", guest.status);
+        assert_eq!(sheetcore::xlsx::load(&path).unwrap().sheet(0).value(0, 0), Value::Number(1.0));
+        guest.leave_session();
+        host.leave_session();
+    }
+
+    #[test]
+    fn save_request_never_attaches_to_a_copy_or_another_session() {
+        let env = crate::test_env::TestEnv::new("bound-guest-save");
+        let mut host = crate::document_tests::app();
+        let original = env.path("original.xlsx");
+        host.wb.path = Some(original.clone());
+        let (net, _) = net::host_for_test(1, "Host", "ledger", "pw");
+        let id = net.session_id.clone();
+        let cursor = net.current_watermark_cursor();
+        assert!(cursor.is_some());
+        host.net = Some(net);
+        let (_worker, rx) = std::sync::mpsc::channel();
+        host.tasks.saving = Some(crate::document_tasks::PendingSave {
+            target: env.path("copy.xlsx"), rx, quiet: false, used_dirty_graph: false,
+            host: Some((id.clone(), 0, cursor)), original: None, adopted_encryption: None,
+        });
+        let ask = |host: &mut SheetApp| {
+            host.net.as_ref().unwrap().inject_event_for_test(net::NetEvent::SaveRequested {
+                site: 2, name: "Guest".into(),
+            });
+            host.poll_net();
+        };
+        ask(&mut host);
+        assert!(host.tasks.pending_save_requesters.is_empty());
+        let pending = host.tasks.saving.as_mut().unwrap();
+        pending.target = original.clone();
+        pending.original = Some(original);
+        pending.host = Some(("old".into(), 0, cursor));
+        ask(&mut host);
+        assert!(host.tasks.pending_save_requesters.is_empty());
+        host.tasks.saving.as_mut().unwrap().host = Some((id.clone(), 0, None));
+        ask(&mut host);
+        assert!(host.tasks.pending_save_requesters.is_empty());
+        host.tasks.saving.as_mut().unwrap().host = Some((id, 0, cursor));
+        ask(&mut host);
+        assert_eq!(host.tasks.pending_save_requesters, vec![2]);
+        assert!(!host.tasks.manual_save_queued);
+        host.tasks.saving = None;
+        host.leave_session();
+    }
+
+    #[test]
+    fn interrupted_remote_save_preserves_independent_copy_autosave() {
+        let env = crate::test_env::TestEnv::new("independent-guest-save");
+        let path = env.path("local-copy.xlsx");
+        let mut app = crate::document_tests::app();
+        app.app.autosave = true;
+        app.workspace.has_open_workbook = true;
+        app.wb.path = Some(path.clone());
+        app.begin_edit(Some("17".into()));
+        assert!(app.commit_edit(None));
+        app.doc.collab.delegated_save_pending = Some((app.doc_uid, Instant::now()));
+        app.interrupt_delegated_save();
+        assert!(app.doc.collab.delegated_save_pending.is_none());
+        assert!(app.tasks.autosave_after_detach.is_none());
+        app.tasks.last_edit = Some(Instant::now() - Duration::from_secs(10));
+        app.tick_autosave(None);
+        assert!(app.tasks.saving.is_some());
+        let deadline = Instant::now() + Duration::from_secs(8);
+        while app.tasks.saving.is_some() {
+            app.poll_save();
+            assert!(Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(sheetcore::xlsx::load(&path).unwrap().sheet(0).value(0, 0), Value::Number(17.0));
+
+        app.doc.collab.shared_client_source = Some((app.doc_uid, path));
+        app.doc.collab.delegated_save_pending = Some((app.doc_uid, Instant::now()));
+        app.interrupt_delegated_save();
+        assert_eq!(app.tasks.autosave_after_detach, Some(false));
     }
 
     #[test]
