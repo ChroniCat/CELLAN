@@ -1760,9 +1760,9 @@ impl SheetApp {
                                 .cells
                                 .get(&(r, c))
                                 .is_some_and(|p| {
-                                    grid_render_cache::cell_eq_fast(
+                                    grid_render_cache::cell_snapshot_matches(
                                         p.cell_snap.as_ref(),
-                                        sheet.get(r, c).as_deref(),
+                                        sheet.get_view(r, c),
                                     )
                                 });
                             if !same || prev_split_changed.contains(&(r, c)) {
@@ -2378,18 +2378,23 @@ impl SheetApp {
                         }
                     }
                 }
+                // All rows in the body share column geometry, including page offsets.
+                let mut columns = Vec::with_capacity(body_cols.len());
+                for &c in &body_cols {
+                    let x = view.x.body(c);
+                    let cw = view.x.display_size(c);
+                    if x + cw < origin.x + head_w {
+                        continue;
+                    }
+                    columns.push((c, x, cw));
+                }
                 for &r in &body_rows {
                     let y = view.y.body(r);
                     let rh = view.y.display_size(r);
                     if rh < 1.0 || y + rh < origin.y + hh {
                         continue;
                     }
-                    for &c in &body_cols {
-                        let x = view.x.body(c);
-                        let cw = view.x.display_size(c);
-                        if x + cw < origin.x + head_w {
-                            continue;
-                        }
+                    for &(c, x, cw) in &columns {
                         let cell_rect = Rect::from_min_size(egui::pos2(x, y), Vec2::new(cw, rh));
                         let mut rect = cell_rect;
                         let filter_range = filter_headers.at(r, c);

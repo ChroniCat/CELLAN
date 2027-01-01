@@ -1,4 +1,5 @@
-# Domain data-integrity manifest: epaint.txt (12 required regressions)
+# Domain data-integrity manifest: epaint.txt (13 required regressions)
+epaint-lib tessellator::mesh_culling_matches_full_bounds_for_both_entry_points
 epaint-lib shapes::shape::tests::translate_preserves_shared_galley_arc_and_matches_tessellation
 epaint-lib shapes::shape::tests::translate_zero_is_noop_for_shared_mesh_and_nonzero_translates_all_variants
 epaint-lib image::cleartype_image_tests::cleartype_font_image_uses_3b_subpixel_only_and_zero_copy_clone_with_cow

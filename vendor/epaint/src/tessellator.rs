@@ -1444,9 +1444,7 @@ impl Tessellator {
                 }
                 // note: `append` still checks if the mesh is valid if extra asserts are enabled.
 
-                if self.options.coarse_tessellation_culling
-                    && !self.clip_rect.intersects(mesh.calc_bounds())
-                {
+                if self.cull_mesh(&mesh) {
                     return;
                 }
 
@@ -1614,13 +1612,24 @@ impl Tessellator {
             return;
         }
 
-        if self.options.coarse_tessellation_culling
-            && !self.clip_rect.intersects(mesh.calc_bounds())
-        {
+        if self.cull_mesh(mesh) {
             return;
         }
 
         out.append_ref(mesh);
+    }
+
+    #[inline]
+    fn cull_mesh(&self, mesh: &Mesh) -> bool {
+        // A visible vertex proves the bounds intersect. Avoid walking every vertex
+        // of a cached mesh on each frame. Even a mesh with no visible vertices
+        // can cross the clip rect, so keep the full bounds check on a miss.
+        self.options.coarse_tessellation_culling
+            && !mesh
+                .vertices
+                .first()
+                .is_some_and(|v| self.clip_rect.contains(v.pos))
+            && !self.clip_rect.intersects(mesh.calc_bounds())
     }
 
     /// Tessellate a line segment between the two points with the given stroke into a [`Mesh`].
@@ -2462,6 +2471,48 @@ fn test_tessellator() {
         .tessellate_shapes(clipped_shapes);
 
     assert_eq!(primitives.len(), 2);
+}
+
+#[test]
+fn mesh_culling_matches_full_bounds_for_both_entry_points() {
+    let clip = Rect::from_min_max(pos2(0.0, 0.0), pos2(10.0, 10.0));
+    let mut meshes = vec![Mesh::default()];
+    for (min, max) in [
+        (1.0, 9.0),    // fully visible
+        (0.0, 12.0),   // first vertex on the clip edge
+        (-2.0, 4.0),   // first vertex outside, last corner inside
+        (-2.0, 12.0),  // covers the clip rect with no vertex inside
+        (-2.0, 0.0),   // touches one corner
+        (12.0, 14.0),  // entirely outside
+    ] {
+        let mut mesh = Mesh::default();
+        mesh.add_colored_rect(
+            Rect::from_min_max(pos2(min, min), pos2(max, max)),
+            Color32::WHITE,
+        );
+        meshes.push(mesh);
+    }
+    for enabled in [true, false] {
+        let options = TessellationOptions {
+            coarse_tessellation_culling: enabled,
+            validate_meshes: true,
+            ..Default::default()
+        };
+        let mut tess = Tessellator::new(1.0, options, [1, 1], vec![]);
+        tess.set_clip_rect(clip);
+        for mesh in &meshes {
+            let mut expected = Mesh::default();
+            if !enabled || clip.intersects(mesh.calc_bounds()) {
+                expected.append_ref(mesh);
+            }
+            let mut direct = Mesh::default();
+            tess.tessellate_mesh(mesh, &mut direct);
+            assert_eq!(direct, expected);
+            let mut from_shape = Mesh::default();
+            tess.tessellate_shape(Shape::mesh(mesh.clone()), &mut from_shape);
+            assert_eq!(from_shape, expected);
+        }
+    }
 }
 
 #[test]
