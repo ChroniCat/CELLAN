@@ -7,7 +7,7 @@
     <a href="README.md">English</a> &nbsp;|&nbsp; <strong>简体中文</strong>
   </p>
   <p>
-    <a href="https://github.com/ChroniCat/CELLAN/releases"><img src="https://img.shields.io/badge/version-v2.19-107C41?style=flat-square" alt="Version v2.19" /></a>
+    <a href="https://github.com/ChroniCat/CELLAN/releases"><img src="https://img.shields.io/badge/version-v2.20-107C41?style=flat-square" alt="Version v2.20" /></a>
     <img src="https://img.shields.io/badge/Rust-Edition%202024-DEA584?style=flat-square&logo=rust&logoColor=white" alt="Rust Edition 2024" />
     <img src="https://img.shields.io/badge/platform-Windows%20x64-0078D6?style=flat-square" alt="Windows x64" />
     <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-2563EB?style=flat-square" alt="MIT License" /></a>
@@ -66,9 +66,9 @@ flowchart LR
 ```
 
 - **v2.19** 由主持人控制 **自动保存**。通过邀请加入时，`Ctrl+S` 可能只保存本地副本。要保存原件，请点 **共享 → 请求主持人保存**，等待出现 **已同步 · 主持人已保存**。
-- **当前 main 分支** 支持任一成员按 `Ctrl+S` 保存共享原件，也可以为当前工作簿的所有成员切换 **自动保存**。加入者看到 **已同步 · 共享原件待保存** 时，原件仍待写入。**已同步 · 共享原件已保存** 表示写入成功。
+- **从 v2.20 起**，支持任一成员按 `Ctrl+S` 保存共享原件，也可以为当前工作簿的所有成员切换 **自动保存**。加入者看到 **已同步 · 共享原件待保存** 时，原件仍待写入。**已同步 · 共享原件已保存** 表示写入成功。
 
-在当前主线版本中，**保存副本** 会保留当前协作。**另存为** 成功后，你会切换到新文件，之后按 `Ctrl+S` 只保存新文件。
+在 v2.20 中，**保存副本** 会保留当前协作。**另存为** 成功后，你会切换到新文件，之后按 `Ctrl+S` 只保存新文件。
 
 </details>
 

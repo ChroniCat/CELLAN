@@ -7,7 +7,7 @@
     <strong>English</strong> &nbsp;|&nbsp; <a href="README.zh-CN.md">简体中文</a>
   </p>
   <p>
-    <a href="https://github.com/ChroniCat/CELLAN/releases"><img src="https://img.shields.io/badge/version-v2.19-107C41?style=flat-square" alt="Version v2.19" /></a>
+    <a href="https://github.com/ChroniCat/CELLAN/releases"><img src="https://img.shields.io/badge/version-v2.20-107C41?style=flat-square" alt="Version v2.20" /></a>
     <img src="https://img.shields.io/badge/Rust-Edition%202024-DEA584?style=flat-square&logo=rust&logoColor=white" alt="Rust Edition 2024" />
     <img src="https://img.shields.io/badge/platform-Windows%20x64-0078D6?style=flat-square" alt="Windows x64" />
     <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-2563EB?style=flat-square" alt="MIT License" /></a>
@@ -66,9 +66,9 @@ flowchart LR
 ```
 
 - **v2.19** puts the host in charge of **AutoSave**. If you joined by invitation, `Ctrl+S` can save a local copy. Use **Share → Request Host Save** for the original and watch for **Synced · Host saved**.
-- **On the current main branch**, anyone in the session can press `Ctrl+S` to save the shared original or change **AutoSave** for everyone in that workbook. **Synced · Original unsaved** means the write is pending. **Synced · Original saved** confirms it.
+- **Starting with v2.20**, anyone in the session can press `Ctrl+S` to save the shared original or change **AutoSave** for everyone in that workbook. **Synced · Original unsaved** means the write is pending. **Synced · Original saved** confirms it.
 
-On the current main branch, **Save a Copy** keeps you in the session. After **Save As** succeeds, your tab switches to the new file and `Ctrl+S` saves only that file.
+In v2.20, **Save a Copy** keeps you in the session. After **Save As** succeeds, your tab switches to the new file and `Ctrl+S` saves only that file.
 
 </details>
 
