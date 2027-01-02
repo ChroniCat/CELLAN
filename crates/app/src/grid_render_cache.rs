@@ -4,7 +4,7 @@ use sheetcore::{
     merges::MergeIndex,
     model::DateSystem,
     page::PageSetup,
-    store::CellVersion,
+    store::{CellVersion, CellView},
     style::Border,
     Sheet, Workbook,
 };
@@ -869,33 +869,15 @@ pub(crate) fn cf_overlay_opt_eq(a: Option<&cf::Overlay>, b: Option<&cf::Overlay>
     }
 }
 
+/// 同时校验公式和结果。借用存储视图，避免逐格克隆文本或为共享公式创建临时 Cell。
 #[inline]
-pub(crate) fn value_eq_fast(a: &sheetcore::Value, b: &sheetcore::Value) -> bool {
-    use sheetcore::Value;
-    match (a, b) {
-        (Value::Empty, Value::Empty) => true,
-        (Value::Number(x), Value::Number(y)) => x.to_bits() == y.to_bits(),
-        (Value::Text(x), Value::Text(y)) => Arc::ptr_eq(x, y) || x == y,
-        (Value::Bool(x), Value::Bool(y)) => x == y,
-        (Value::Error(x), Value::Error(y)) => x == y,
-        _ => false,
-    }
-}
-
-#[inline]
-pub(crate) fn cell_eq_fast(a: Option<&sheetcore::Cell>, b: Option<&sheetcore::Cell>) -> bool {
-    match (a, b) {
+pub(crate) fn cell_snapshot_matches(
+    snapshot: Option<&sheetcore::Cell>,
+    live: Option<CellView<'_>>,
+) -> bool {
+    match (snapshot, live) {
         (None, None) => true,
-        (Some(x), Some(y)) => {
-            if !value_eq_fast(&x.value, &y.value) {
-                return false;
-            }
-            match (&x.formula, &y.formula) {
-                (None, None) => true,
-                (Some(fx), Some(fy)) => Arc::ptr_eq(fx, fy) || fx == fy,
-                _ => false,
-            }
-        }
+        (Some(cell), Some(view)) => view.same_cell(&CellView::Cell(cell)),
         _ => false,
     }
 }
@@ -1780,7 +1762,7 @@ impl RetainedGridCache {
                                 .iter()
                                 .filter(|&&(r, c, ref old_snap_opt)| {
                                     old_snap_opt.as_ref().is_some_and(|old_snap| {
-                                        !cell_eq_fast(old_snap.as_ref(), sh.get(r, c).as_deref())
+                                        !cell_snapshot_matches(old_snap.as_ref(), sh.get_view(r, c))
                                     })
                                 })
                                 .count();
@@ -5590,6 +5572,37 @@ mod tests {
         let reinstalled = draw(&mut app, 1.5);
         assert!(!Arc::ptr_eq(&scaled, &reinstalled));
         assert!(Arc::ptr_eq(&reinstalled, &draw(&mut app, 1.5)));
+    }
+
+    #[test]
+    fn retained_snapshot_compares_formula_and_exact_result() {
+        let _env = crate::test_env::TestEnv::new("retained-snapshot");
+        let number = Cell { value: Value::Number(0.0), formula: None };
+        let text = Cell { value: Value::Text("001".into()), formula: None };
+        let formula = Cell { value: Value::Number(0.0), formula: Some("=A1-A1".into()) };
+        let recalculated = Cell { value: Value::Number(1.0), ..formula.clone() };
+        let rewritten = Cell { formula: Some("=B1-B1".into()), ..formula.clone() };
+
+        assert!(cell_snapshot_matches(None, None));
+        assert!(!cell_snapshot_matches(Some(&number), None));
+        assert!(!cell_snapshot_matches(None, Some(CellView::Number(0.0))));
+        assert!(cell_snapshot_matches(Some(&number), Some(CellView::Number(0.0))));
+        assert!(!cell_snapshot_matches(Some(&number), Some(CellView::Number(-0.0))));
+        assert!(cell_snapshot_matches(Some(&text), Some(CellView::Value(&text.value))));
+        let edited = Value::Text("1".into());
+        assert!(!cell_snapshot_matches(Some(&text), Some(CellView::Value(&edited))));
+        assert!(cell_snapshot_matches(Some(&formula), Some(CellView::Cell(&formula))));
+        assert!(!cell_snapshot_matches(Some(&formula), Some(CellView::Number(0.0))));
+        assert!(!cell_snapshot_matches(Some(&formula), Some(CellView::Cell(&recalculated))));
+        assert!(!cell_snapshot_matches(Some(&formula), Some(CellView::Cell(&rewritten))));
+
+        let mut sh = Sheet::new("Shared");
+        assert_eq!(sh.fill_formula_column(1, 0, 64, 0, 0, "=A1+1", false), 64);
+        let view = sh.get_view(42, 1);
+        assert!(matches!(view, Some(CellView::Shared { .. })));
+        let snapshot = Cell { value: Value::Empty, formula: Some("=A43+1".into()) };
+        assert!(cell_snapshot_matches(Some(&snapshot), view));
+        assert!(!cell_snapshot_matches(Some(&snapshot), sh.get_view(43, 1)));
     }
 
     #[test]

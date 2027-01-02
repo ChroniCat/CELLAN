@@ -2222,8 +2222,8 @@ impl SheetApp {
         extra_sparks: &mut Vec<(Rect, Rect, usize)>,
         extra_icons: &mut Vec<(Rect, Rect, sheetcore::cf::IconMark)>,
     ) {
-        enum ReuseAction {
-            Hit,
+        enum ReuseAction<'a> {
+            Hit(&'a grid_render_cache::PreparedCell),
             RefreshSpill { align: Align2 },
             Rebuild,
         }
@@ -2259,7 +2259,7 @@ impl SheetApp {
             if (entry.width_bits, entry.height_bits) != wh {
                 ReuseAction::Rebuild
             } else if entry.verified_rev == cur_rev {
-                ReuseAction::Hit
+                ReuseAction::Hit(entry)
             } else {
                 let rich_ok = if sh.rich.is_empty() {
                     !entry.has_rich
@@ -2285,15 +2285,15 @@ impl SheetApp {
                         entry.cf_overlay.as_ref(),
                         rc.cf_map.get(&(r, c)),
                     )
-                    && grid_render_cache::cell_eq_fast(
+                    && grid_render_cache::cell_snapshot_matches(
                         entry.cell_snap.as_ref(),
-                        sh.get(r, c).as_deref(),
+                        sh.get_view(r, c),
                     );
                 if !core_valid {
                     ReuseAction::Rebuild
                 } else if !entry.depends_on_row_neighbors {
                     entry.verified_rev = cur_rev;
-                    ReuseAction::Hit
+                    ReuseAction::Hit(entry)
                 } else {
                     let (mr1, _, mr2, _) = caches.merges.at(r, c).unwrap_or((r, c, r, c));
                     let is_center_across = matches!(
@@ -2310,7 +2310,7 @@ impl SheetApp {
                         is_center_across,
                     ) {
                         entry.verified_rev = cur_rev;
-                        ReuseAction::Hit
+                        ReuseAction::Hit(entry)
                     } else if !is_center_across {
                         let st = rc.wb.styles.get(entry.style_id);
                         let val = entry
@@ -2329,30 +2329,8 @@ impl SheetApp {
             ReuseAction::Rebuild
         };
 
-        match action {
-            ReuseAction::Hit => {
-                if let Some(entry) = caches.grid.cells.get(&(r, c)) {
-                    let has_cell_image = entry.has_cell_image;
-                    Self::emit_prepared_cell(
-                        rc,
-                        entry,
-                        quad_clip,
-                        spill_pane_clip,
-                        rect,
-                        r,
-                        c,
-                        fills_mesh,
-                        text_rec,
-                        border_builder,
-                        extra_sparks,
-                        extra_icons,
-                    );
-                    if has_cell_image {
-                        caches.grid.viewport.cell_image_candidates.push((r, c));
-                    }
-                    return;
-                }
-            }
+        let cached = match action {
+            ReuseAction::Hit(entry) => Some(entry),
             ReuseAction::RefreshSpill { align } => {
                 let new_spill = Self::compute_spill_lr(
                     sh,
@@ -2362,7 +2340,7 @@ impl SheetApp {
                     align,
                     rc.layout_zoom * rc.paint_scale,
                 );
-                if let Some(entry) = caches.grid.cells.get_mut(&(r, c)) {
+                caches.grid.cells.get_mut(&(r, c)).map(|entry| {
                     match &mut entry.text {
                         grid_render_cache::PreparedText::Single { spill_lr, .. }
                         | grid_render_cache::PreparedText::Rich { spill_lr, .. }
@@ -2373,30 +2351,30 @@ impl SheetApp {
                         _ => {}
                     }
                     entry.verified_rev = cur_rev;
-                }
-                if let Some(entry) = caches.grid.cells.get(&(r, c)) {
-                    let has_cell_image = entry.has_cell_image;
-                    Self::emit_prepared_cell(
-                        rc,
-                        entry,
-                        quad_clip,
-                        spill_pane_clip,
-                        rect,
-                        r,
-                        c,
-                        fills_mesh,
-                        text_rec,
-                        border_builder,
-                        extra_sparks,
-                        extra_icons,
-                    );
-                    if has_cell_image {
-                        caches.grid.viewport.cell_image_candidates.push((r, c));
-                    }
-                    return;
-                }
+                    &*entry
+                })
             }
-            ReuseAction::Rebuild => {}
+            ReuseAction::Rebuild => None,
+        };
+        if let Some(entry) = cached {
+            if entry.has_cell_image {
+                caches.grid.viewport.cell_image_candidates.push((r, c));
+            }
+            Self::emit_prepared_cell(
+                rc,
+                entry,
+                quad_clip,
+                spill_pane_clip,
+                rect,
+                r,
+                c,
+                fills_mesh,
+                text_rec,
+                border_builder,
+                extra_sparks,
+                extra_icons,
+            );
+            return;
         }
 
         let built = Self::build_prepared_cell(rc, caches, rect, r, c, spark_idx);
