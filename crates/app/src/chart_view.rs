@@ -6085,27 +6085,20 @@ pub fn paint_chart_interactive_overlay_for_surface_with_controls(
         && !side_controls.hide_floating_bars
         && rect.width() >= 60.0
         && rect.height() >= 45.0
+        && rect.intersect(painter.clip_rect()).is_positive()
         && !matches!(chart.kind, ChartKind::Unknown)
     {
+        // 独立 Area 不继承网格画笔的裁剪。两条工具条都应避开表头、滚动条和侧栏。
+        (bar_hovered, bar_action, side_bar_rect) =
+            paint_chart_side_buttons(painter, rect, chart, pointer_pos, clicked_pos, side_controls);
+        if bar_action.is_some() {
+            action_anchor = side_bar_rect;
+        }
         if side_controls.active_popover.is_none() {
-            (bar_hovered, bar_action) =
-                paint_chart_quick_bar(painter, rect, chart, pointer_pos, clicked_pos);
-        }
-        let (side_hov, side_act, side_anchor, strip_rect) = paint_chart_side_buttons(
-            painter,
-            rect,
-            chart,
-            pointer_pos,
-            clicked_pos,
-            side_controls,
-        );
-        side_bar_rect = strip_rect;
-        if side_hov {
-            bar_hovered = true;
-        }
-        if let Some(act) = side_act {
-            bar_action = Some(act);
-            action_anchor = side_anchor;
+            let (hovered, action) =
+                paint_chart_quick_bar(painter, rect, chart, pointer_pos, clicked_pos, side_bar_rect);
+            bar_hovered |= hovered;
+            bar_action = bar_action.or(action);
         }
     }
     let suppress_tooltip =
@@ -6170,6 +6163,7 @@ fn paint_chart_quick_bar(
     chart: &Chart,
     pointer_pos: Option<Pos2>,
     clicked_pos: Option<Pos2>,
+    side_bar: Option<Rect>,
 ) -> (bool, Option<ChartQuickAction>) {
     let tr = crate::i18n::pick;
     let pills_editable: &[(&str, ChartQuickAction)] = &[
@@ -6204,15 +6198,8 @@ fn paint_chart_quick_bar(
     let total_w: f32 =
         widths.iter().sum::<f32>() + pad_x * 2.0 + gap * pills.len().saturating_sub(1) as f32;
     let clip = painter.clip_rect();
-    let has_clip_x = clip.left().is_finite() && clip.right().is_finite() && clip.width() > 60.0;
-    let has_clip_y = clip.top().is_finite() && clip.bottom().is_finite() && clip.height() > 40.0;
-    let max_bar_w = if has_clip_x {
-        total_w
-            .min(rect.width().max(260.0))
-            .min((clip.width() - 8.0).max(120.0))
-    } else {
-        total_w.min(rect.width().max(260.0))
-    };
+    let bounds = clip.shrink(2.0);
+    let max_bar_w = total_w.min(rect.width().max(260.0)).min(clip.width() - 8.0);
     let mut positions = Vec::with_capacity(pills.len());
     let mut offset = Vec2::new(pad_x, pad_y);
     let mut used_w = 0.0f32;
@@ -6227,42 +6214,46 @@ fn paint_chart_quick_bar(
     }
     let bar_width = used_w.max(60.0);
     let bar_h = offset.y + pill_h + pad_y;
+    if bar_width > bounds.width() || bar_h > bounds.height() {
+        return (false, None);
+    }
+    let bar_size = Vec2::new(bar_width, bar_h);
+    // 恰好贴边时，分数缩放下减法的舍入可能使 clamp 上限略低于下限。
+    let max_pos = (bounds.max - bar_size).max(bounds.min);
     let preferred_top = rect.min.y - bar_h - 4.0;
-    let bar_y = if !has_clip_y || preferred_top >= clip.top() + 2.0 {
+    let bar_y = if preferred_top >= bounds.top() {
         preferred_top
+    } else if rect.bottom() + 4.0 + bar_h <= bounds.bottom() {
+        rect.bottom() + 4.0
     } else {
-        let below = rect.max.y + 4.0;
-        if below + bar_h <= clip.bottom() - 2.0 {
-            below
+        (rect.top() + 4.0).clamp(bounds.top(), max_pos.y)
+    };
+    let bar_x = (rect.right() - bar_width).clamp(bounds.left(), max_pos.x);
+    let mut bar_pos = Pos2::new(bar_x, bar_y);
+    // 大图可能同时挤占上下和左右外沿。优先保留竖条位置，避免弹出菜单时锚点跳动。
+    if let Some(strip) = side_bar
+        && strip.intersects(Rect::from_min_size(bar_pos, bar_size))
+    {
+        if strip.left() - 4.0 - bar_width >= bounds.left() {
+            bar_pos.x = strip.left() - 4.0 - bar_width;
+        } else if strip.right() + 4.0 + bar_width <= bounds.right() {
+            bar_pos.x = strip.right() + 4.0;
         } else {
-            (rect.min.y + 4.0).clamp(
-                clip.top() + 2.0,
-                (clip.bottom() - bar_h - 2.0).max(clip.top() + 2.0),
-            )
+            return (false, None);
         }
-    };
-    let raw_x = rect.max.x - bar_width;
-    let bar_x = if has_clip_x {
-        raw_x.clamp(
-            clip.left() + 2.0,
-            (clip.right() - bar_width - 2.0).max(clip.left() + 2.0),
-        )
-    } else {
-        raw_x
-    };
-    let bar_pos = Pos2::new(bar_x, bar_y);
+    }
 
     let mut hovered = false;
     let mut action: Option<ChartQuickAction> = None;
     egui::Area::new(egui::Id::new(("chart_quick_bar", chart.uid.raw())))
         .order(egui::Order::Middle)
         .fixed_pos(bar_pos)
+        .constrain_to(clip)
         // 不给尺寸时，首帧会按默认的大块区域占位，挡住图表边缘的拖动手柄
-        .default_size(Vec2::new(bar_width, bar_h))
+        .default_size(bar_size)
         .interactable(true)
         .show(painter.ctx(), |ui| {
-            let (bar_r, bg_resp) =
-                ui.allocate_exact_size(Vec2::new(bar_width, bar_h), Sense::hover());
+            let (bar_r, bg_resp) = ui.allocate_exact_size(bar_size, Sense::hover());
             if bg_resp.hovered() {
                 hovered = true;
             }
@@ -6427,7 +6418,7 @@ fn paint_chart_side_icon(
 }
 
 /// 图表右上外侧竖排快捷浮钮条（图表元素 / 图表样式 / 图表筛选器 / 图表设置）。
-/// 右侧空间不足时自动翻至图表左上外侧，避免超出视口。
+/// 右侧空间不足时翻至图表左侧，两侧都放不下时贴在网格内侧。
 fn paint_chart_side_buttons(
     painter: &egui::Painter,
     rect: Rect,
@@ -6435,7 +6426,7 @@ fn paint_chart_side_buttons(
     pointer_pos: Option<Pos2>,
     clicked_pos: Option<Pos2>,
     state: ChartSideControlsState,
-) -> (bool, Option<ChartQuickAction>, Option<Rect>, Option<Rect>) {
+) -> (bool, Option<ChartQuickAction>, Option<Rect>) {
     let tr = crate::i18n::pick;
     let has_filter = chart.has_any_filter();
     let hidden_series_n = chart.series.iter().filter(|s| s.hidden).count();
@@ -6493,37 +6484,35 @@ fn paint_chart_side_buttons(
     let btn_sz = 28.0f32;
     let gap = 5.0f32;
     let strip_h = btn_sz * items.len() as f32 + gap * items.len().saturating_sub(1) as f32;
-    let screen = painter.ctx().screen_rect().shrink(4.0);
+    let clip = painter.clip_rect();
+    let bounds = clip.shrink(4.0);
+    if btn_sz > bounds.width() || strip_h > bounds.height() {
+        return (false, None, None);
+    }
     let preferred_x = rect.max.x + 6.0;
-    let strip_x = if preferred_x + btn_sz <= screen.right() {
+    let left_x = rect.min.x - 6.0 - btn_sz;
+    let strip_x = if preferred_x + btn_sz <= bounds.right() {
         preferred_x
+    } else if left_x >= bounds.left() {
+        left_x
     } else {
-        let left_x = rect.min.x - 6.0 - btn_sz;
-        if left_x >= screen.left() {
-            left_x
-        } else {
-            (screen.right() - btn_sz).max(screen.left())
-        }
+        bounds.right() - btn_sz
     };
-    let strip_y = rect
-        .min
-        .y
-        .clamp(screen.top(), (screen.bottom() - strip_h).max(screen.top()));
-    let strip_pos = Pos2::new(strip_x, strip_y);
-    let strip_rect = Rect::from_min_size(strip_pos, Vec2::new(btn_sz, strip_h));
+    let max_y = (bounds.bottom() - strip_h).max(bounds.top());
+    let strip_y = rect.top().clamp(bounds.top(), max_y);
+    let strip_size = Vec2::new(btn_sz, strip_h);
 
     let mut hovered = false;
     let mut action: Option<ChartQuickAction> = None;
-    let mut anchor: Option<Rect> = None;
 
-    egui::Area::new(egui::Id::new(("chart_side_buttons", chart.uid.raw())))
+    let strip = egui::Area::new(egui::Id::new(("chart_side_buttons", chart.uid.raw())))
         .order(egui::Order::Foreground)
-        .fixed_pos(strip_pos)
-        .default_size(strip_rect.size())
+        .fixed_pos(Pos2::new(strip_x, strip_y))
+        .constrain_to(clip)
+        .default_size(strip_size)
         .interactable(true)
         .show(painter.ctx(), |ui| {
-            let (area_r, bg_resp) =
-                ui.allocate_exact_size(Vec2::new(btn_sz, strip_h), Sense::hover());
+            let (area_r, bg_resp) = ui.allocate_exact_size(strip_size, Sense::hover());
             if bg_resp.hovered() {
                 hovered = true;
             }
@@ -6597,12 +6586,11 @@ fn paint_chart_side_buttons(
                 }
                 if resp.clicked() || clicked_pos.is_some_and(|pt| btn_r.contains(pt)) {
                     action = Some(*act);
-                    anchor = Some(strip_rect);
                 }
             }
         });
 
-    (hovered, action, anchor, Some(strip_rect))
+    (hovered, action, Some(strip.response.rect))
 }
 
 fn chart_supports_series_focus(chart: &Chart) -> bool {
@@ -9746,6 +9734,88 @@ mod tests {
                 "data edit must invalidate PLOT_LAYERS_CACHE"
             );
         });
+    }
+
+    #[test]
+    fn chart_floating_buttons_follow_grid_clip_and_leave_sidebar_clickable() {
+        let _env = crate::test_env::TestEnv::new("chart-floating-buttons-grid-clip");
+        let ctx = egui::Context::default();
+        let chart = sample_label_test_chart(ChartKind::Line);
+        let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(1440.0, 800.0));
+        let grid = Rect::from_min_max(Pos2::new(30.0, 245.0), Pos2::new(1091.0, 745.0));
+        let wide = Rect::from_min_max(grid.min, Pos2::new(1430.0, grid.bottom()));
+        let rect = Rect::from_min_max(Pos2::new(813.0, 349.0), Pos2::new(1363.0, 748.0));
+        let draw = |chart: &Chart, clip: Rect, rect: Rect, events: Vec<egui::Event>| {
+            let mut out = ChartInteractionOut::default();
+            let mut panel_clicked = false;
+            let raw = egui::RawInput { screen_rect: Some(screen), events, ..Default::default() };
+            let _ = ctx.run(raw, |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    // 模拟设计面板。图表按钮在独立前景层，不能截走面板的点击。
+                    let panel = Rect::from_min_max(Pos2::new(clip.right(), clip.top()), screen.max);
+                    panel_clicked = ui
+                        .interact(panel, ui.id().with("panel"), Sense::click())
+                        .clicked();
+                    let painter = ui.painter().with_clip_rect(clip);
+                    out = paint_chart_interactive_overlay_for_surface_with_controls(
+                        &painter, rect, chart, None, None, None, true, DateSystem::D1900, false, None,
+                        ChartSideControlsState { studio_open: clip == grid, ..Default::default() },
+                    );
+                });
+            });
+            (out, panel_clicked)
+        };
+        let frame = |clip, rect, events| draw(&chart, clip, rect, events);
+        let click = |p: Pos2| {
+            frame(grid, rect, vec![egui::Event::PointerMoved(p)]);
+            let button = |pressed| egui::Event::PointerButton {
+                pos: p,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: egui::Modifiers::NONE,
+            };
+            frame(grid, rect, vec![button(true)]);
+            frame(grid, rect, vec![button(false)])
+        };
+
+        let right = frame(wide, rect, vec![]).0.side_bar_rect.unwrap();
+        assert!(right.left() > rect.right() && wide.contains_rect(right));
+        let left = frame(grid, rect, vec![]).0.side_bar_rect.unwrap();
+        assert!(left.right() < rect.left() && grid.contains_rect(left), "{left:?}");
+        let filter = |r: Rect| Pos2::new(r.center().x, r.top() + 80.0);
+        let (out, panel_clicked) = click(filter(right));
+        assert!(panel_clicked && out.quick_action.is_none());
+        let (out, panel_clicked) = click(filter(left));
+        assert!(!panel_clicked);
+        assert_eq!(out.quick_action, Some(ChartQuickAction::OpenFilter));
+        assert_eq!(out.quick_action_anchor, Some(left));
+        assert_eq!(frame(wide, rect, vec![]).0.side_bar_rect, Some(right));
+
+        // 整张图比视口大时，两条浮动工具条都必须留在网格内且不能互相遮挡。
+        let oversized = grid.expand(80.0);
+        let strip = frame(grid, oversized, vec![]).0.side_bar_rect.unwrap();
+        let quick_id = egui::Id::new(("chart_quick_bar", chart.uid.raw()));
+        let quick = ctx.memory(|m| m.area_rect(quick_id)).unwrap();
+        assert!(grid.contains_rect(strip) && grid.contains_rect(quick));
+        assert!(!strip.intersects(quick));
+        // 135 点刚好容纳 127 点的按钮条和上下留白，分数坐标可能使上下限倒置。
+        let exact = Rect::from_min_max(Pos2::new(30.0, 30.2), Pos2::new(1091.0, 165.2));
+        let fitted = frame(exact, exact.expand(80.0), vec![]).0.side_bar_rect.unwrap();
+        assert!(exact.contains_rect(fitted));
+        let short = Rect::from_min_size(grid.min, Vec2::new(grid.width(), 90.0));
+        assert!(frame(short, oversized, vec![]).0.side_bar_rect.is_none());
+        let offscreen = rect.translate(Vec2::new(400.0, 0.0));
+        assert!(frame(grid, offscreen, vec![]).0.side_bar_rect.is_none());
+
+        // ChartEx 只有设置按钮，在普通四按钮竖条放不下时仍可用。
+        let chartex = Chart {
+            uid: sheetcore::charts::ChartUid::next(),
+            is_chartex: true,
+            ..chart
+        };
+        let single = draw(&chartex, short, oversized, vec![]).0.side_bar_rect.unwrap();
+        assert!(short.contains_rect(single));
+        assert_eq!(single.height(), 28.0);
     }
 
     #[test]

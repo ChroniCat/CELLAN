@@ -1,4 +1,4 @@
-# Domain data-integrity manifest: app-charts-shapes.txt (26 required regressions)
+# Domain data-integrity manifest: app-charts-shapes.txt (27 required regressions)
 app-bin chart_view::tests::dense_scatter_batches_markers_and_shares_exact_hover_hit
 app-bin canvas_objects::drag_drop_image_tests::picture_crop_dialog_preserves_imported_edges_and_limits_opposite_edits
 app-bin canvas_objects::drag_drop_image_tests::picture_crop_dialog_keeps_slider_and_rotation_until_apply_and_undo
@@ -13,6 +13,7 @@ app-bin canvas_objects::collab_canvas_ui_tests::remote_mutation_guard_remaps_and
 app-bin canvas_objects::collab_canvas_ui_tests::collab_canvas_ui_entrypoints_and_protection_guards
 app-bin chart_ui::tests::chart_create_wizard_action_buttons_visible_without_scroll
 app-bin chart_ui::tests::chart_filter_popover_side_buttons_values_names_apply_undo_redo_and_select_data
+app-bin chart_view::tests::chart_floating_buttons_follow_grid_clip_and_leave_sidebar_clickable
 app-bin chart_ui::tests::chart_filter_popover_rejects_protected_chartex_and_virtualizes_large_categories
 app-bin chart_ui::tests::chart_side_elements_and_styles_popovers_respect_capabilities_and_undo
 app-bin chart_view::tests::transform_layer_shape_and_focused_overlay_cache_avoid_redundant_copies
